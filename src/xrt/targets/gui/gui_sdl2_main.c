@@ -83,6 +83,8 @@ main(int argc, char **argv)
 		gui_scene_record(&p, argc >= 3 ? argv[2] : NULL);
 	} else if (argc >= 2 && strcmp("remote", argv[1]) == 0) {
 		gui_scene_remote(&p, argc >= 3 ? argv[2] : NULL);
+	} else if (argc >= 2 && strcmp("euroc", argv[1]) == 0) {
+		gui_scene_euroc_playback(&p, argc >= 3 ? argv[2] : NULL);
 	} else {
 		gui_scene_main_menu(&p);
 	}
