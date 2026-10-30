@@ -51,9 +51,6 @@ make_euroc_player_config(const char *euroc_path)
 	if (getenv("EUROC_PRINT_PROGRESS") == NULL) {
 		ep_config->playback.print_progress = true;
 	}
-	if (getenv("EUROC_USE_SOURCE_TS") == NULL) {
-		ep_config->playback.use_source_ts = true;
-	}
 	if (getenv("EUROC_MAX_SPEED") == NULL) {
 		ep_config->playback.max_speed = true;
 	}

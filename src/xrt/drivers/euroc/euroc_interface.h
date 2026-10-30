@@ -34,7 +34,8 @@ extern "C" {
  */
 struct euroc_player_playback_config
 {
-	int cam_count;            //!< Number of cameras to stream from the dataset
+	uint32_t cam_count;       //!< Number of cameras to stream from the dataset
+	uint32_t imu_count;       //!< Number of IMUs to stream from the dataset
 	bool color;               //!< If RGB available but this is false, images will be loaded in grayscale
 	bool gt;                  //!< Whether to send groundtruth data (if available) to the SLAM tracker
 	bool skip_perc;           //!< Whether @ref skip_first represents percentage or seconds
@@ -44,7 +45,6 @@ struct euroc_player_playback_config
 	double speed;             //!< Intended reproduction speed if @ref max_speed is false
 	bool send_all_imus_first; //!< If enabled all imu samples will be sent before img samples
 	bool paused;              //!< Whether to pause the playback
-	bool use_source_ts;       //!< If true, use the original timestamps from the dataset
 	bool play_from_start;     //!< If set, the euroc player does not wait for user input to start
 	bool print_progress;      //!< Whether to print progress to stdout (useful for CLI runs)
 };
@@ -57,11 +57,15 @@ struct euroc_player_playback_config
 struct euroc_player_dataset_info
 {
 	char path[256];
-	int cam_count;
+	uint32_t cam_count;
+	uint32_t imu_count;
 	bool is_colored;
-	bool has_gt; //!< Whether this dataset has groundtruth data available
+	//! Whether this dataset has groundtruth data available
+	bool has_gt;
 	const char *gt_device_name;
+	//! The width for the camera frames
 	uint32_t width;
+	//! The height for the camera frames
 	uint32_t height;
 };
 
