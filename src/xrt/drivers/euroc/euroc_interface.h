@@ -13,6 +13,7 @@
 #include "xrt/xrt_tracking.h"
 
 #include "util/u_logging.h"
+#include "util/u_time.h"
 
 #include "tracking/t_tracking.h"
 #include "tracking/t_constellation.h"
@@ -53,6 +54,10 @@ struct euroc_player_playback_config
 	bool paused;              //!< Whether to pause the playback
 	bool play_from_start;     //!< If set, the euroc player does not wait for user input to start
 	bool print_progress;      //!< Whether to print progress to stdout (useful for CLI runs)
+	//! Delay camera frame delivery by this many ns, without changing their timestamps
+	time_duration_ns cam_delay_ns;
+	//! Delay IMU sample delivery by this many ns, without changing their timestamps
+	time_duration_ns imu_delay_ns;
 };
 
 struct euroc_player_dataset_camera
