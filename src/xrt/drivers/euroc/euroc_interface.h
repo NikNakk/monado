@@ -10,11 +10,12 @@
 #pragma once
 
 #include "xrt/xrt_frameserver.h"
+#include "xrt/xrt_tracking.h"
+
+#include "util/u_logging.h"
 
 #include "tracking/t_tracking.h"
 #include "tracking/t_constellation.h"
-
-#include "util/u_logging.h"
 
 
 #ifdef __cplusplus
@@ -68,6 +69,10 @@ struct euroc_player_dataset_imu
 	//! The `leds` field is always null so this struct can be freely copied, use
 	//! @ref euroc_player_dataset_imu_get_led_model to get a usable model.
 	struct t_constellation_tracker_led_model led_model;
+
+	//! Whether the dataset recorded the IMU calibration in the IMU sensor.json.
+	bool has_imu_calibration;
+	struct xrt_imu_noise_calibration imu_calibration;
 };
 
 /*!
