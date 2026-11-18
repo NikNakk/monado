@@ -325,7 +325,7 @@ uvc_fs_set_source_timestamp_callback(struct xrt_fs *fs, get_frame_timestamp_t ca
 	stream->get_frame_timestamp_user_data = user_data;
 }
 
-static void
+static void LIBUSB_CALL
 iso_transfer_cb(struct libusb_transfer *transfer)
 {
 	struct uvc_fs *stream = transfer->user_data;
