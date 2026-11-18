@@ -44,7 +44,7 @@ static inline bool
 tryImport(struct vk_bundle *vk,
           std::vector<wil::unique_handle> &handles,
           const struct xrt_swapchain_create_info &xsci,
-          size_t image_mem_size)
+          uint64_t image_mem_size)
 {
 	// in d3d11 tryImport handles is const..here we do away with it so we can call release on handles passed in?
 	// I need to read more about wil and figure out lifetime semantics of all this.
@@ -114,7 +114,7 @@ TEST_CASE("d3d12_allocate", "[.][needgpu]")
 	wil::com_ptr<ID3D12Device> device = xrt::auxiliary::d3d::d3d12::createDevice(adapter, U_LOGGING_TRACE);
 	std::vector<wil::com_ptr<ID3D12Resource>> images;
 	std::vector<wil::unique_handle> handles;
-	size_t out_image_mem_size = 0;
+	uint64_t out_image_mem_size = 0;
 
 	size_t image_count = 3;
 
