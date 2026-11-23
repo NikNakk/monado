@@ -16,7 +16,9 @@
 #include "util/u_trace_marker.h"
 #include "math/m_api.h"
 #include "os/os_time.h"
+#include "util/u_time.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef OXR_HAVE_MNDX_foveation_metal
@@ -520,6 +522,56 @@ oxr_swapchain_image_maps_note_views(struct oxr_swapchain *sc,
 	os_mutex_unlock(&sc->image_maps.lock);
 }
 
+/*
+ * Every five seconds while maps are made: how many acquires had a valid gaze sample,
+ * the range of the sampled centre, and how many maps were built off centre. Shows
+ * whether the maps follow the eyes, which nothing else logs.
+ */
+static void
+image_maps_log_gaze(struct oxr_logger *log,
+                    struct oxr_swapchain *sc,
+                    bool valid,
+                    float yaw,
+                    float pitch,
+                    const struct u_foveation_angular_history *history)
+{
+	__typeof__(sc->image_maps.gaze_log) *g = &sc->image_maps.gaze_log;
+	const int64_t now = os_monotonic_get_ns();
+	if (g->since_ns == 0) {
+		g->since_ns = now;
+	}
+	if (valid) {
+		if (g->valid++ == 0) {
+			g->yaw_min = g->yaw_max = yaw;
+			g->pitch_min = g->pitch_max = pitch;
+		}
+		g->yaw_min = fminf(g->yaw_min, yaw);
+		g->yaw_max = fmaxf(g->yaw_max, yaw);
+		g->pitch_min = fminf(g->pitch_min, pitch);
+		g->pitch_max = fmaxf(g->pitch_max, pitch);
+	} else {
+		g->invalid++;
+	}
+	if (history->have_gaze && (history->yaw != 0.f || history->pitch != 0.f)) {
+		g->off_centre++;
+	}
+	if (now - g->since_ns < 5 * U_TIME_1S_IN_NS) {
+		return;
+	}
+	if (g->valid > 0) {
+		oxr_log(log,
+		        "Image maps gaze (%ux%u): %u of %u acquires had gaze, yaw %.1f..%.1f pitch %.1f..%.1f deg, "
+		        "%u maps off centre",
+		        sc->width, sc->height, g->valid, g->valid + g->invalid, g->yaw_min, g->yaw_max, g->pitch_min,
+		        g->pitch_max, g->off_centre);
+	} else {
+		oxr_log(log, "Image maps gaze (%ux%u): no gaze in %u acquires (eye tracking %s, eye device %s)",
+		        sc->width, sc->height, g->invalid, sc->image_maps.eye_tracked ? "requested" : "not requested",
+		        sc->image_maps.eye_acquired ? "acquired" : "not acquired");
+	}
+	*g = (__typeof__(*g)){.since_ns = now};
+}
+
 void
 oxr_swapchain_image_maps_bind(struct oxr_logger *log, struct oxr_swapchain *sc, uint32_t index)
 {
@@ -547,6 +599,7 @@ oxr_swapchain_image_maps_bind(struct oxr_logger *log, struct oxr_swapchain *sc, 
 			sc->image_maps.warned = true;
 			oxr_warn(log, "Image rate map lookup failed; images are published without a map");
 		}
+		image_maps_log_gaze(log, sc, valid, yaw, pitch, &history);
 	}
 	// Until the first projection layer names its views, the image carries no map.
 	if (map == NULL) {

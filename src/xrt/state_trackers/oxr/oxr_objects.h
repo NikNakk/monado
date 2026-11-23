@@ -1920,6 +1920,13 @@ struct oxr_swapchain
 		bool have_stereo;
 		bool warned;
 		uint32_t reported; //!< One-time outcomes already logged (bit per outcome).
+		//! Gaze samples since the last periodic report, to show the maps follow the eyes.
+		struct
+		{
+			int64_t since_ns;
+			uint32_t valid, invalid, off_centre;
+			float yaw_min, yaw_max, pitch_min, pitch_max;
+		} gaze_log;
 	} image_maps;
 #endif
 
