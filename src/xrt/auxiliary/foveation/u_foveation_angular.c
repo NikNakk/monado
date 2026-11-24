@@ -269,6 +269,24 @@ u_foveation_angular_bind_metal_texture(void *texture, void *map)
 #endif
 }
 
+void
+u_foveation_angular_end_frame(void)
+{
+#ifdef XRT_HAVE_THRESHOLD_FOVEATION
+	/* Level 5 is resolved at run time, like levels 3 and 4. */
+	typedef uint64_t (*end_frame_fn)(void);
+	static end_frame_fn end_frame;
+	static bool looked;
+	if (!looked) {
+		end_frame = (end_frame_fn)dlsym(RTLD_DEFAULT, "tf_end_process_frame");
+		looked = true;
+	}
+	if (end_frame != NULL) {
+		(void)end_frame();
+	}
+#endif
+}
+
 #ifndef XRT_HAVE_THRESHOLD_FOVEATION
 bool
 u_foveation_angular_publish_profile(const struct u_foveation_angular_config *c,

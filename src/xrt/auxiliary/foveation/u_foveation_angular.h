@@ -91,6 +91,14 @@ u_foveation_angular_publish_profile(const struct u_foveation_angular_config *c,
                                     uint64_t revision,
                                     void *texture);
 
+/*!
+ * Records that the application finished a frame (threshold-foveation API level 5), so
+ * a driver foveating the application's own targets takes a new profile only between
+ * its frames. Does nothing when the running library predates level 5.
+ */
+void
+u_foveation_angular_end_frame(void);
+
 bool
 u_foveation_angular_build_recipe(const struct u_foveation_angular_config *c,
                                  const struct u_foveation_angular_target *t,
