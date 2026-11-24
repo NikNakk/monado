@@ -75,6 +75,8 @@ DEBUG_GET_ONCE_NUM_OPTION(view_count, "SIMULATED_VIEW_COUNT", 2)
 DEBUG_GET_ONCE_NUM_OPTION(display_width, "SIMULATED_DISPLAY_WIDTH", 1280)
 DEBUG_GET_ONCE_NUM_OPTION(display_height, "SIMULATED_DISPLAY_HEIGHT", 720)
 DEBUG_GET_ONCE_NUM_OPTION(rotate_pitch_deg, "SIMULATED_ROTATE_PITCH_DEG", 0)
+DEBUG_GET_ONCE_NUM_OPTION(rotate_yaw_deg, "SIMULATED_ROTATE_YAW_DEG", 0)
+DEBUG_GET_ONCE_FLOAT_OPTION(rotate_rate, "SIMULATED_ROTATE_RATE", 1.0f)
 
 #define HMD_TRACE(hmd, ...) U_LOG_XDEV_IFL_T(&hmd->base, hmd->log_level, __VA_ARGS__)
 #define HMD_DEBUG(hmd, ...) U_LOG_XDEV_IFL_D(&hmd->base, hmd->log_level, __VA_ARGS__)
@@ -158,7 +160,10 @@ simulated_hmd_get_tracked_pose(struct xrt_device *xdev,
 		// looks down). Set on tmp: the transform below writes the whole pose.
 		const struct xrt_vec3 right = {1.0f, 0.0f, 0.0f};
 		struct xrt_quat yaw, pitch;
-		math_quat_from_angle_vector(time_s / 4, &up, &yaw);
+		// SIMULATED_ROTATE_RATE scales the turn (0 holds SIMULATED_ROTATE_YAW_DEG).
+		math_quat_from_angle_vector((float)(time_s / 4) * debug_get_float_option_rotate_rate() +
+		                                (float)debug_get_num_option_rotate_yaw_deg() * (float)M_PI / 180.0f,
+		                            &up, &yaw);
 		math_quat_from_angle_vector((float)debug_get_num_option_rotate_pitch_deg() * (float)M_PI / 180.0f,
 		                            &right, &pitch);
 		math_quat_rotate(&yaw, &pitch, &tmp.orientation);
