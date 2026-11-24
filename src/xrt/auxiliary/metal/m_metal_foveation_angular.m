@@ -134,8 +134,9 @@ m_metal_foveation_angular_lookup(struct m_metal_foveation_angular *c,
 		out->width = (uint32_t)size.width;
 		out->height = (uint32_t)size.height;
 		out->revision = c->revision;
+		// Always: the profiles published beside the map are built from this gaze centre.
+		out->history = h;
 		if (diagnostics) {
-			out->history = h;
 			out->builds = c->builds;
 			out->cache_count = (uint32_t)c->maps.count;
 			out->recipe = entry->recipe;
