@@ -33,6 +33,7 @@
 DEBUG_GET_ONCE_BOOL_OPTION(simulated_enabled, "SIMULATED_ENABLE", false)
 DEBUG_GET_ONCE_OPTION(simulated_left, "SIMULATED_LEFT", NULL)
 DEBUG_GET_ONCE_OPTION(simulated_right, "SIMULATED_RIGHT", NULL)
+DEBUG_GET_ONCE_BOOL_OPTION(simulated_rotate, "SIMULATED_ROTATE", false)
 
 
 /*
@@ -110,8 +111,11 @@ simulated_open_system_impl(struct xrt_builder *xb,
 	const char *left_str = debug_get_option_simulated_left();
 	const char *right_str = debug_get_option_simulated_right();
 
-	enum simulated_movement movement =
-	    u_desktop_pose_enabled() ? SIMULATED_MOVEMENT_DESKTOP : SIMULATED_MOVEMENT_WOBBLE;
+	// SIMULATED_ROTATE turns the head on the spot, also in the desktop window (to look
+	// all around a scene unattended).
+	enum simulated_movement movement = debug_get_bool_option_simulated_rotate() ? SIMULATED_MOVEMENT_ROTATE
+	                                   : u_desktop_pose_enabled()               ? SIMULATED_MOVEMENT_DESKTOP
+	                                                                            : SIMULATED_MOVEMENT_WOBBLE;
 	struct xrt_device *head = simulated_hmd_create(movement, &head_center);
 	struct xrt_device *left = create_controller(left_str, left_type, &left_center, head->tracking_origin);
 	struct xrt_device *right = create_controller(right_str, right_type, &right_center, head->tracking_origin);
