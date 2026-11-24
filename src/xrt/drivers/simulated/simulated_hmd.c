@@ -74,6 +74,7 @@ DEBUG_GET_ONCE_NUM_OPTION(view_count, "SIMULATED_VIEW_COUNT", 2)
 // Whole (side-by-side) display size, for GPU-load tests at a real headset's pixel count.
 DEBUG_GET_ONCE_NUM_OPTION(display_width, "SIMULATED_DISPLAY_WIDTH", 1280)
 DEBUG_GET_ONCE_NUM_OPTION(display_height, "SIMULATED_DISPLAY_HEIGHT", 720)
+DEBUG_GET_ONCE_NUM_OPTION(rotate_pitch_deg, "SIMULATED_ROTATE_PITCH_DEG", 0)
 
 #define HMD_TRACE(hmd, ...) U_LOG_XDEV_IFL_T(&hmd->base, hmd->log_level, __VA_ARGS__)
 #define HMD_DEBUG(hmd, ...) U_LOG_XDEV_IFL_D(&hmd->base, hmd->log_level, __VA_ARGS__)
@@ -153,8 +154,14 @@ simulated_hmd_get_tracked_pose(struct xrt_device *xdev,
 	case SIMULATED_MOVEMENT_ROTATE: {
 		struct xrt_pose tmp = XRT_POSE_IDENTITY;
 
-		// Rotate around the up vector.
-		math_quat_from_angle_vector(time_s / 4, &up, &hmd->pose.orientation);
+		// Rotate around the up vector, pitched by SIMULATED_ROTATE_PITCH_DEG (negative
+		// looks down). Set on tmp: the transform below writes the whole pose.
+		const struct xrt_vec3 right = {1.0f, 0.0f, 0.0f};
+		struct xrt_quat yaw, pitch;
+		math_quat_from_angle_vector(time_s / 4, &up, &yaw);
+		math_quat_from_angle_vector((float)debug_get_num_option_rotate_pitch_deg() * (float)M_PI / 180.0f,
+		                            &right, &pitch);
+		math_quat_rotate(&yaw, &pitch, &tmp.orientation);
 
 		// Transform with center to set it.
 		math_pose_transform(&hmd->center, &tmp, &hmd->pose);
