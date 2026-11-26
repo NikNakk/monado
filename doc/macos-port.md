@@ -6,6 +6,10 @@ SPDX-License-Identifier: BSL-1.0
 
 # macOS / PS VR2 Port Status
 
+The active native install and on-demand service use `v25.1.0-2746-g4bdc82e50`
+from `integration/foveation-image-maps`. The [26 November loader repair](macos-service-direct-xpc.md#foveation-runtime-loader-repair-2026-11-26)
+restores extension enumeration and passes an offscreen Metal foveation session.
+
 **22 November 2026: WSI is the default presenter.** Native remains the
 explicit fallback for passthrough sessions (`XRT_MACOS_PRESENTER=native`)
 until passthrough is fixed under WSI. See
@@ -956,8 +960,9 @@ The upstream constellation fusion migration and associated Rift default
 change remain deferred. The independent Sense constellation reconstruction
 experiment was retired.
 
-The ARM64 build passes all 103 configured tests, and the x86-64 OpenXR
-client builds successfully. The IPC changes require matching service and
+The ARM64 build passes all 103 configured tests, the x86-64 OpenXR client
+builds successfully, and Ubuntu 24.04 ARM64 passes all 67 configured tests
+with no compiler warnings. The IPC changes require matching service and
 client builds when deployed.
 
 The [2026-11-15 consolidation and upstream integration](macos-upstream-review-2026-11-15.md)

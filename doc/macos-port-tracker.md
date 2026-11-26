@@ -7,6 +7,10 @@ SPDX-License-Identifier: BSL-1.0
 
 # macOS Port Tracker
 
+The [26 November loader repair](macos-service-direct-xpc.md#foveation-runtime-loader-repair-2026-11-26)
+restores the active `integration/foveation-image-maps` native install at
+`v25.1.0-2746-g4bdc82e50`. The installed client and service pass offscreen.
+
 The 26 November 2026 GitLab sync brings `macos-upstream-clean` through
 `ce2b721eb`. PS Sense continues to use the established opt-in joint tracker
 and EKF. The independent constellation experiment was retired. See the
