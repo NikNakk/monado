@@ -69,13 +69,27 @@ Format:
 PSVR2_GAZE_USER_CALIBRATION_V1 <yaw_gain> <yaw_offset_deg> <pitch_gain> <pitch_offset_deg>
 ```
 
-Restart `monado-service` after calibration so the driver reloads the file,
-then verify with `--gaze`.
+Close other XR clients and let the on-demand service exit after calibration, or
+restart `monado-service`. The next client then uses the new file. Verify with
+`--gaze` and let the service reload the file before any further calibration run.
 
 If a calibration file already exists, the calibration app fits the residual
 error in the currently reported OpenXR gaze and composes that residual transform
 with the saved transform. This makes repeated calibration a refinement rather
 than a double application.
+
+The 26 November 2026 diagnostic fix converts the right-positive OpenXR yaw
+residual into the saved format's left-positive driver offset. Older diagnostic
+builds applied the yaw residual in the wrong direction and could amplify a
+horizontal error on successive runs. If a calibration from an older build
+drifts, move `gaze_user_calibration.txt` aside, let the service exit, and run the
+rebuilt diagnostic. The saved format and driver convention are the same.
+
+With synthetic gaze data, the old calculation misses the targets. The fixed
+calculation converges for left and right biases with and without a prior, and
+a second fit after loading the first result preserves the coefficients.
+On-headset confirmation is pending. The affected install also logged that
+`eye_calibration.bin` was absent, which can independently affect gaze quality.
 
 Temporary environment overrides remain available and take precedence over the
 saved file:

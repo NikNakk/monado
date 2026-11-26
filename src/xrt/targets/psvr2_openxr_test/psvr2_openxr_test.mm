@@ -2068,9 +2068,13 @@ finish_gaze_calibration(application &app)
 	 * The OpenXR samples already include any calibration currently loaded by
 	 * the service. Compose the fitted residual correction with that prior
 	 * transform so rerunning calibration refines rather than double-applies it.
+	 * OpenXR view yaw here is positive toward +X. A positive driver rotation
+	 * about +Y turns the forward (-Z) ray toward -X, so negate the yaw residual
+	 * offset when composing in the driver's convention. Pitch uses the same
+	 * sign in both conventions.
 	 */
 	const float yaw_gain = residual_yaw_gain * state.prior_yaw_gain;
-	const float yaw_offset = residual_yaw_gain * state.prior_yaw_offset_deg + residual_yaw_offset;
+	const float yaw_offset = residual_yaw_gain * state.prior_yaw_offset_deg - residual_yaw_offset;
 	const float pitch_gain = residual_pitch_gain * state.prior_pitch_gain;
 	const float pitch_offset = residual_pitch_gain * state.prior_pitch_offset_deg + residual_pitch_offset;
 
