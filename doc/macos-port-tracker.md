@@ -7,6 +7,11 @@ SPDX-License-Identifier: BSL-1.0
 
 # macOS Port Tracker
 
+The 26 November 2026 GitLab sync brings `macos-upstream-clean` through
+`ce2b721eb`. PS Sense continues to use the established opt-in joint tracker
+and EKF. The independent constellation experiment was retired. See the
+[upstream sync record](macos-port.md#upstream-sync).
+
 **22 November 2026: WSI is the default presenter**, with native as the
 explicit passthrough fallback. See
 [the selector](macos-wsi-migration.md#wsi-default-22-november-2026).

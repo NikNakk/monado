@@ -226,15 +226,8 @@ init_shm_and_instance_state(struct ipc_server *s, volatile struct ipc_client_sta
 	// Clients expect git version info and timestamp available upon connect.
 	snprintf(ism->u_git_tag, IPC_VERSION_NAME_LEN, "%s", u_git_tag);
 
-	/*
-	 * Used to synchronize all client's xrt_instance::startup_timestamp.
-	 * Add random variation of ±5 minutes around the global runtime startup timestamp
-	 * so clients are close to each other but not exactly the same.
-	 */
-	const int64_t variation_range_ns = (int64_t)(10 * 60) * U_TIME_1S_IN_NS; // 10 minutes total range
-	const int64_t half_range_ns = (int64_t)(5 * 60) * U_TIME_1S_IN_NS;       // 5 minutes
-	int64_t random_offset_ns = ((int64_t)rand() % variation_range_ns) - half_range_ns;
-	ism->startup_timestamp = s->start_of_time_timestamp_ns + random_offset_ns;
+	// Same for all clients, see ipc_server::start_of_time_timestamp_ns.
+	ism->startup_timestamp = s->start_of_time_timestamp_ns;
 
 	return XRT_SUCCESS;
 }
@@ -256,10 +249,10 @@ init_system_shm_state(struct ipc_server *s, volatile struct ipc_client_state *ic
 		}
 
 		// Populate the tracking origin.
-		uint32_t tracking_origin_id = 0;
-		xret = ipc_server_objects_get_xtrack_id_or_add(ics, xdev->tracking_origin, &tracking_origin_id);
+		uint32_t tracking_origin_ipc_id = 0;
+		xret = ipc_server_objects_get_xtrack_ipc_id_or_add(ics, xdev->tracking_origin, &tracking_origin_ipc_id);
 		if (xret != XRT_SUCCESS) {
-			IPC_ERROR(s, "Failed to get/add tracking origin ID for: '%s'", xdev->tracking_origin->name);
+			IPC_ERROR(s, "Failed to get/add tracking origin IPC ID for: '%s'", xdev->tracking_origin->name);
 			continue;
 		}
 
@@ -321,6 +314,8 @@ init_system_shm_state(struct ipc_server *s, volatile struct ipc_client_state *ic
 	SET_HT_ROLE(unobstructed)
 	SET_HT_ROLE(conforming)
 #undef SET_HT_ROLE
+
+	ism->supported = s->xsysd->supported;
 }
 
 static void
@@ -398,13 +393,6 @@ init_all(struct ipc_server *s,
 	// See the comment in ipc_server.h for more details.
 	const int64_t offset = (int64_t)(42 * 60) * U_TIME_1S_IN_NS;
 	s->start_of_time_timestamp_ns = os_monotonic_get_ns() - offset;
-
-	/*
-	 * Initialize random number generator for startup timestamp variation.
-	 * This not used for any security critical purposes, just to ensure that
-	 * the startup timestamps are not exactly the same for all clients.
-	 */
-	srand((unsigned int)(os_monotonic_get_ns() / U_TIME_1MS_IN_NS));
 
 	xret = xrt_instance_create(NULL, &s->xinst);
 	IPC_CHK_WITH_GOTO(s, xret, "xrt_instance_create", error);

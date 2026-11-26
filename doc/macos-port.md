@@ -947,6 +947,19 @@ branch-oriented companion to this document.
 
 ## Upstream sync
 
+The 26 November 2026 sync merges 50 commits from GitLab `main` through
+`ce2b721eb` into `macos-upstream-clean`. It adopts tracking-origin IDs and
+space management, service-reported device capabilities, a shared IPC time
+epoch, and compositor prediction and Rift CV1 display timing updates. The
+existing PS Sense joint tracker, EKF, LED model and opt-in policy are retained.
+The upstream constellation fusion migration and associated Rift default
+change remain deferred. The independent Sense constellation reconstruction
+experiment was retired.
+
+The ARM64 build passes all 103 configured tests, and the x86-64 OpenXR
+client builds successfully. The IPC changes require matching service and
+client builds when deployed.
+
 The [2026-11-15 consolidation and upstream integration](macos-upstream-review-2026-11-15.md)
 merges the session/Ceres/simulator and committed quad-view work, followed by
 upstream `9dc151cd2`, on `integration/macos-upstream-2026-11-15`. The established

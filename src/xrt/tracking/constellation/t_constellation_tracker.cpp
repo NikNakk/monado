@@ -9,6 +9,8 @@
 
 #include "xrt/xrt_config_build.h"
 
+#include "util/u_tracking_origin.h"
+
 #include "t_constellation_tracker_internal.hpp"
 #include "t_constellation_tracker_dataset.hpp"
 
@@ -1001,6 +1003,8 @@ Device::pushImuSample(const xrt_imu_sample &raw_sample)
 
 ConstellationTracker::ConstellationTracker(t_constellation_tracker_params *params)
 {
+	u_tracking_origin_init(&this->tracking_origin, XRT_TRACKING_TYPE_CONSTELLATION, "Constellation Tracker");
+
 	// If the deterministic flag is set, we enable single-threaded processing, and mark it as deterministic.
 	if ((params->flags & T_CONSTELLATION_TRACKER_FLAGS_DETERMINISTIC) != 0) {
 		this->single_threaded = true;

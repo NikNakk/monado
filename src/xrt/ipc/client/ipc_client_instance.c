@@ -231,6 +231,9 @@ ipc_client_instance_create_system(struct xrt_instance *xinst,
 
 #undef SET_ROLE
 
+	// Computed by the service, don't recompute it here.
+	xsysd->supported = ii->ipc_c.ism->supported;
+
 	// Ask the service to record this session; it stops when this client disconnects.
 	const char *record_dir = debug_get_option_client_session_record_dir();
 	if (record_dir != NULL && record_dir[0] != '\0') {

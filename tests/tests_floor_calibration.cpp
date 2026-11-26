@@ -12,6 +12,7 @@
 #include "math/m_api.h"
 #include "os/os_threading.h"
 #include "util/u_floor_calibration.h"
+#include "util/u_tracking_origin.h"
 #include "b_space_overseer.h"
 
 #include "catch_amalgamated.hpp"
@@ -166,8 +167,7 @@ null_push(struct xrt_session_event_sink *, const union xrt_session_event *)
 void
 init_fake_head(FakeHead &head)
 {
-	head.origin.type = XRT_TRACKING_TYPE_OTHER;
-	head.origin.initial_offset = XRT_POSE_IDENTITY;
+	u_tracking_origin_init(&head.origin, XRT_TRACKING_TYPE_OTHER, "Test head");
 	head.inputs[0].active = true;
 	head.inputs[0].name = XRT_INPUT_GENERIC_HEAD_POSE;
 	head.inputs[1].active = true;

@@ -17,8 +17,10 @@ set(tests
     tests_floor_calibration
     tests_generic_callbacks
     tests_foveation
+    tests_glue_blob_sink
     tests_glue_device
     tests_glue_frameserver
+    tests_glue_imu_sink
     tests_glue_traits
     tests_history_buf
     tests_id_ringbuffer
@@ -27,17 +29,19 @@ set(tests
     tests_lowpass_integer
     tests_pacing
     tests_passthrough_calibration
-    tests_quatexpmap
+    tests_pose
     tests_quat_change_of_basis
     tests_quat_swing_twist
+    tests_quatexpmap
     tests_rational
     tests_relation_chain
-    tests_space_overseer
     tests_relation_history
+    tests_space_overseer
+    tests_tracking_origin
+    tests_tracking_origin_id
+    tests_vec3_angle
     tests_vector
     tests_worker
-    tests_pose
-    tests_vec3_angle
 	)
 if(NOT MSVC)
 	list(APPEND tests tests_frame_share tests_psvr2_tracking_share)
@@ -142,7 +146,9 @@ endif()
 target_link_libraries(tests_cxx_wrappers PRIVATE xrt-interfaces)
 target_link_libraries(tests_glue_device PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_foveation PRIVATE aux_foveation)
+target_link_libraries(tests_glue_blob_sink PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_glue_frameserver PRIVATE xrt-interfaces aux_glue)
+target_link_libraries(tests_glue_imu_sink PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_glue_traits PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_history_buf PRIVATE aux_math)
 target_link_libraries(tests_lowpass_float PRIVATE aux_math)
@@ -153,6 +159,8 @@ target_link_libraries(tests_relation_chain PRIVATE aux_math)
 target_link_libraries(tests_space_overseer PRIVATE xrt-interfaces base aux_math aux_os)
 target_link_libraries(tests_floor_calibration PRIVATE xrt-interfaces base aux_math aux_os)
 target_link_libraries(tests_relation_history PRIVATE aux_math)
+target_link_libraries(tests_tracking_origin PRIVATE xrt-interfaces)
+target_link_libraries(tests_tracking_origin_id PRIVATE xrt-interfaces)
 target_link_libraries(tests_pose PRIVATE aux_math)
 if(NOT MSVC)
 	target_link_libraries(tests_psvr2_tracking_share PRIVATE aux_tracking)

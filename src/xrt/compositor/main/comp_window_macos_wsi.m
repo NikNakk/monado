@@ -293,7 +293,7 @@ request_rate(struct comp_target *ct, float hz)
 }
 
 static void
-calc_frame_pacing(struct comp_target *ct, int64_t *id, int64_t *wake, int64_t *desired, int64_t *slop, int64_t *display)
+allocate_frame(struct comp_target *ct, int64_t *out_frame_id)
 {
 	struct comp_window_macos_wsi *w = from_target(ct);
 	// Follow a mode change made outside Monado, such as in System Settings.
@@ -308,7 +308,7 @@ calc_frame_pacing(struct comp_target *ct, int64_t *id, int64_t *wake, int64_t *d
 			}
 		}
 	}
-	w->ops.calc_frame_pacing(ct, id, wake, desired, slop, display);
+	w->ops.allocate_frame(ct, out_frame_id);
 }
 
 static bool
@@ -992,7 +992,7 @@ comp_window_macos_wsi_create_hosted(struct comp_compositor *c,
 	ct->present = present;
 	ct->info_gpu = info_gpu;
 	ct->update_timings = update_timings;
-	ct->calc_frame_pacing = calc_frame_pacing;
+	ct->allocate_frame = allocate_frame;
 	ct->check_ready = check_ready;
 	ct->get_refresh_rates = get_rates;
 	ct->get_current_refresh_rate = get_rate;

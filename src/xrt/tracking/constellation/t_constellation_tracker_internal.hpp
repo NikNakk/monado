@@ -571,11 +571,7 @@ struct ConstellationTrackerBase
 	    .break_apart = constellation_tracker_node_break_apart,
 	    .destroy = constellation_tracker_node_destroy,
 	};
-	xrt_tracking_origin tracking_origin = {
-	    .name = "Constellation Tracker",
-	    .type = XRT_TRACKING_TYPE_CONSTELLATION,
-	    .initial_offset = XRT_POSE_IDENTITY,
-	};
+	xrt_tracking_origin tracking_origin = {};
 };
 
 struct ConstellationTracker : public ConstellationTrackerBase

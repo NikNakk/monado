@@ -410,13 +410,26 @@ compositor_predict_frame(struct xrt_compositor *xc,
 	assert(comp_frame_is_invalid_locked(&c->frame.waited));
 
 	int64_t frame_id = -1;
+	comp_target_allocate_frame(c->target, &frame_id);
+
+	if (c->xdev != NULL && c->xdev->supported.compositor_info) {
+		struct xrt_device_compositor_info xdev_comp_info = {0};
+		const struct xrt_device_compositor_mode mode = {.frame_interval_ns = c->frame_interval_ns};
+		xrt_result_t xret = xrt_device_get_compositor_info(c->xdev, &mode, &xdev_comp_info);
+		if (xret == XRT_SUCCESS && xdev_comp_info.has_first_pixel_out_to_photons &&
+		    xdev_comp_info.first_pixel_out_to_photons_ns) {
+			comp_target_update_present_offset(c->target, frame_id,
+			                                  xdev_comp_info.first_pixel_out_to_photons_ns);
+		}
+	}
+
 	int64_t wake_up_time_ns = 0;
 	int64_t present_slop_ns = 0;
 	int64_t desired_present_time_ns = 0;
 	int64_t predicted_display_time_ns = 0;
 	comp_target_calc_frame_pacing(   //
 	    c->target,                   //
-	    &frame_id,                   //
+	    frame_id,                    //
 	    &wake_up_time_ns,            //
 	    &desired_present_time_ns,    //
 	    &present_slop_ns,            //

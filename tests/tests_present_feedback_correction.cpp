@@ -137,7 +137,8 @@ simulate(bool corrected)
 	SimResult result;
 	for (int i = 0; i < 400; i++) {
 		int64_t id, wake, desired, slop, display, period, minimum;
-		u_pc_predict(upc, now, &id, &wake, &desired, &slop, &display, &period, &minimum);
+		u_pc_allocate_frame(upc, &id);
+		u_pc_predict_frame(upc, id, now, &wake, &desired, &slop, &display, &period, &minimum);
 		int64_t start = wake > now ? wake : now;
 		u_pc_mark_point(upc, U_TIMING_POINT_WAKE_UP, id, start);
 		u_pc_mark_point(upc, U_TIMING_POINT_BEGIN, id, start);
