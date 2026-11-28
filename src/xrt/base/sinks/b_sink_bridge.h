@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
- * @brief  Moves frames and timing events between two frame contexts.
+ * @brief  Moves frames, IMU samples and timing events between two frame contexts.
  * @author Jakob Bornecrantz <tbornecrantz@nvidia.com>
  * @ingroup base
  */
@@ -11,6 +11,7 @@
 
 #include "xrt/xrt_frame.h"
 #include "xrt/xrt_frame_source.h"
+#include "xrt/xrt_imu_source.h"
 #include "xrt/xrt_results.h"
 #include "xrt/xrt_tracking.h"
 
@@ -25,6 +26,12 @@ extern "C" {
 #define B_SINK_BRIDGE_MAX_FRAME_SOURCES XRT_TRACKING_MAX_FRAME_SOURCES
 
 /*!
+ * Number of IMU sources. Sized to match @ref xrt_slam_sinks, plenty for an
+ * external camera, use multiple bridges if more are needed.
+ */
+#define B_SINK_BRIDGE_MAX_IMU_SOURCES XRT_TRACKING_MAX_IMUS
+
+/*!
  * Number of timing event sources. Synced cameras usually share one, but each
  * frame source could have its own.
  */
@@ -34,16 +41,16 @@ extern "C" {
 #define B_SINK_BRIDGE_MAX_SINKS 4
 
 /*!
- * Lets a long lived producer, like a camera, keep running while the frame
- * context that consumes its data is torn down and created again.
+ * Lets a long lived producer, like a camera or IMU, keep running while the
+ * frame context that consumes its data is torn down and created again.
  *
  * The bridge has one node in the sending context and one in the receiving
  * context, it is freed once the nodes in all contexts it has been in are
  * destroyed, in any order. The producer pushes into the plain sinks from
- * @ref b_sink_bridge_get_frame_sink and @ref b_sink_bridge_get_timing_sink, so
- * it doesn't need to know about the bridge. Frame and timing event sources are
- * indexed separately, which index the producer uses for what is up to it and
- * the consumers.
+ * @ref b_sink_bridge_get_frame_sink, @ref b_sink_bridge_get_imu_sink and
+ * @ref b_sink_bridge_get_timing_sink, so it doesn't need to know about the
+ * bridge. Frame, IMU and timing event sources are indexed separately, which
+ * index the producer uses for what is up to it and the consumers.
  *
  * The receiving context can keep references to frames, in queues for example,
  * for longer than the sending context lives. If the frames' memory belongs to
@@ -52,11 +59,12 @@ extern "C" {
  *
  * The receiving side is one context at a time. After
  * @ref b_sink_bridge_attach consumers add their sinks to the sources from
- * @ref b_sink_bridge_get_frame_source and @ref b_sink_bridge_get_timing_source.
- * When the receiving context is broken apart all of its sinks are dropped, so
- * consumers living in it don't need to remove them, and must add them again
- * after the next attach. Sinks destroyed before the receiving context, like a
- * controller that is unplugged, must be removed.
+ * @ref b_sink_bridge_get_frame_source, @ref b_sink_bridge_get_imu_source and
+ * @ref b_sink_bridge_get_timing_source. When the receiving context is broken
+ * apart all of its sinks are dropped, so consumers living in it don't need to
+ * remove them, and must add them again after the next attach. Sinks destroyed
+ * before the receiving context, like a controller that is unplugged, must be
+ * removed.
  *
  * @ingroup base
  */
@@ -88,6 +96,14 @@ struct xrt_frame_sink *
 b_sink_bridge_get_frame_sink(struct b_sink_bridge *bsb, uint32_t index);
 
 /*!
+ * Sink for the producer to push IMU samples for IMU source @p index into.
+ *
+ * @public @memberof b_sink_bridge
+ */
+struct xrt_imu_sink *
+b_sink_bridge_get_imu_sink(struct b_sink_bridge *bsb, uint32_t index);
+
+/*!
  * Sink for the producer to push timing events for timing event source
  * @p index into.
  *
@@ -104,6 +120,15 @@ b_sink_bridge_get_timing_sink(struct b_sink_bridge *bsb, uint32_t index);
  */
 struct xrt_frame_source *
 b_sink_bridge_get_frame_source(struct b_sink_bridge *bsb, uint32_t index);
+
+/*!
+ * Receiving side IMU source @p index, adding sinks to it fails when the bridge
+ * isn't attached.
+ *
+ * @public @memberof b_sink_bridge
+ */
+struct xrt_imu_source *
+b_sink_bridge_get_imu_source(struct b_sink_bridge *bsb, uint32_t index);
 
 /*!
  * Receiving side timing event source @p index, adding sinks to it fails when

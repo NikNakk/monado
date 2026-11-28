@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
- * @brief  Moves frames and timing events between two frame contexts.
+ * @brief  Moves frames, IMU samples and timing events between two frame contexts.
  * @author Jakob Bornecrantz <tbornecrantz@nvidia.com>
  * @ingroup base
  */
@@ -25,6 +25,17 @@ struct b_sink_bridge_frame
 	struct xrt_frame_source source;
 
 	struct xrt_frame_sink *sinks[B_SINK_BRIDGE_MAX_SINKS];
+};
+
+struct b_sink_bridge_imu
+{
+	//! Sending side.
+	struct xrt_imu_sink sink;
+
+	//! Receiving side.
+	struct xrt_imu_source source;
+
+	struct xrt_imu_sink *sinks[B_SINK_BRIDGE_MAX_SINKS];
 };
 
 struct b_sink_bridge_timing
@@ -63,6 +74,7 @@ struct b_sink_bridge
 	bool recv_in_context;
 
 	struct b_sink_bridge_frame frames[B_SINK_BRIDGE_MAX_FRAME_SOURCES];
+	struct b_sink_bridge_imu imus[B_SINK_BRIDGE_MAX_IMU_SOURCES];
 	struct b_sink_bridge_timing timings[B_SINK_BRIDGE_MAX_TIMING_SOURCES];
 };
 
@@ -102,6 +114,22 @@ push_frame(struct b_sink_bridge *bsb, uint32_t index, struct xrt_frame *xf)
 		for (size_t i = 0; i < ARRAY_SIZE(f->sinks); i++) {
 			if (f->sinks[i] != NULL) {
 				xrt_sink_push_frame(f->sinks[i], xf);
+			}
+		}
+	}
+	os_rwlock_unlock(&bsb->lock);
+}
+
+static void
+push_imu(struct b_sink_bridge *bsb, uint32_t index, struct xrt_imu_sample *sample)
+{
+	struct b_sink_bridge_imu *imu = &bsb->imus[index];
+
+	os_rwlock_read_lock(&bsb->lock);
+	if (bsb->sending && bsb->receiving) {
+		for (size_t i = 0; i < ARRAY_SIZE(imu->sinks); i++) {
+			if (imu->sinks[i] != NULL) {
+				xrt_sink_push_imu(imu->sinks[i], sample);
 			}
 		}
 	}
@@ -160,6 +188,42 @@ frame_source_remove_sink(struct b_sink_bridge *bsb, uint32_t index, struct xrt_f
 	os_rwlock_unlock(&bsb->lock);
 }
 
+static xrt_result_t
+imu_source_add_sink(struct b_sink_bridge *bsb, uint32_t index, struct xrt_imu_sink *xs)
+{
+	struct b_sink_bridge_imu *imu = &bsb->imus[index];
+	xrt_result_t xret = XRT_ERROR_ALLOCATION;
+
+	os_rwlock_write_lock(&bsb->lock);
+	if (!bsb->receiving) {
+		xret = XRT_ERROR_INVALID_ARGUMENT;
+	}
+	for (size_t i = 0; bsb->receiving && i < ARRAY_SIZE(imu->sinks); i++) {
+		if (imu->sinks[i] == NULL) {
+			imu->sinks[i] = xs;
+			xret = XRT_SUCCESS;
+			break;
+		}
+	}
+	os_rwlock_unlock(&bsb->lock);
+
+	return xret;
+}
+
+static void
+imu_source_remove_sink(struct b_sink_bridge *bsb, uint32_t index, struct xrt_imu_sink *xs)
+{
+	struct b_sink_bridge_imu *imu = &bsb->imus[index];
+
+	os_rwlock_write_lock(&bsb->lock);
+	for (size_t i = 0; i < ARRAY_SIZE(imu->sinks); i++) {
+		if (imu->sinks[i] == xs) {
+			imu->sinks[i] = NULL;
+		}
+	}
+	os_rwlock_unlock(&bsb->lock);
+}
+
 static int
 timing_source_add_sink(struct b_sink_bridge *bsb, uint32_t index, struct t_timing_event_sink *sink)
 {
@@ -201,6 +265,7 @@ timing_source_remove_sink(struct b_sink_bridge *bsb, uint32_t index, struct t_ti
  */
 
 #define FRAME_FROM(PTR, FIELD, IDX) BRIDGE_FROM(PTR, struct b_sink_bridge_frame, FIELD, frames, IDX)
+#define IMU_FROM(PTR, FIELD, IDX) BRIDGE_FROM(PTR, struct b_sink_bridge_imu, FIELD, imus, IDX)
 #define TIMING_FROM(PTR, FIELD, IDX) BRIDGE_FROM(PTR, struct b_sink_bridge_timing, FIELD, timings, IDX)
 
 #define DEFINE_FRAME_FUNCS(IDX)                                                                                        \
@@ -217,6 +282,20 @@ timing_source_remove_sink(struct b_sink_bridge *bsb, uint32_t index, struct t_ti
 		frame_source_remove_sink(FRAME_FROM(xfsrc, source, IDX), IDX, xs);                                     \
 	}
 
+#define DEFINE_IMU_FUNCS(IDX)                                                                                          \
+	static void push_imu_##IDX(struct xrt_imu_sink *xs, struct xrt_imu_sample *sample)                             \
+	{                                                                                                              \
+		push_imu(IMU_FROM(xs, sink, IDX), IDX, sample);                                                        \
+	}                                                                                                              \
+	static xrt_result_t imu_add_sink_##IDX(struct xrt_imu_source *xisrc, struct xrt_imu_sink *xs)                  \
+	{                                                                                                              \
+		return imu_source_add_sink(IMU_FROM(xisrc, source, IDX), IDX, xs);                                     \
+	}                                                                                                              \
+	static void imu_remove_sink_##IDX(struct xrt_imu_source *xisrc, struct xrt_imu_sink *xs)                       \
+	{                                                                                                              \
+		imu_source_remove_sink(IMU_FROM(xisrc, source, IDX), IDX, xs);                                         \
+	}
+
 #define DEFINE_TIMING_FUNCS(IDX)                                                                                       \
 	static void push_timing_event_##IDX(struct t_timing_event_sink *sink, const struct t_timing_event *event)      \
 	{                                                                                                              \
@@ -231,11 +310,17 @@ timing_source_remove_sink(struct b_sink_bridge *bsb, uint32_t index, struct t_ti
 		timing_source_remove_sink(TIMING_FROM(source, source, IDX), IDX, sink);                                \
 	}
 
+static_assert(B_SINK_BRIDGE_MAX_IMU_SOURCES == XRT_TRACKING_MAX_IMUS,
+              "B_SINK_BRIDGE_MAX_IMU_SOURCES must match XRT_TRACKING_MAX_IMUS");
+
 XRT_TRACKING_FOR_EACH_FRAME_SOURCE(DEFINE_FRAME_FUNCS)
+XRT_TRACKING_FOR_EACH_IMU(DEFINE_IMU_FUNCS)
 XRT_TRACKING_FOR_EACH_FRAME_SOURCE(DEFINE_TIMING_FUNCS)
 #undef DEFINE_FRAME_FUNCS
+#undef DEFINE_IMU_FUNCS
 #undef DEFINE_TIMING_FUNCS
 #undef FRAME_FROM
+#undef IMU_FROM
 #undef TIMING_FROM
 #undef BRIDGE_FROM
 
@@ -245,6 +330,14 @@ XRT_TRACKING_FOR_EACH_FRAME_SOURCE(DEFINE_TIMING_FUNCS)
 		f->sink.push_frame = push_frame_##IDX;                                                                 \
 		f->source.add_sink = frame_add_sink_##IDX;                                                             \
 		f->source.remove_sink = frame_remove_sink_##IDX;                                                       \
+	} while (false);
+
+#define SETUP_IMU(IDX)                                                                                                 \
+	do {                                                                                                           \
+		struct b_sink_bridge_imu *imu = &bsb->imus[IDX];                                                       \
+		imu->sink.push_imu = push_imu_##IDX;                                                                   \
+		imu->source.add_sink = imu_add_sink_##IDX;                                                             \
+		imu->source.remove_sink = imu_remove_sink_##IDX;                                                       \
 	} while (false);
 
 #define SETUP_TIMING(IDX)                                                                                              \
@@ -288,6 +381,9 @@ recv_break_apart(struct xrt_frame_node *node)
 	for (size_t i = 0; i < ARRAY_SIZE(bsb->frames); i++) {
 		U_ZERO_ARRAY(bsb->frames[i].sinks);
 	}
+	for (size_t i = 0; i < ARRAY_SIZE(bsb->imus); i++) {
+		U_ZERO_ARRAY(bsb->imus[i].sinks);
+	}
 	for (size_t i = 0; i < ARRAY_SIZE(bsb->timings); i++) {
 		U_ZERO_ARRAY(bsb->timings[i].sinks);
 	}
@@ -327,8 +423,10 @@ b_sink_bridge_create(struct xrt_frame_context *send_xfctx, struct b_sink_bridge 
 	}
 
 	XRT_TRACKING_FOR_EACH_FRAME_SOURCE(SETUP_FRAME)
+	XRT_TRACKING_FOR_EACH_IMU(SETUP_IMU)
 	XRT_TRACKING_FOR_EACH_FRAME_SOURCE(SETUP_TIMING)
 #undef SETUP_FRAME
+#undef SETUP_IMU
 #undef SETUP_TIMING
 
 	bsb->ref.count = 1;
@@ -370,6 +468,13 @@ b_sink_bridge_get_frame_sink(struct b_sink_bridge *bsb, uint32_t index)
 	return &bsb->frames[index].sink;
 }
 
+struct xrt_imu_sink *
+b_sink_bridge_get_imu_sink(struct b_sink_bridge *bsb, uint32_t index)
+{
+	assert(index < ARRAY_SIZE(bsb->imus));
+	return &bsb->imus[index].sink;
+}
+
 struct t_timing_event_sink *
 b_sink_bridge_get_timing_sink(struct b_sink_bridge *bsb, uint32_t index)
 {
@@ -382,6 +487,13 @@ b_sink_bridge_get_frame_source(struct b_sink_bridge *bsb, uint32_t index)
 {
 	assert(index < ARRAY_SIZE(bsb->frames));
 	return &bsb->frames[index].source;
+}
+
+struct xrt_imu_source *
+b_sink_bridge_get_imu_source(struct b_sink_bridge *bsb, uint32_t index)
+{
+	assert(index < ARRAY_SIZE(bsb->imus));
+	return &bsb->imus[index].source;
 }
 
 struct t_timing_event_source *
