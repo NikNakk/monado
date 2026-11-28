@@ -5,6 +5,8 @@ add_library(
 	base_sinks STATIC
 	b_frame_source.c
 	b_frame_source.h
+	b_imu_source.c
+	b_imu_source.h
 	b_sink_bridge.c
 	b_sink_bridge.h
 	b_timing_source.c
