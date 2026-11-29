@@ -32,6 +32,7 @@ validation and limitations.
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `XRT_MACOS_PRESENTER` | `wsi` | `wsi`: calibrated CV-paced Vulkan WSI (default since 22 November 2026; invalid values also select it); `wsi-adaptive`: adaptive display-timing WSI; `native`: Metal presenter, the fallback for PS VR2 passthrough. Read once per process and applies to service and hosted compositors. |
+| `XRT_MACOS_10BIT` | `0` | `1`: the WSI presenter with the graphics compositor prefers a packed 10-bit sRGB-tagged swapchain (the mesh shader does the sRGB encoding), and the Metal client also lists `RGBA16Float`, last. Set it for the service and the client. A single projection layer keeps its precision; other layers still go through 8-bit scratch images. No HDR signalling. Not yet validated on the headset. |
 | `XRT_MACOS_WSI_GENERIC_LATCH_US` | `0` | With `wsi-adaptive`, how long after the desired present time GPU work may finish. |
 | `XRT_MACOS_WSI_PASSTHROUGH` | `0` | Enable GPU-ordered Vulkan camera composition with the compute compositor. |
 | `SIMULATED_DESKTOP` | `0` | Run the simulated HMD in a window on the built-in display, steered with the trackpad. Implies `SIMULATED_ENABLE`. With `QWERTY_ENABLE=1`, the window drives qwerty's HMD and controllers instead. See [the desktop simulation note](macos-desktop-simulation.md). |
