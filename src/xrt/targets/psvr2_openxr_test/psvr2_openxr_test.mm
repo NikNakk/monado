@@ -982,6 +982,10 @@ struct application
 	//! --lens-images: one still image per eye, filling its field of view, instead of the scene.
 	std::array<std::string, 2> lens_image_paths;
 	std::vector<id<MTLTexture>> lens_textures;
+	//! --bit-depth-image: a photo and shallow ramps, switching between an 8-bit and an FP16 source.
+	std::string bit_depth_path;
+	std::array<std::vector<id<MTLTexture>>, 2> bit_depth_textures; // [0]: 8-bit source, [1]: FP16
+	bool bit_depth_fine = false;
 	//! Size of the head-relative input panels (1 = full, 0 = hidden); 'p' in the terminal cycles it.
 	float controller_panel_scale = 1.0f;
 	controller_survey_capture controller_survey;
@@ -1696,6 +1700,12 @@ choose_swapchain_format(application &app)
 	std::vector<int64_t> formats(format_count);
 	check_xr(app.xr.enumerate_swapchain_formats(app.session, format_count, &format_count, formats.data()),
 	         "xrEnumerateSwapchainFormats(list)");
+
+	if (!app.bit_depth_path.empty()) {
+		if (std::find(formats.begin(), formats.end(), (int64_t)MTLPixelFormatRGBA16Float) == formats.end())
+			fatal("runtime did not expose RGBA16Float: set XRT_MACOS_10BIT=1 for this client too");
+		return MTLPixelFormatRGBA16Float;
+	}
 
 	const std::array<MTLPixelFormat, 4> preferred = {
 	    MTLPixelFormatBGRA8Unorm,
@@ -3309,9 +3319,100 @@ load_lens_textures(application &app)
 	}
 }
 
+/*
+ * --bit-depth-image: both textures go through the same FP16 swapchain and the
+ * same compositor output. Only the source differs, so a visible difference
+ * means the output carries more than 8 bits. The chart is placed in tangent
+ * space around straight ahead, with the same angular size in each direction.
+ */
+static void
+load_bit_depth_textures(application &app)
+{
+	NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:app.bit_depth_path.c_str()]];
+	CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
+	CGImageRef image = source ? CGImageSourceCreateImageAtIndex(source, 0, nullptr) : nullptr;
+	if (source)
+		CFRelease(source);
+	if (!image)
+		fatal("could not read --bit-depth-image");
+	const size_t pw = CGImageGetWidth(image), ph = CGImageGetHeight(image);
+	std::vector<uint16_t> photo(pw * ph * 4);
+	CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+	CGContextRef context =
+	    CGBitmapContextCreate(photo.data(), pw, ph, 16, pw * 8, space,
+	                          uint32_t(kCGImageAlphaPremultipliedLast) | uint32_t(kCGBitmapByteOrder16Little));
+	CGColorSpaceRelease(space);
+	if (!context)
+		fatal("could not create a 16-bit context for --bit-depth-image");
+	CGContextDrawImage(context, CGRectMake(0, 0, (CGFloat)pw, (CGFloat)ph), image);
+	CGContextRelease(context);
+	CGImageRelease(image);
+
+	const float half_width = 0.4f; // Tangent, about 44 degrees across.
+	const float half_height = half_width * (float)ph / (float)pw / 0.6f;
+	const float starts[4] = {0.0f, 0.03f, 0.08f, 0.40f};
+	const float spans[4] = {1.0f, 0.04f, 0.04f, 0.04f};
+	for (size_t i = 0; i < app.swapchains.size(); ++i) {
+		const size_t width = app.swapchains[i].width, height = app.swapchains[i].height;
+		const XrFovf &fov = app.views[i].fov;
+		const float left = tanf(fov.angleLeft), right = tanf(fov.angleRight);
+		const float up = tanf(fov.angleUp), down = tanf(fov.angleDown);
+		for (int fine = 0; fine < 2; ++fine) {
+			std::vector<__fp16> pixels(width * height * 4, (__fp16)0.0f);
+			for (size_t y = 0; y < height; ++y) {
+				const float ty = up + ((float)y + 0.5f) / (float)height * (down - up);
+				const float v = 0.5f - ty / (2.0f * half_height);
+				for (size_t x = 0; x < width; ++x) {
+					__fp16 *out = &pixels[(y * width + x) * 4];
+					out[3] = 1.0f;
+					const float tx = left + ((float)x + 0.5f) / (float)width * (right - left);
+					const float u = 0.5f + tx / (2.0f * half_width);
+					if (u < 0 || u >= 1 || v < 0 || v >= 1)
+						continue;
+					float code[3] = {};
+					if (v < 0.6f) {
+						const size_t sx = std::min(pw - 1, (size_t)(u * (float)pw));
+						const size_t sy = std::min(ph - 1, (size_t)(v / 0.6f * (float)ph));
+						for (int c = 0; c < 3; ++c)
+							code[c] = (float)photo[(sy * pw + sx) * 4 + c] / 65535.0f;
+					} else {
+						const float band = (v - 0.6f) / 0.1f;
+						const int index = std::min((int)band, 3);
+						if (band - (float)index < 0.15f)
+							continue;
+						code[0] = code[1] = code[2] = starts[index] + u * spans[index];
+					}
+					for (int c = 0; c < 3; ++c) {
+						const float value = fine ? code[c] : roundf(code[c] * 255.0f) / 255.0f;
+						out[c] = (__fp16)(value <= 0.04045f ? value / 12.92f
+						                                    : powf((value + 0.055f) / 1.055f, 2.4f));
+					}
+				}
+			}
+			MTLTextureDescriptor *descriptor =
+			    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+			                                                       width:width
+			                                                      height:height
+			                                                   mipmapped:NO];
+			descriptor.storageMode = MTLStorageModeShared;
+			id<MTLTexture> texture = [[app.command_queue device] newTextureWithDescriptor:descriptor];
+			[texture replaceRegion:MTLRegionMake2D(0, 0, width, height)
+			           mipmapLevel:0
+			             withBytes:pixels.data()
+			           bytesPerRow:width * 8];
+			app.bit_depth_textures[fine].push_back(texture);
+		}
+	}
+	fprintf(stderr, "psvr2-openxr-test: showing the 8-bit source\n");
+}
+
 static void
 render_lens_images(application &app)
 {
+	if (!app.bit_depth_path.empty() && app.bit_depth_textures[0].empty())
+		load_bit_depth_textures(app);
+	const std::vector<id<MTLTexture>> &textures =
+	    app.bit_depth_path.empty() ? app.lens_textures : app.bit_depth_textures[app.bit_depth_fine ? 1 : 0];
 	std::vector<uint32_t> image_indices(app.swapchains.size(), 0);
 	id<MTLCommandBuffer> command_buffer = [app.command_queue commandBuffer];
 	id<MTLBlitCommandEncoder> blit = nil;
@@ -3327,7 +3428,7 @@ render_lens_images(application &app)
 		if (blit == nil)
 			blit = [command_buffer blitCommandEncoder];
 		id<MTLTexture> target = (__bridge id<MTLTexture>)app.swapchains[i].images[image_indices[i]].texture;
-		[blit copyFromTexture:app.lens_textures[i] toTexture:target];
+		[blit copyFromTexture:textures[i] toTexture:target];
 	}
 	[blit endEncoding];
 	[command_buffer commit];
@@ -3373,7 +3474,7 @@ render_frame(application &app)
 					update_standard_foveation(app, app.fb_sparse_frame < 12);
 				}
 				@autoreleasepool {
-					if (!app.lens_textures.empty()) {
+					if (!app.lens_textures.empty() || !app.bit_depth_path.empty()) {
 						render_lens_images(app);
 					} else {
 						render_views(app, frame_state.predictedDisplayTime);
@@ -3504,7 +3605,7 @@ set_foveation_profile(application &app, int index)
 static void
 initialize_terminal_controls(application &app)
 {
-	if ((!app.gaze_foveation && !app.test_generic_controller) || !isatty(STDIN_FILENO)) {
+	if ((!app.gaze_foveation && !app.test_generic_controller && app.bit_depth_path.empty()) || !isatty(STDIN_FILENO)) {
 		return;
 	}
 	app.terminal_input.old_flags = fcntl(STDIN_FILENO, F_GETFL, 0);
@@ -3525,6 +3626,9 @@ initialize_terminal_controls(application &app)
 		fprintf(stderr,
 		        "psvr2-openxr-test: live foveation controls: 1=reference 2=strong 3=aggressive "
 		        "4=aggressive-plus 5=near-extreme 6=extreme, [ ]=step, r=reference\n");
+	}
+	if (!app.bit_depth_path.empty()) {
+		fprintf(stderr, "psvr2-openxr-test: Return toggles, 8 or 1 selects 8-bit or 10-bit, q quits\n");
 	}
 	if (app.test_generic_controller) {
 		fprintf(stderr, "psvr2-openxr-test: p cycles the input panel size (100%%, 50%%, 30%%, hidden)\n");
@@ -3567,6 +3671,16 @@ poll_terminal_controls(application &app)
 				        : sizes[next] == 1.0f ? "100%"
 				        : sizes[next] == 0.5f ? "50%"
 				                              : "30%");
+				continue;
+			}
+			if (!app.bit_depth_path.empty()) {
+				if (key == 'q') {
+					app.exit_requested = true;
+				} else if (key == '\n' || key == '\r' || key == ' ' || key == '8' || key == '1') {
+					app.bit_depth_fine = key == '1' || (key != '8' && !app.bit_depth_fine);
+					fprintf(stderr, "psvr2-openxr-test: showing the %s source\n",
+					        app.bit_depth_fine ? "FP16 (10-bit)" : "8-bit");
+				}
 				continue;
 			}
 			if (!app.gaze_foveation) {
@@ -3701,6 +3815,7 @@ run(int argc, char **argv)
 	bool standard_eye_foveation = false;
 	bool fb_sparse_check = false;
 	int foveation_profile_index = 0;
+	std::string bit_depth_path;
 	std::array<std::string, 2> lens_image_paths;
 	uint32_t frame_limit = 0;
 	for (int i = 1; i < argc; ++i) {
@@ -3749,6 +3864,10 @@ run(int argc, char **argv)
 				fatal("--lens-images requires LEFT.png RIGHT.png");
 			lens_image_paths = {argv[i + 1], argv[i + 2]};
 			i += 2;
+		} else if (strcmp(argv[i], "--bit-depth-image") == 0) {
+			if (i + 1 >= argc)
+				fatal("--bit-depth-image requires PHOTO.png");
+			bit_depth_path = argv[++i];
 		} else if (strcmp(argv[i], "--animate") == 0) {
 			animate = true;
 		} else if (strcmp(argv[i], "--gaze") == 0) {
@@ -3877,6 +3996,11 @@ run(int argc, char **argv)
 		fatal(
 		    "--lens-images cannot be combined with depth, survey, foveation, rate-map or passthrough-only "
 		    "modes");
+	app.bit_depth_path = bit_depth_path;
+	if (!app.bit_depth_path.empty() &&
+	    (!lens_image_paths[0].empty() || submit_depth_layer || survey_output || standard_foveation ||
+	     gaze_foveation || unity_rate_map || passthrough_only || test_generic_controller))
+		fatal("--bit-depth-image cannot be combined with other scene modes");
 	app.lens_image_paths = lens_image_paths;
 	app.test_gaze = test_gaze;
 	app.test_generic_controller = test_generic_controller;
