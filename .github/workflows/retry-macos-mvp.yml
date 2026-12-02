@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: BSL-1.0
+# Copyright 2026, Nick Kennedy
+name: Retry macOS MVP runner acquisition
+
+on:
+  workflow_run:
+    workflows: [macOS MVP]
+    branches: [macos-inproc-mvk]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: macos-mvp-runner-retry-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.workflow_id == 419885777 &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt < 5
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      actions: write
+      checks: read
+      pull-requests: read
+    steps:
+      - name: Retry only the current PR's unacquired macOS job
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          INITIAL_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        shell: bash
+        run: |
+          api="repos/$GH_REPO"
+          run_api="$api/actions/runs/$RUN_ID"
+          attempt=$INITIAL_ATTEMPT
+
+          while (( attempt < 5 )); do
+            run=$(gh api "$run_api")
+            current_attempt=$(jq -r '.run_attempt' <<< "$run")
+            status=$(jq -r '.status' <<< "$run")
+            if (( current_attempt > attempt )); then
+              echo "Another retry already advanced this run."
+              exit 0
+            fi
+            # Follow the attempts we start even if GitHub does not emit another completion event.
+            if (( current_attempt < attempt )) || [[ "$status" != completed ]]; then
+              sleep 30
+              continue
+            fi
+            if ! jq -e '.conclusion == "failure" and
+                any(.pull_requests[]; .number == 9 and .base.ref == "github-ci" and
+                    .head.ref == "macos-inproc-mvk")' <<< "$run" > /dev/null; then
+              exit 0
+            fi
+
+            job=$(gh api "$run_api/attempts/$attempt/jobs" --jq '
+              .jobs[] | select(.name == "macOS arm64 build and tests" and
+                .conclusion == "cancelled" and (.steps | length) == 0) | .id')
+            if [[ -z "$job" ]]; then
+              echo "The macOS job ran or was not cancelled."
+              exit 0
+            fi
+            annotations=$(gh api "$api/check-runs/$job/annotations")
+            if ! jq -e 'any(.[]; (.message | ascii_downcase) |
+                contains("the job was not acquired by runner of type hosted"))' <<< "$annotations" > /dev/null; then
+              echo "No hosted runner acquisition failure was recorded."
+              exit 0
+            fi
+
+            pr=$(gh api "$api/pulls/9")
+            latest=$(gh api "$api/actions/workflows/419885777/runs?branch=macos-inproc-mvk&event=pull_request&per_page=1" \
+              --jq '.workflow_runs[0].id')
+            if [[ "$latest" != "$RUN_ID" ]] || ! jq -e --arg sha "$HEAD_SHA" --arg repo "$GH_REPO" '
+                .state == "open" and .base.ref == "github-ci" and .head.ref == "macos-inproc-mvk" and
+                .head.repo.full_name == $repo and .head.sha == $sha' <<< "$pr" > /dev/null; then
+              echo "PR #9 no longer points to this CI run."
+              exit 0
+            fi
+
+            attempt=$((attempt + 1))
+            echo "Retrying macOS job $job (attempt $attempt of 5)."
+            gh api --method POST "$api/actions/jobs/$job/rerun"
+          done
