@@ -1120,7 +1120,7 @@ create_instance(application &app)
 	}
 
 	std::vector<const char *> extensions = {XR_KHR_METAL_ENABLE_EXTENSION_NAME};
-	if (getenv("PSVR2_TEST_REFRESH_CYCLE") != nullptr) {
+	if (getenv("PSVR2_TEST_REFRESH_CYCLE") != nullptr || getenv("PSVR2_TEST_CALIBRATION_HZ") != nullptr) {
 		if (!has_extension(app.xr, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME)) {
 			fatal("refresh integration test requires XR_FB_display_refresh_rate");
 		}
@@ -1158,7 +1158,7 @@ create_instance(application &app)
 	create_info.enabledExtensionNames = extensions.data();
 	check_xr(app.xr.create_instance(&create_info, &app.instance), "xrCreateInstance");
 	load_instance_xr_functions(app.xr, app.instance);
-	if (getenv("PSVR2_TEST_REFRESH_CYCLE") != nullptr) {
+	if (getenv("PSVR2_TEST_REFRESH_CYCLE") != nullptr || getenv("PSVR2_TEST_CALIBRATION_HZ") != nullptr) {
 		load_xr_proc(app.xr.get_instance_proc_addr, app.instance, "xrEnumerateDisplayRefreshRatesFB",
 		             &app.xr.enumerate_refresh);
 		load_xr_proc(app.xr.get_instance_proc_addr, app.instance, "xrGetDisplayRefreshRateFB",
@@ -3184,6 +3184,20 @@ render_views(application &app, XrTime predicted_display_time)
 	}
 }
 
+// Calibration is enabled only by the external lens-image runner.
+static float
+calibration_hz()
+{
+	const char *value = getenv("PSVR2_TEST_CALIBRATION_HZ");
+	if (value == nullptr)
+		return 0.0f;
+	if (strcmp(value, "90") == 0)
+		return 90.0f;
+	if (strcmp(value, "120") == 0)
+		return 120.0f;
+	fatal("PSVR2_TEST_CALIBRATION_HZ must be 90 or 120");
+}
+
 static bool
 poll_events(application &app)
 {
@@ -3197,7 +3211,8 @@ poll_events(application &app)
 			if (state_changed->state == XR_SESSION_STATE_READY && !app.session_running) {
 				if (app.xr.request_refresh != nullptr && app.controller_survey.directory.empty()) {
 					const auto before = std::chrono::steady_clock::now();
-					check_xr(app.xr.request_refresh(app.session, 90.0f),
+					const float requested = calibration_hz() > 0 ? calibration_hz() : 90.0f;
+					check_xr(app.xr.request_refresh(app.session, requested),
 					         "xrRequestDisplayRefreshRateFB(before begin)");
 					const auto elapsed =
 					    std::chrono::duration<double>(std::chrono::steady_clock::now() - before)
@@ -3205,7 +3220,7 @@ poll_events(application &app)
 					float current = 0;
 					check_xr(app.xr.get_refresh(app.session, &current),
 					         "xrGetDisplayRefreshRateFB(before begin)");
-					if (fabsf(current - 90.0f) > 0.5f || elapsed >= 5.0) {
+					if (fabsf(current - requested) > 0.5f || elapsed >= 5.0) {
 						fatal(
 						    "idle refresh request failed or waited for the inactive "
 						    "compositor");
@@ -3449,6 +3464,24 @@ render_frame(application &app)
 		usleep((useconds_t)delay_us);
 	}
 	check_xr(app.xr.end_frame(app.session, &end_info), "xrEndFrame");
+	if (const float requested = calibration_hz(); requested > 0) {
+		static bool reported = false;
+		if (app.lens_textures.size() != 2)
+			fatal("Calibration mode requires --lens-images");
+		if (submit_projection && !reported) {
+			float current = 0;
+			check_xr(app.xr.get_refresh(app.session, &current), "xrGetDisplayRefreshRateFB(calibration)");
+			if (fabsf(current - requested) > 0.5f)
+				fatal("Calibration refresh changed");
+			printf("{\"event\":\"xr-submitted\",\"refreshHz\":%.3f,\"format\":%llu}\n",
+			       current, (unsigned long long)app.color_format);
+			fflush(stdout);
+			reported = true;
+		} else if (reported && !submit_projection) {
+			fatal("Calibration projection lost tracking or visibility");
+		}
+		return;
+	}
 	if (!app.controller_survey.directory.empty())
 		return; // Keep survey refresh/load stable.
 	if (app.xr.request_refresh != nullptr && (stress_frame == 90 || stress_frame == 270 || stress_frame == 450)) {
