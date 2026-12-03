@@ -51,10 +51,12 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 
+#include "comp_macos_panel_mapping.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libproc.h>
+#include <limits.h>
 #include <math.h>
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
@@ -213,6 +215,19 @@ enum present_mode
 	PRESENT_IMMEDIATE,
 };
 
+enum color_pattern
+{
+	COLOR_PATTERN_NONE,
+	COLOR_PATTERN_SDR8,
+	COLOR_PATTERN_SDR10,
+	COLOR_PATTERN_EDR,
+	COLOR_PATTERN_EDR_STEP,
+	COLOR_PATTERN_PQ_STEP,
+	COLOR_PATTERN_SDR_STEP,
+	COLOR_PATTERN_PANEL_MEASURE,
+	COLOR_PATTERN_PANEL_MAPPED,
+};
+
 struct probe_options
 {
 	enum probe_role role;
@@ -223,6 +238,10 @@ struct probe_options
 	double min_duration_us;
 	const char *out_prefix;
 	bool realtime;
+	bool list_displays;
+	enum color_pattern color_pattern;
+	const char *panel_profile;
+	float panel_code;
 
 	/*
 	 * Render at most once per wake, for the newest vblank. Without this a
@@ -313,6 +332,9 @@ print_usage(const char *argv0)
 	        "          [--process-type Interactive|Adaptive]\n"
 	        "       %s --role bootout-host\n"
 	        "       %s --role query --pid PID\n"
+	        "       %s --list-displays\n"
+	        "       %s --color-pattern sdr8|sdr10|edr|edr-step|pq-step|sdr-step|panel-measure|panel-mapped --display N\n"
+	        "          [--seconds S] [--panel-code CODE (panel-measure) | --panel-profile PATH (panel-mapped)]\n"
 	        "\n"
 	        "  MODE          direct, hosted-local, hosted (timing, run from a terminal)\n"
 	        "                handoff (swap between two hosted clients, run from a terminal)\n"
@@ -342,7 +364,7 @@ print_usage(const char *argv0)
 	        "  --seconds S   how long to render or load the CPU (default 20)\n"
 	        "  --warmup S    wait before connecting, so Game Mode can engage (default 5)\n"
 	        "  --cpu-load N  busy threads at user-interactive QoS (default 0)\n",
-	        argv0, argv0, argv0, argv0);
+	        argv0, argv0, argv0, argv0, argv0, argv0);
 }
 
 static bool
@@ -371,6 +393,7 @@ parse_options(int argc, char **argv, struct probe_options *opts)
 	    .peer_fd = -1,
 	    .control_fd = -1,
 	    .context_fd = -1,
+	    .panel_code = -1.0f,
 	};
 
 	for (int i = 1; i < argc; i++) {
@@ -381,11 +404,44 @@ parse_options(int argc, char **argv, struct probe_options *opts)
 		if (strncmp(arg, "-psn_", 5) == 0) {
 			continue;
 		}
+		if (strcmp(arg, "--list-displays") == 0) {
+			opts->list_displays = true;
+			continue;
+		}
 		if (value == NULL) {
 			return false;
 		}
 
-		if (strcmp(arg, "--role") == 0) {
+		if (strcmp(arg, "--color-pattern") == 0) {
+			if (strcmp(value, "sdr8") == 0) {
+				opts->color_pattern = COLOR_PATTERN_SDR8;
+			} else if (strcmp(value, "sdr10") == 0) {
+				opts->color_pattern = COLOR_PATTERN_SDR10;
+			} else if (strcmp(value, "edr") == 0) {
+				opts->color_pattern = COLOR_PATTERN_EDR;
+			} else if (strcmp(value, "edr-step") == 0) {
+				opts->color_pattern = COLOR_PATTERN_EDR_STEP;
+			} else if (strcmp(value, "pq-step") == 0) {
+				opts->color_pattern = COLOR_PATTERN_PQ_STEP;
+			} else if (strcmp(value, "sdr-step") == 0) {
+				opts->color_pattern = COLOR_PATTERN_SDR_STEP;
+			} else if (strcmp(value, "panel-measure") == 0) {
+				opts->color_pattern = COLOR_PATTERN_PANEL_MEASURE;
+			} else if (strcmp(value, "panel-mapped") == 0) {
+				opts->color_pattern = COLOR_PATTERN_PANEL_MAPPED;
+			} else {
+				return false;
+			}
+		} else if (strcmp(arg, "--panel-profile") == 0) {
+			opts->panel_profile = value;
+		} else if (strcmp(arg, "--panel-code") == 0) {
+			char *end = NULL;
+			float code = strtof(value, &end);
+			if (end == value || *end != '\0' || !isfinite(code) || code < 0 || code > 1) {
+				return false;
+			}
+			opts->panel_code = code;
+		} else if (strcmp(arg, "--role") == 0) {
 			if (strcmp(value, "host") == 0) {
 				opts->role = PROBE_ROLE_HOST;
 			} else if (strcmp(value, "client") == 0) {
@@ -428,7 +484,12 @@ parse_options(int argc, char **argv, struct probe_options *opts)
 				return false;
 			}
 		} else if (strcmp(arg, "--display") == 0) {
-			opts->display_index = atoi(value);
+			char *end = NULL;
+			long index = strtol(value, &end, 10);
+			if (end == value || *end != '\0' || index < -1 || index > INT_MAX) {
+				return false;
+			}
+			opts->display_index = (int)index;
 		} else if (strcmp(arg, "--seconds") == 0) {
 			opts->seconds = atof(value);
 		} else if (strcmp(arg, "--min-duration-us") == 0) {
@@ -498,6 +559,16 @@ parse_options(int argc, char **argv, struct probe_options *opts)
 		i++;
 	}
 
+	if ((opts->color_pattern == COLOR_PATTERN_PANEL_MEASURE) != (opts->panel_code >= 0) ||
+	    (opts->color_pattern == COLOR_PATTERN_PANEL_MAPPED) != (opts->panel_profile != NULL)) {
+		return false;
+	}
+	if (opts->list_displays || opts->color_pattern != COLOR_PATTERN_NONE) {
+		return opts->role == PROBE_ROLE_HOST && opts->mode == PROBE_MODE_DIRECT &&
+		       (opts->list_displays
+		            ? opts->color_pattern == COLOR_PATTERN_NONE
+		            : opts->display_index >= 0 && isfinite(opts->seconds) && opts->seconds > 0.0);
+	}
 	return opts->seconds > 0.0 && opts->cpu_load >= 0 && opts->warmup >= 0.0 && opts->swap_every > 0.0;
 }
 
@@ -1425,6 +1496,276 @@ create_headset_window(NSScreen *screen)
 	window.level = NSMainMenuWindowLevel + 1;
 	window.releasedWhenClosed = NO;
 	return window;
+}
+
+static void
+print_color_display(NSScreen *screen, NSUInteger index)
+{
+	CGDirectDisplayID display = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+	CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
+	const char *display_profile = screen.colorSpace.localizedName.UTF8String;
+	fprintf(stderr,
+	        "COLOR_PROBE display=%lu name='%s' id=%u vendor=0x%04x product=0x%04x "
+	        "pixels=%zux%zu refresh=%.3f Hz EDR_current=%.3f EDR_potential=%.3f EDR_reference=%.3f\n",
+	        (unsigned long)index, screen.localizedName.UTF8String, display, CGDisplayVendorNumber(display),
+	        CGDisplayModelNumber(display), mode ? CGDisplayModeGetPixelWidth(mode) : 0,
+	        mode ? CGDisplayModeGetPixelHeight(mode) : 0, mode ? CGDisplayModeGetRefreshRate(mode) : 0,
+	        screen.maximumExtendedDynamicRangeColorComponentValue,
+	        screen.maximumPotentialExtendedDynamicRangeColorComponentValue,
+	        screen.maximumReferenceExtendedDynamicRangeColorComponentValue);
+	if (mode != NULL) {
+		CGDisplayModeRelease(mode);
+	}
+	fprintf(stderr, "COLOR_PROBE display_profile='%s'\n", display_profile != NULL ? display_profile : "unknown");
+}
+
+struct color_pattern_params
+{
+	uint32_t edr;
+	uint32_t left_panel_only;
+	float patch_level;
+	uint32_t fixed_patch;
+	uint32_t calibrated;
+	uint32_t pq;
+	struct macos_panel_mapping mapping;
+};
+
+// The static chart repeats on both panels. The step test uses one fixed patch.
+static NSString *const color_pattern_shader =
+    @"#include <metal_stdlib>\n"
+     "using namespace metal;\n" MACOS_PANEL_MAPPING_METAL
+     "struct Vertex { float4 position [[position]]; float2 uv; };\n"
+     "struct Pattern { uint edr; uint left_panel_only; float patch_level; uint fixed_patch; uint calibrated;\n"
+     "                 uint pq; PanelMapping mapping; };\n"
+     "float pq_from_nits(float nits) {\n"
+     "  float x = pow(saturate(nits / 10000.0f), 2610.0f / 16384.0f);\n"
+     "  return pow((3424.0f / 4096.0f + 2413.0f / 128.0f * x) /\n"
+     "             (1.0f + 2392.0f / 128.0f * x), 2523.0f / 32.0f);\n"
+     "}\n"
+     "vertex Vertex pattern_vertex(uint id [[vertex_id]]) {\n"
+     "  float2 uv = float2((id << 1) & 2, id & 2);\n"
+     "  return {float4(uv * float2(2, -2) + float2(-1, 1), 0, 1), uv};\n"
+     "}\n"
+     "fragment float4 pattern_fragment(Vertex in [[stage_in]], constant Pattern &pattern [[buffer(0)]]) {\n"
+     "  if (pattern.fixed_patch) {\n"
+     "    float2 center = float2(pattern.left_panel_only ? 0.25 : 0.50, 0.50);\n"
+     "    float half_width = pattern.left_panel_only ? 0.025 : 0.05;\n"
+     "    float2 distance = abs(in.uv - center);\n"
+     "    float value = distance.x < half_width && distance.y < 0.05 ? pattern.patch_level : 0;\n"
+     "    float3 rgb = float3(value);\n"
+     "    if (pattern.calibrated) rgb = panel_code(rgb, pattern.mapping);\n"
+     "    if (pattern.pq) rgb = float3(pq_from_nits(value * 100.0f));\n"
+     "    return float4(rgb, 1);\n"
+     "  }\n"
+     "  float2 uv = float2(fract(in.uv.x * 2), in.uv.y);\n"
+     "  float level = 0;\n"
+     "  bool left = abs(uv.x - 0.40) < 0.04;\n"
+     "  bool right = abs(uv.x - 0.60) < 0.04;\n"
+     "  if (left || right) {\n"
+     "    if (abs(uv.y - 0.40) < 0.04) level = left ? 1.0 : 1.25;\n"
+     "    if (abs(uv.y - 0.55) < 0.04) level = left ? 1.5 : 2.0;\n"
+     "  }\n"
+     "  if (uv.x > 0.25 && uv.x < 0.75 && uv.y > 0.68 && uv.y < 0.76) {\n"
+     "    level = mix(0.08, 0.12, (uv.x - 0.25) * 2);\n"
+     "    if (pattern.edr) level = pow((level + 0.055) / 1.055, 2.4);\n"
+     "  }\n"
+     "  if (!pattern.edr) level = min(level, 1.0f);\n"
+     "  return float4(level, level, level, 1);\n"
+     "}\n";
+
+static int
+present_color_pattern(CAMetalLayer *layer,
+                      id<MTLCommandQueue> queue,
+                      id<MTLRenderPipelineState> pipeline,
+                      struct color_pattern_params params,
+                      bool step_test,
+                      double seconds)
+{
+	__block atomic_uint presented = 0;
+	unsigned submitted = 0;
+	int result = 0;
+	const float levels[] = {1.0f, 2.0f, 1.0f, 1.5f, 1.0f, 1.25f};
+	const double step_seconds = 3.0;
+	double start = now_seconds();
+	size_t last_phase = SIZE_MAX;
+	do {
+		@autoreleasepool {
+			if (step_test) {
+				size_t phase = (size_t)((now_seconds() - start) / step_seconds);
+				float requested = levels[phase % (sizeof(levels) / sizeof(levels[0]))];
+				params.patch_level = params.edr || params.calibrated ? requested : 1.0f;
+				if (phase != last_phase) {
+					fprintf(stderr, "COLOR_PROBE step=%zu requested_white=%.2fx\n", phase + 1,
+					        requested);
+					last_phase = phase;
+				}
+			}
+			id<CAMetalDrawable> drawable = [layer nextDrawable];
+			id<MTLCommandBuffer> cmd = [queue commandBuffer];
+			if (drawable == nil || cmd == nil) {
+				fprintf(stderr, "COLOR_PROBE drawable or command buffer unavailable\n");
+				result = 1;
+				break;
+			}
+			MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+			pass.colorAttachments[0].texture = drawable.texture;
+			pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+			pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+			id<MTLRenderCommandEncoder> encoder = [cmd renderCommandEncoderWithDescriptor:pass];
+			[encoder setRenderPipelineState:pipeline];
+			[encoder setFragmentBytes:&params length:sizeof(params) atIndex:0];
+			[encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			[encoder endEncoding];
+			[drawable addPresentedHandler:^(id<MTLDrawable> d) {
+			  if (d.presentedTime > 0) {
+				  atomic_fetch_add_explicit(&presented, 1, memory_order_relaxed);
+			  }
+			}];
+			[cmd presentDrawable:drawable];
+			[cmd commit];
+			[cmd waitUntilCompleted];
+			if (cmd.status == MTLCommandBufferStatusError) {
+				fprintf(stderr, "COLOR_PROBE Metal render failed: %s\n",
+				        cmd.error.localizedDescription.UTF8String);
+				result = 1;
+				break;
+			}
+			submitted++;
+		}
+		// Resubmit the static pattern a few times per second.
+		[NSThread sleepForTimeInterval:0.25];
+	} while (now_seconds() - start < seconds);
+	unsigned shown = atomic_load_explicit(&presented, memory_order_relaxed);
+	fprintf(stderr, "COLOR_PROBE submitted=%u presented=%u\n", submitted, shown);
+	return result || shown == 0 ? 1 : 0;
+}
+
+static int
+run_color_probe(const struct probe_options *opts)
+{
+	[NSApplication sharedApplication];
+	NSArray<NSScreen *> *screens = NSScreen.screens;
+	if (opts->list_displays) {
+		for (NSUInteger i = 0; i < screens.count; i++) {
+			print_color_display(screens[i], i);
+		}
+		if (screens.count == 0) {
+			fprintf(stderr, "COLOR_PROBE no screens available\n");
+			return 1;
+		}
+		return 0;
+	}
+	if ((NSUInteger)opts->display_index >= screens.count) {
+		fprintf(stderr, "COLOR_PROBE display index %d unavailable (use --list-displays)\n",
+		        opts->display_index);
+		return 1;
+	}
+	[NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+	NSScreen *screen = screens[(NSUInteger)opts->display_index];
+	print_color_display(screen, (NSUInteger)opts->display_index);
+
+	CAMetalLayer *layer = create_metal_layer(screen.frame.size, screen.backingScaleFactor);
+	MTLPixelFormat format = MTLPixelFormatBGRA8Unorm;
+	const char *format_name = "BGRA8Unorm";
+	switch (opts->color_pattern) {
+	case COLOR_PATTERN_SDR10:
+	case COLOR_PATTERN_PANEL_MEASURE:
+	case COLOR_PATTERN_PANEL_MAPPED:
+	case COLOR_PATTERN_PQ_STEP:
+		format = MTLPixelFormatBGR10A2Unorm;
+		format_name = "BGR10A2Unorm";
+		break;
+	case COLOR_PATTERN_EDR:
+	case COLOR_PATTERN_EDR_STEP:
+		format = MTLPixelFormatRGBA16Float;
+		format_name = "RGBA16Float";
+		break;
+	default: break;
+	}
+	bool step_test = opts->color_pattern == COLOR_PATTERN_EDR_STEP ||
+	                 opts->color_pattern == COLOR_PATTERN_PQ_STEP ||
+	                 opts->color_pattern == COLOR_PATTERN_SDR_STEP ||
+	                 opts->color_pattern == COLOR_PATTERN_PANEL_MAPPED;
+	struct color_pattern_params params = {
+	    .edr = format == MTLPixelFormatRGBA16Float || opts->color_pattern == COLOR_PATTERN_PQ_STEP,
+	    .left_panel_only = [screen.localizedName isEqualToString:@"PS VR2"],
+	    .patch_level = opts->panel_code,
+	    .fixed_patch = step_test || opts->color_pattern == COLOR_PATTERN_PANEL_MEASURE,
+	    .calibrated = opts->color_pattern == COLOR_PATTERN_PANEL_MAPPED,
+	    .pq = opts->color_pattern == COLOR_PATTERN_PQ_STEP,
+	};
+	if (params.calibrated && !macos_panel_mapping_load(opts->panel_profile, &params.mapping)) {
+		fprintf(stderr, "COLOR_PROBE invalid panel profile: %s\n", opts->panel_profile);
+		return 1;
+	}
+	if (opts->color_pattern == COLOR_PATTERN_PANEL_MEASURE) {
+		fprintf(stderr, "COLOR_PROBE requested_code=%.6f quantized_10bit=%u\n", opts->panel_code,
+		        (unsigned)lroundf(opts->panel_code * 1023.0f));
+	}
+	CFStringRef color_space_name = kCGColorSpaceSRGB;
+	if (params.pq) {
+		color_space_name = kCGColorSpaceITUR_2100_PQ;
+	} else if (params.edr) {
+		color_space_name = kCGColorSpaceExtendedLinearSRGB;
+	}
+	CGColorSpaceRef color_space = CGColorSpaceCreateWithName(color_space_name);
+	if (layer.device == nil || color_space == NULL) {
+		fprintf(stderr, "COLOR_PROBE Metal device or color space unavailable\n");
+		if (color_space != NULL) {
+			CGColorSpaceRelease(color_space);
+		}
+		return 1;
+	}
+	layer.pixelFormat = format;
+	layer.colorspace = color_space;
+	CGColorSpaceRelease(color_space);
+	layer.wantsExtendedDynamicRangeContent = params.edr;
+	layer.framebufferOnly = YES;
+
+	NSError *error = nil;
+	id<MTLLibrary> library = [layer.device newLibraryWithSource:color_pattern_shader options:nil error:&error];
+	if (library == nil) {
+		fprintf(stderr, "COLOR_PROBE Metal shader compilation failed: %s\n",
+		        error.localizedDescription.UTF8String);
+		return 1;
+	}
+	MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+	desc.vertexFunction = [library newFunctionWithName:@"pattern_vertex"];
+	desc.fragmentFunction = [library newFunctionWithName:@"pattern_fragment"];
+	desc.colorAttachments[0].pixelFormat = format;
+	id<MTLRenderPipelineState> pipeline = [layer.device newRenderPipelineStateWithDescriptor:desc error:&error];
+	id<MTLCommandQueue> queue = [layer.device newCommandQueue];
+	if (pipeline == nil || queue == nil) {
+		fprintf(stderr, "COLOR_PROBE Metal pipeline or queue unavailable: %s\n",
+		        error ? error.localizedDescription.UTF8String : "no error reported");
+		return 1;
+	}
+
+	NSWindow *window = create_headset_window(screen);
+	NSView *view = [[NSView alloc] initWithFrame:(NSRect){.size = screen.frame.size}];
+	view.layer = layer;
+	view.wantsLayer = YES;
+	window.contentView = view;
+	[window setFrame:screen.frame display:YES];
+	[window orderFrontRegardless];
+	fprintf(stderr, "COLOR_PROBE drawable_format=%s EDR_enabled=%d size=%.0fx%.0f seconds=%.1f\n", format_name,
+	        layer.wantsExtendedDynamicRangeContent, layer.drawableSize.width, layer.drawableSize.height,
+	        opts->seconds);
+
+	__block int result = 1;
+	double seconds = opts->seconds;
+	dispatch_async(dispatch_get_main_queue(), ^{
+	  [NSThread detachNewThreadWithBlock:^{
+	    result = present_color_pattern(layer, queue, pipeline, params, step_test, seconds);
+	    dispatch_async(dispatch_get_main_queue(), ^{
+	      stop_app();
+	    });
+	  }];
+	});
+	[NSApp run];
+	print_color_display(screen, (NSUInteger)opts->display_index);
+	[window close];
+	return result;
 }
 
 
@@ -3009,6 +3350,9 @@ main(int argc, char **argv)
 		if (!parse_options(argc, argv, &opts)) {
 			print_usage(argv[0]);
 			return 2;
+		}
+		if (opts.list_displays || opts.color_pattern != COLOR_PATTERN_NONE) {
+			return run_color_probe(&opts);
 		}
 
 		char self_path[PATH_MAX];

@@ -16,6 +16,7 @@
 #include "main/comp_window.h"
 #include "main/comp_macos_presenter.h"
 #include "main/comp_macos_frontend.h"
+#include "main/comp_macos_panel_mapping.h"
 #include "main/comp_macos_display.h"
 #include "main/comp_window_macos_trace_buffer.h"
 #include "main/comp_window_macos_latency_guard.h"
@@ -182,6 +183,8 @@ struct comp_window_macos
 	char display_name[128];
 	id<MTLCommandQueue> present_queue;
 	id<MTLTexture> metal_images[MACOS_TARGET_IMAGE_COUNT];
+	id<MTLRenderPipelineState> panel_mapping_pipeline;
+	struct macos_panel_mapping panel_mapping;
 
 	/* Camera-backed XR_FB_passthrough resources. */
 	id<MTLTexture> passthrough_camera_textures[2];
@@ -220,7 +223,7 @@ struct comp_window_macos
 	uint64_t prefetched_drawable_end_ns;
 	struct macos_presented_state *presented_state;
 	uint64_t last_image_acquire_wait_ns;
-	xrt_graphics_buffer_handle_t io_surfaces[MACOS_TARGET_IMAGE_COUNT];
+	xrt_graphics_buffer_handle_t native_images[MACOS_TARGET_IMAGE_COUNT];
 	struct vk_image_collection vkic;
 	CVDisplayLinkRef display_link;
 	//! MonadoCADisplayLinkSource, used instead of display_link with XRT_MACOS_DISPLAY_LINK=ca.
@@ -1574,6 +1577,77 @@ macos_drain_present_worker(struct comp_window_macos *cwm)
 
 
 static bool
+macos_panel_mapping_init(struct comp_window_macos *cwm, const char *path)
+{
+	struct comp_target *ct = &cwm->base.base;
+	if (ct->c->settings.use_compute || !macos_panel_mapping_load(path, &cwm->panel_mapping)) {
+		COMP_ERROR(ct->c, "Panel mapping requires XRT_COMPOSITOR_COMPUTE=0 and a valid profile at '%s'", path);
+		return false;
+	}
+
+	CAMetalLayer *layer = cwm->metal_layer;
+	id<MTLDevice> device = layer.device;
+	NSError *error = nil;
+	NSString *source = [NSString stringWithUTF8String:macos_panel_mapping_shader];
+	id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:&error];
+	if (library == nil) {
+		COMP_ERROR(ct->c, "Could not compile panel mapping shader: %s", error.localizedDescription.UTF8String);
+		return false;
+	}
+	id<MTLFunction> vertex = [library newFunctionWithName:@"panel_vertex"];
+	id<MTLFunction> fragment = [library newFunctionWithName:@"panel_fragment"];
+	MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
+	desc.vertexFunction = vertex;
+	desc.fragmentFunction = fragment;
+	desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGR10A2Unorm;
+	cwm->panel_mapping_pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+	[desc release];
+	[fragment release];
+	[vertex release];
+	[library release];
+	if (cwm->panel_mapping_pipeline == nil) {
+		COMP_ERROR(ct->c, "Could not create panel mapping pipeline: %s", error.localizedDescription.UTF8String);
+		return false;
+	}
+
+	CGColorSpaceRef color_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+	if (color_space == NULL) {
+		return false;
+	}
+	layer.pixelFormat = MTLPixelFormatBGR10A2Unorm;
+	layer.colorspace = color_space;
+	layer.wantsExtendedDynamicRangeContent = NO;
+	layer.framebufferOnly = YES;
+	CGColorSpaceRelease(color_space);
+	ct->passthrough_unsupported = true;
+	COMP_INFO(ct->c, "Calibrated panel mapping from '%s': paper white %.2f nits, peak %.2f nits, gamma %.3f",
+	          path, cwm->panel_mapping.paper_white_nits, cwm->panel_mapping.peak_nits, cwm->panel_mapping.gamma);
+	return true;
+}
+
+static bool
+macos_panel_mapping_encode(struct comp_window_macos *cwm,
+                           id<MTLCommandBuffer> command_buffer,
+                           id<MTLTexture> source,
+                           id<MTLTexture> destination)
+{
+	MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+	pass.colorAttachments[0].texture = destination;
+	pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+	id<MTLRenderCommandEncoder> encoder = [command_buffer renderCommandEncoderWithDescriptor:pass];
+	if (encoder == nil) {
+		return false;
+	}
+	[encoder setRenderPipelineState:cwm->panel_mapping_pipeline];
+	[encoder setFragmentTexture:source atIndex:0];
+	[encoder setFragmentBytes:&cwm->panel_mapping length:sizeof(cwm->panel_mapping) atIndex:0];
+	[encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	[encoder endEncoding];
+	return true;
+}
+
+static bool
 comp_window_macos_init(struct comp_target *ct)
 {
 	struct comp_window_macos *cwm = (struct comp_window_macos *)ct;
@@ -1607,11 +1681,18 @@ comp_window_macos_init(struct comp_target *ct)
 		}
 		cwm->present_queue = present_queue;
 
+		const char *panel_profile = getenv("XRT_MACOS_PANEL_PROFILE");
+		if (panel_profile != NULL && panel_profile[0] != '\0' && !macos_panel_mapping_init(cwm, panel_profile)) {
+			return false;
+		}
+
 		comp_macos_frontend_show(cwm->frontend);
 
 		/* Best effort: ordinary presentation continues if camera passthrough
 		 * is unavailable or PSVR2_CAMERA_STREAMS was not enabled. */
-		(void)macos_passthrough_init(cwm);
+		if (cwm->panel_mapping_pipeline == nil) {
+			(void)macos_passthrough_init(cwm);
+		}
 
 		mach_timebase_info(&cwm->mach_timebase);
 		refresh_host_to_monotonic_offset_ns(cwm);
@@ -1793,7 +1874,7 @@ comp_window_macos_free_images(struct comp_window_macos *cwm)
 	for (uint32_t i = 0; i < MACOS_TARGET_IMAGE_COUNT; i++) {
 		[cwm->metal_images[i] release];
 		cwm->metal_images[i] = nil;
-		u_graphics_buffer_unref(&cwm->io_surfaces[i]);
+		u_graphics_buffer_unref(&cwm->native_images[i]);
 	}
 	if (ct->images != NULL) {
 		for (uint32_t i = 0; i < ct->image_count; i++) {
@@ -1826,6 +1907,7 @@ comp_window_macos_create_images(struct comp_target *ct,
 {
 	struct comp_window_macos *cwm = (struct comp_window_macos *)ct;
 	struct vk_bundle *vk = get_vk(cwm);
+	bool mapped = cwm->panel_mapping_pipeline != nil;
 	bool supports_bgra8 = false;
 	assert(present_queue != NULL);
 	for (uint32_t i = 0; i < create_info->format_count; i++) {
@@ -1834,7 +1916,7 @@ comp_window_macos_create_images(struct comp_target *ct,
 			break;
 		}
 	}
-	if (!supports_bgra8) {
+	if (!mapped && !supports_bgra8) {
 		COMP_ERROR(ct->c, "The macOS Metal target requires VK_FORMAT_B8G8R8A8_UNORM");
 		return;
 	}
@@ -1844,7 +1926,7 @@ comp_window_macos_create_images(struct comp_target *ct,
 	    .create = 0,
 	    .bits = XRT_SWAPCHAIN_USAGE_COLOR | XRT_SWAPCHAIN_USAGE_SAMPLED | XRT_SWAPCHAIN_USAGE_TRANSFER_SRC |
 	            XRT_SWAPCHAIN_USAGE_TRANSFER_DST | XRT_SWAPCHAIN_USAGE_UNORDERED_ACCESS,
-	    .format = VK_FORMAT_B8G8R8A8_UNORM,
+	    .format = mapped ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_B8G8R8A8_UNORM,
 	    .sample_count = 1,
 	    .width = cwm->pixel_width,
 	    .height = cwm->pixel_height,
@@ -1852,14 +1934,17 @@ comp_window_macos_create_images(struct comp_target *ct,
 	    .array_size = 1,
 	    .mip_count = 1,
 	};
+	if (mapped) {
+		info.bits &= ~XRT_SWAPCHAIN_USAGE_UNORDERED_ACCESS;
+	}
 	VkResult ret = vk_ic_allocate(vk, &info, MACOS_TARGET_IMAGE_COUNT, &cwm->vkic);
 	if (ret != VK_SUCCESS) {
 		COMP_ERROR(ct->c, "Could not allocate macOS compositor images: %s", vk_str_result(ret));
 		return;
 	}
-	ret = vk_ic_get_handles(vk, &cwm->vkic, MACOS_TARGET_IMAGE_COUNT, cwm->io_surfaces);
+	ret = vk_ic_get_handles(vk, &cwm->vkic, MACOS_TARGET_IMAGE_COUNT, cwm->native_images);
 	if (ret != VK_SUCCESS) {
-		COMP_ERROR(ct->c, "Could not export macOS compositor IOSurfaces: %s", vk_str_result(ret));
+		COMP_ERROR(ct->c, "Could not export macOS compositor images: %s", vk_str_result(ret));
 		comp_window_macos_free_images(cwm);
 		return;
 	}
@@ -1886,7 +1971,7 @@ comp_window_macos_create_images(struct comp_target *ct,
 	[descriptor setUsage:MTLTextureUsageShaderRead];
 	for (uint32_t i = 0; i < MACOS_TARGET_IMAGE_COUNT; i++) {
 		ct->images[i].handle = cwm->vkic.images[i].handle;
-		ret = vk_create_view(vk, ct->images[i].handle, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_B8G8R8A8_UNORM, range,
+		ret = vk_create_view(vk, ct->images[i].handle, VK_IMAGE_VIEW_TYPE_2D, (VkFormat)info.format, range,
 		                     &ct->images[i].view);
 		if (ret != VK_SUCCESS) {
 			COMP_ERROR(ct->c, "Could not create macOS compositor image view: %s", vk_str_result(ret));
@@ -1894,9 +1979,17 @@ comp_window_macos_create_images(struct comp_target *ct,
 			return;
 		}
 		ct->images[i].storage_view = ct->images[i].view;
-		cwm->metal_images[i] = [[cwm->metal_layer device] newTextureWithDescriptor:descriptor
-		                                                                 iosurface:cwm->io_surfaces[i]
-		                                                                     plane:0];
+		if (mapped) {
+			id<MTLTexture> texture = (__bridge id<MTLTexture>)(void *)cwm->native_images[i];
+			if (texture.pixelFormat == MTLPixelFormatRGBA16Float &&
+			    texture.device.registryID == cwm->metal_layer.device.registryID) {
+				cwm->metal_images[i] = [texture retain];
+			}
+		} else {
+			cwm->metal_images[i] = [[cwm->metal_layer device] newTextureWithDescriptor:descriptor
+			                                                                 iosurface:cwm->native_images[i]
+			                                                                     plane:0];
+		}
 		if (cwm->metal_images[i] == nil) {
 			COMP_ERROR(ct->c, "Could not create a Metal texture for macOS compositor image %u", i);
 			comp_window_macos_free_images(cwm);
@@ -1906,9 +1999,9 @@ comp_window_macos_create_images(struct comp_target *ct,
 
 	ct->width = cwm->pixel_width;
 	ct->height = cwm->pixel_height;
-	ct->format = VK_FORMAT_B8G8R8A8_UNORM;
+	ct->format = (VkFormat)info.format;
 	ct->image_usage = vk_csci_get_image_usage_flags(&ct->c->base.vk, (VkFormat)info.format, info.bits);
-	ct->final_layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	ct->final_layout = mapped ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 	// Same as comp_target_swapchain: the graphics path clears the target.
 	ct->present_load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
 	ct->surface_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
@@ -1922,8 +2015,8 @@ comp_window_macos_create_images(struct comp_target *ct,
 		}
 	}
 	macos_schedule_drawable_slot(cwm);
-	COMP_INFO(ct->c, "Created %u IOSurface-backed macOS compositor images at %ux%u", ct->image_count, ct->width,
-	          ct->height);
+	COMP_INFO(ct->c, "Created %u %s macOS compositor images at %ux%u", ct->image_count,
+	          mapped ? "linear FP16" : "IOSurface-backed", ct->width, ct->height);
 }
 
 static bool
@@ -2137,7 +2230,13 @@ macos_execute_present_job(struct comp_window_macos *cwm, const struct macos_pres
 			    macos_passthrough_encode(cwm, command_buffer, drawable, cwm->metal_images[index],
 			                             job->passthrough_has_application_layers, job);
 		}
-		if (!encoded_passthrough) {
+		if (cwm->panel_mapping_pipeline != nil) {
+			if (!macos_panel_mapping_encode(cwm, command_buffer, cwm->metal_images[index], drawable.texture)) {
+				COMP_ERROR(ct->c, "Could not create Metal panel mapping encoder");
+				macos_retire_unpresented_job(cwm, job, "panel_mapping_error", 0);
+				return VK_ERROR_DEVICE_LOST;
+			}
+		} else if (!encoded_passthrough) {
 			id<MTLBlitCommandEncoder> blit = [command_buffer blitCommandEncoder];
 			if (blit == nil) {
 				COMP_ERROR(ct->c, "Could not create Metal blit encoder");
@@ -2916,6 +3015,7 @@ comp_window_macos_destroy(struct comp_target *ct)
 			comp_macos_frontend_destroy(&cwm->frontend);
 		}
 		[cwm->present_queue release];
+		[cwm->panel_mapping_pipeline release];
 		for (uint32_t eye = 0; eye < 2; eye++) {
 			[cwm->passthrough_camera_textures[eye] release];
 			cwm->passthrough_camera_textures[eye] = nil;
@@ -3045,7 +3145,7 @@ comp_window_macos_create_base(struct comp_compositor *c, struct u_macos_hosted_c
 	cwm->base.base.info_gpu = macos_trace_info_gpu;
 	cwm->trace_gpu = macos_timing_trace_open_file("compositor_gpu", "frame_id,start_ns,end_ns,when_ns");
 	for (uint32_t i = 0; i < MACOS_TARGET_IMAGE_COUNT; i++) {
-		cwm->io_surfaces[i] = XRT_GRAPHICS_BUFFER_HANDLE_INVALID;
+		cwm->native_images[i] = XRT_GRAPHICS_BUFFER_HANDLE_INVALID;
 	}
 	cwm->base.base.name = "macOS Metal";
 	cwm->base.display = VK_NULL_HANDLE;

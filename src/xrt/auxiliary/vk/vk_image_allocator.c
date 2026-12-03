@@ -329,13 +329,10 @@ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info,
 	};
 
 #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_IOSURFACE)
-	const bool direct_metal_texture = info->array_size > 1 || (info->bits & XRT_SWAPCHAIN_USAGE_DEPTH_STENCIL) != 0;
+	// The service-created IOSurface path has already returned. Match vk_ic_get_handles for all other images.
 	VkExportMetalObjectCreateInfoEXT export_metal_object_create_info = {
 	    .sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT,
-	    // IOSurface cannot back Metal 2D-array or depth/stencil textures.
-	    // Export MoltenVK's native backing MTLTexture directly for both.
-	    .exportObjectType = direct_metal_texture ? VK_EXPORT_METAL_OBJECT_TYPE_METAL_TEXTURE_BIT_EXT
-	                                             : VK_EXPORT_METAL_OBJECT_TYPE_METAL_IOSURFACE_BIT_EXT,
+	    .exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_TEXTURE_BIT_EXT,
 	};
 #endif
 

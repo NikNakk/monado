@@ -116,6 +116,98 @@ macos-layer-host-probe --mode hosted       --seconds 30
 `--display` defaults to the last screen, which is usually the headset. Stop
 `monado-service` first so it does not own the display.
 
+### PS VR2 color and HDR probe
+
+The [calibrated panel mapping experiment](macos-psvr2-panel-mapping.md) covers
+prior work, instrumented measurement and the native Metal output pass.
+
+The same executable can present a static pattern with a direct Metal layer,
+independent of the OpenXR runtime. Run from an unlocked desktop with the PS VR2
+on. Use `--list-displays` to identify both the control display and headset.
+Select 90 Hz for the first headset run and confirm the reported refresh rate.
+
+```sh
+probe=build/arm64/src/xrt/targets/macos_layer_host_probe/macos-layer-host-probe
+"$probe" --list-displays
+"$probe" --color-pattern edr --display 0 --seconds 20
+# Substitute the listed PS VR2 index for 1 if needed.
+"$probe" --color-pattern sdr8 --display 1 --seconds 20
+"$probe" --color-pattern sdr10 --display 1 --seconds 20
+"$probe" --color-pattern edr --display 1 --seconds 20
+```
+
+Each eye gets four small white patches and a dark ramp. In EDR mode, the
+top-left patch is SDR reference white. The top-right, bottom-left and
+bottom-right patches request 1.25×, 1.5× and 2× that level. Both SDR modes
+request the same white level for all four patches. Compare the dark ramp
+between the two SDR modes to check for a visible precision difference. Use a
+meter through the lens to quantify any luminance increase. Keep headset
+brightness fixed across runs.
+
+The four-patch chart uses raw panel coordinates, so its two views can appear
+offset through the lenses. For a comparison without that offset, run the
+step pattern. It shows a single patch on the left PS VR2 panel. Look with
+your left eye and keep the patch in the same part of the lens. The patch
+alternates SDR reference white and brighter requests every three seconds,
+with the sequence 1.0×, 2.0×, 1.0×, 1.5×, 1.0×, 1.25×. On a desktop
+control display the patch is centered.
+
+```sh
+sleep 5
+"$probe" --color-pattern edr-step --display 1 --seconds 36
+```
+
+The probe reports the drawable format, current display mode, EDR headroom
+before and after the test, and how many frames Metal reports as presented.
+Drawable bit depth describes the surface sent to WindowServer. Confirming
+DisplayPort bit depth, DSC and HDR signaling requires link diagnostics.
+Confirming HDR at the panel requires a through-lens measurement. Repeat at
+120 Hz once the 90 Hz result is understood.
+
+Initial check on 29 November 2026, using working-tree changes based on
+`07a7d2589d`. The PS VR2 enumerated as Sony `4dd9:c207` at 4000×2040 and
+90 Hz, with current and potential EDR headroom both 1.0. The built-in display
+reported potential headroom of 2.0. Offscreen Metal readback confirmed all
+four FP16 patch values in both eyes and 12 versus 42 distinct ramp levels
+in 8-bit and 10-bit targets. All three Metal formats submitted on the
+built-in display, but it reported zero presents while the console was locked.
+The existing timing probe also reported zero presents in that session.
+
+With the console unlocked, all three formats reported 54 of 55 frames
+presented at 4000×2040 and 90 Hz. The headset's current and potential EDR
+headroom stayed at 1.0 throughout, including with the EDR layer active. The
+built-in display control reported 15 of 16 frames presented and reached 2.0
+current EDR headroom with the same FP16 pattern.
+
+In a wearer repeat at 90 Hz, the dark ramp appeared smoother in both the
+10-bit SDR and FP16 EDR patterns than in 8-bit SDR. Viewed with one eye,
+the 2.0× patch was clearly brighter than the reference. The wearer also
+thought the 1.25× and 1.5× patches were brighter, with the 1.5× patch likely
+the brighter of the two. The two eye images were offset enough to overlap
+different patches, so the wearer closed one eye for the comparisons. The
+follow-up with one fixed patch showed no obvious brightness change as the
+requested level alternated between reference white and 1.25×, 1.5× or 2.0×.
+The visible difference in the static chart may have depended on patch
+position. The wearer still reported smoother ramps with the higher-precision
+drawables. This setup showed a visible precision benefit, while extended panel
+luminance remains unverified. A through-lens meter would be needed to bound
+any smaller luminance change.
+
+The captured Sony `4dd9:c207` EDID had three valid blocks. Its base block
+advertised 10 bits per component. Its CTA extension had no HDR Static
+Metadata block, and its DisplayID extension contained only a detailed timing
+block. The macOS framebuffer listed non-virtual 8-bit and 10-bit color
+modes with empty HDR metadata lists. The active USB-C port reported two
+HBR3 lanes at 8.1 Gbit/s per lane. The selected output bit depth and the
+active DSC state were not exposed in the captured port fields.
+
+An offscreen Vulkan surface query on the same Apple M5 used the KosmicKrisp
+ICD selected by the installed `org.freedesktop.monado.service` LaunchAgent.
+It exposed `VK_FORMAT_A2R10G10B10_UNORM_PACK32` and
+`VK_FORMAT_A2B10G10R10_UNORM_PACK32`, each paired with
+`VK_COLOR_SPACE_SRGB_NONLINEAR_KHR`. The query establishes compositor
+surface-format availability. Headset scanout bit depth remains unverified.
+
 ### Reading the results
 
 - `hosted` matches `direct` (same interval distribution and latency within

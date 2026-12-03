@@ -785,6 +785,12 @@ than a Monado runtime target. Recreating Valve's compositor is not a goal.
 
 ### Major capability gaps
 
+The [PS VR2 panel mapping experiment](macos-psvr2-panel-mapping.md)
+adds opt-in 10-bit calibrated presentation through the native Metal target.
+For now the standard macOS transfer curve looks acceptable at 8 and 10 bits,
+so it stays off by default. Headset photometry and native HDR signalling are
+still open.
+
 1. **Reliable PS Sense 6DoF**
    - validate the integrated joint + EKF path in dynamic, two-controller OpenXR sessions;
    - confirm world alignment, reacquisition, shutdown and validity expiry on hardware;
