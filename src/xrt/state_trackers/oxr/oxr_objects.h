@@ -34,6 +34,7 @@
 #include "util/u_hashmap.h"
 #include "util/u_device.h"
 #include "foveation/u_foveation.h"
+#include "foveation/u_foveation_angular.h"
 
 #include "oxr_extension_support.h"
 #include "oxr_defines.h"
@@ -1465,6 +1466,7 @@ struct oxr_session
 		 * XR_EXT_eye_gaze_interaction and is never exposed as an action/space.
 		 */
 		struct xrt_space *gaze_space;
+		//! Swapchain policies plus borrowed angular-profile gaze owners.
 		uint32_t active_swapchain_count;
 		bool feature_acquired;
 
@@ -1892,6 +1894,42 @@ struct oxr_swapchain
 	XrFoveationProfileFB foveation_source_profile;
 #endif
 
+#ifdef OXR_HAVE_MNDX_foveation_metal
+	/*!
+	 * Runtime rate maps published on this swapchain's images. Set by
+	 * xrUpdateSwapchainFB with an angular profile: each acquired image gets
+	 * the map for the current gaze and the views last submitted from this
+	 * swapchain, bound to its Metal texture through threshold-foveation, so
+	 * the graphics driver rendering into it can foveate. The swapchain owns
+	 * its own provider, so the profile may be destroyed straight away.
+	 */
+	struct
+	{
+		struct m_metal_foveation_angular *provider;
+		struct u_foveation_angular_config config;
+		uint32_t view_count;
+		bool eye_tracked;
+		bool eye_acquired;
+		//! Guards the views below: xrEndFrame notes them, acquire reads them.
+		struct os_mutex lock;
+		struct u_foveation_angular_target target;
+		bool have_target;
+		uint32_t reference_view;
+		//! Both eyes of the last projection layer, whichever swapchains hold them.
+		struct u_foveation_angular_target stereo;
+		bool have_stereo;
+		bool warned;
+		uint32_t reported; //!< One-time outcomes already logged (bit per outcome).
+		//! Gaze samples since the last periodic report, to show the maps follow the eyes.
+		struct
+		{
+			int64_t since_ns;
+			uint32_t valid, invalid, off_centre;
+			float yaw_min, yaw_max, pitch_min, pitch_max;
+		} gaze_log;
+	} image_maps;
+#endif
+
 	XrResult (*destroy)(struct oxr_logger *, struct oxr_swapchain *);
 
 	XrResult (*enumerate_images)(struct oxr_logger *,
@@ -2092,7 +2130,32 @@ struct oxr_foveation_profile
 	struct oxr_handle_base handle;
 	struct oxr_session *sess;
 	struct u_foveation_request request;
+#ifdef OXR_HAVE_MNDX_foveation_metal
+	struct m_metal_foveation_angular *angular;
+	struct u_foveation_angular_config angular_config;
+	bool angular_eye_tracked;
+	bool angular_eye_acquired;
+#endif
 };
+
+#ifdef OXR_HAVE_MNDX_foveation_metal
+/*!
+ * The views a projection layer submitted from @p sc (one per eye, or both when
+ * the eyes share the swapchain), used for the maps published on its images.
+ */
+void
+oxr_swapchain_image_maps_note_views(struct oxr_swapchain *sc,
+                                    const XrCompositionLayerProjectionView *views,
+                                    uint32_t view_count);
+
+//! Publishes the current map on image @p index; called when it is acquired.
+void
+oxr_swapchain_image_maps_bind(struct oxr_logger *log, struct oxr_swapchain *sc, uint32_t index);
+
+//! Stops publishing maps on @p sc and clears its images' bindings.
+void
+oxr_swapchain_image_maps_clear(struct oxr_swapchain *sc);
+#endif
 
 static inline XrFoveationProfileFB
 oxr_foveation_profile_to_openxr(struct oxr_foveation_profile *profile)

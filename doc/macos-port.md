@@ -6,6 +6,17 @@ SPDX-License-Identifier: BSL-1.0
 
 # macOS / PS VR2 Port Status
 
+**3 December 2026: the foveation image-map work is merged** from
+`integration/foveation-image-maps`. It brings angular profiles through
+threshold-foveation, rate maps and profiles published on Metal swapchain
+images, the process profile and frame-end signal for foveating drivers,
+[selectable Gaussian shapes](macos-openxr-foveation.md#selectable-angular-shapes-experimental-version-6),
+[legacy angular intermediate maps](macos-openxr-foveation.md#legacy-angular-intermediate-maps-experimental-version-5),
+[non-selecting lookups](macos-openxr-foveation.md#non-selecting-lookup-experimental-version-4)
+and simulated gaze and rotation controls. Optional threshold-foveation
+functions now come from the copy Monado links rather than the first one
+loaded. All of it remains opt-in; installed runtimes are unchanged.
+
 The active native install and on-demand service use `v25.1.0-2746-g4bdc82e50`
 from `integration/foveation-image-maps`. The [26 November loader repair](macos-service-direct-xpc.md#foveation-runtime-loader-repair-2026-11-26)
 restores extension enumeration and passes an offscreen Metal foveation session.

@@ -18,6 +18,7 @@ set(tests
     tests_generic_callbacks
     tests_foveation
     tests_glue_blob_sink
+    tests_foveation_angular
     tests_glue_device
     tests_glue_frameserver
     tests_glue_imu_sink
@@ -147,6 +148,7 @@ target_link_libraries(tests_cxx_wrappers PRIVATE xrt-interfaces)
 target_link_libraries(tests_glue_device PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_foveation PRIVATE aux_foveation)
 target_link_libraries(tests_glue_blob_sink PRIVATE xrt-interfaces aux_glue)
+target_link_libraries(tests_foveation_angular PRIVATE aux_foveation)
 target_link_libraries(tests_glue_frameserver PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_glue_imu_sink PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_glue_traits PRIVATE xrt-interfaces aux_glue)
@@ -761,4 +763,15 @@ if(UNIX AND XRT_FEATURE_OPENXR AND TARGET ipc_server AND TARGET target_instance)
 		base st_oxr aux_util aux_os xrt-external-openxr xrt-external-catch2)
 	add_test(NAME tests_io_cache_ipc COMMAND tests_io_cache_ipc)
 	set_tests_properties(tests_io_cache_ipc PROPERTIES TIMEOUT 30)
+endif()
+
+if(APPLE)
+ add_executable(tests_metal_foveation_angular tests_metal_foveation_angular.mm)
+ target_compile_features(tests_metal_foveation_angular PRIVATE cxx_std_17)
+ target_link_libraries(tests_metal_foveation_angular PRIVATE aux_metal_foveation xrt-external-openxr xrt-external-catch2 "-framework Metal")
+ add_test(NAME tests_metal_foveation_angular COMMAND tests_metal_foveation_angular)
+# The profile assertions call level-4 functions directly.
+if(XRT_THRESHOLD_FOVEATION_VERSION AND XRT_THRESHOLD_FOVEATION_VERSION VERSION_GREATER_EQUAL 0.4)
+	target_compile_definitions(tests_metal_foveation_angular PRIVATE XRT_TEST_HAVE_THRESHOLD_FOVEATION)
+endif()
 endif()
