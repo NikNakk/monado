@@ -7,11 +7,36 @@
  * (tf_angular_build); without that library the angular provider is
  * unsupported rather than carrying a second copy.
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE // dladdr, RTLD_DEFAULT and RTLD_NOLOAD on glibc
+#endif
 #include "u_foveation_angular.h"
 #include <math.h>
 #ifdef XRT_HAVE_THRESHOLD_FOVEATION
 #include <threshold_foveation.h>
 #include <dlfcn.h>
+
+/*
+ * Optional (later API level) threshold-foveation function, taken from the copy
+ * Monado links rather than RTLD_DEFAULT's first loaded copy: a process can hold
+ * several (a Wine helper loads DXMT's and KosmicKrisp's too) at different API
+ * levels. NULL when Monado's copy lacks it. RTLD_DEFAULT only if that copy
+ * cannot be found.
+ */
+static void *
+tf_own_symbol(const char *name)
+{
+	static void *own;
+	static bool looked;
+	if (!looked) {
+		Dl_info info;
+		if (dladdr((const void *)&tf_api_level, &info) != 0 && info.dli_fname != NULL) {
+			own = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+		}
+		looked = true;
+	}
+	return dlsym(own != NULL ? own : RTLD_DEFAULT, name);
+}
 #endif
 
 bool
@@ -195,8 +220,8 @@ u_foveation_angular_publish_profile(const struct u_foveation_angular_config *c,
 	static set_process_fn set_process;
 	static bool looked;
 	if (!looked) {
-		set_texture = (set_texture_fn)dlsym(RTLD_DEFAULT, "tf_metal_set_texture_profile");
-		set_process = (set_process_fn)dlsym(RTLD_DEFAULT, "tf_set_process_profile");
+		set_texture = (set_texture_fn)tf_own_symbol("tf_metal_set_texture_profile");
+		set_process = (set_process_fn)tf_own_symbol("tf_set_process_profile");
 		looked = true;
 	}
 	struct tf_image_profile out;
@@ -256,7 +281,7 @@ u_foveation_angular_bind_metal_texture(void *texture, void *map)
 	// A cleared map takes its profile with it (level 3, when the library has it).
 	if (map == NULL) {
 		typedef int (*set_profile_fn)(void *, const struct tf_image_profile *);
-		set_profile_fn set_profile = (set_profile_fn)dlsym(RTLD_DEFAULT, "tf_metal_set_texture_profile");
+		set_profile_fn set_profile = (set_profile_fn)tf_own_symbol("tf_metal_set_texture_profile");
 		if (set_profile != NULL) {
 			(void)set_profile(texture, NULL);
 		}
@@ -278,7 +303,7 @@ u_foveation_angular_end_frame(void)
 	static end_frame_fn end_frame;
 	static bool looked;
 	if (!looked) {
-		end_frame = (end_frame_fn)dlsym(RTLD_DEFAULT, "tf_end_process_frame");
+		end_frame = (end_frame_fn)tf_own_symbol("tf_end_process_frame");
 		looked = true;
 	}
 	if (end_frame != NULL) {

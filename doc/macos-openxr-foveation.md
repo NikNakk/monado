@@ -702,6 +702,19 @@ their in-tree `u_foveation.c` policy are unaffected. A runtime linked against
 0.2 needs a 0.2 or newer library at load time; drivers built against 0.1 keep
 working with 0.2.
 
+The later levels (3: `tf_metal_set_texture_profile`, 4: `tf_set_process_profile`,
+5: `tf_end_process_frame`) are looked up at run time, and from the copy of the
+library Monado links: `dladdr` on `tf_api_level` names that image, which
+`dlopen(..., RTLD_NOLOAD)` reopens for `dlsym`. `RTLD_DEFAULT` is only the
+fallback when that fails. A process can hold several copies, and `RTLD_DEFAULT`
+returns whichever loaded first. In Black Mesa VR's OpenXR helper under Wine
+(December 2026), DXMT's API level 5 copy from the CrossOver runner loaded ahead
+of Monado's and KosmicKrisp's, so Monado published through a copy without level
+6 (`TF_PROCESS_PROFILE_SHARE`) and the game got no gaze profile. Profiles and
+frame counts are shared between the copies in one process; only the choice of
+implementation was wrong. If Monado's own copy lacks a level, that feature is
+off, as before, rather than taken from another copy.
+
 Recipes, Metal descriptors and decoded coordinates are unchanged. The frozen
 legacy comparison passes on arm64 and x86_64/Rosetta, and the library's own
 tests compare every captured recipe bitwise. A provider benchmark (200 cold
