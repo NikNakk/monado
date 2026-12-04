@@ -237,6 +237,7 @@ struct euroc_recorder
 	ofstream *imus_csv[XRT_TRACKING_MAX_IMUS] = {};
 	ofstream *gt_csv = nullptr;
 	ofstream *cams_csv[XRT_TRACKING_MAX_FRAME_SOURCES] = {};
+	ofstream *cams_seqid_csv[XRT_TRACKING_MAX_FRAME_SOURCES] = {};
 
 	void
 	makeFiles()
@@ -309,6 +310,9 @@ struct euroc_recorder
 			}
 			this->cams_csv[i] = new ofstream{data_path + ".csv"};
 			*this->cams_csv[i] << "#timestamp [ns],filename" CSV_EOL;
+
+			this->cams_seqid_csv[i] = new ofstream{data_path + "_seqids.csv"};
+			*this->cams_seqid_csv[i] << "#timestamp [ns],sequence_id" CSV_EOL;
 		}
 	}
 
@@ -362,6 +366,7 @@ struct euroc_recorder
 		}
 		for (uint32_t i = 0; i < this->settings.cam_count; i++) {
 			this->cams_csv[i]->flush();
+			this->cams_seqid_csv[i]->flush();
 		}
 	}
 
@@ -409,6 +414,7 @@ struct euroc_recorder
 #endif
 
 		*this->cams_csv[cam_index] << ts << "," << filename << CSV_EOL;
+		*this->cams_seqid_csv[cam_index] << ts << "," << frame->source_sequence << CSV_EOL;
 	}
 };
 

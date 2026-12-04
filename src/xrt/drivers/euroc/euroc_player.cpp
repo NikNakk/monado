@@ -74,6 +74,7 @@ using xrt::auxiliary::util::json::JSONNode;
 struct img_sample
 {
 	timepoint_ns timestamp_ns;
+	uint64_t sequence_id;
 	string path;
 };
 
@@ -475,9 +476,11 @@ euroc_player_preload_img_data(const string &dataset_path, camera_stream &cam, ui
 
 	auto &samples = cam.samples;
 
+	int64_t remaining = read_n;
+
 	string line;
 	getline(fin, line); // Skip header line
-	while (getline(fin, line) && read_n-- != 0) {
+	while (getline(fin, line) && remaining-- != 0) {
 		size_t i = line.find(',');
 		timepoint_ns timestamp = stoll(line.substr(0, i));
 		string img_name_tail = line.substr(i + 1);
@@ -488,9 +491,42 @@ euroc_player_preload_img_data(const string &dataset_path, camera_stream &cam, ui
 		}
 
 		string img_name = std::string(imgs_path).append("/").append(img_name_tail);
-		img_sample sample{timestamp, img_name};
+		img_sample sample{timestamp, samples.size(), img_name};
 		samples.push_back(sample);
 	}
+
+	string seqids_csv_filename = dataset_path + "/mav0/" + cam_name + "/data_seqids.csv";
+	ifstream seqids_fin{seqids_csv_filename};
+	if (!seqids_fin.is_open()) {
+		// No sequence IDs
+		return true;
+	}
+
+	remaining = read_n;
+
+	uint32_t idx = 0;
+	getline(seqids_fin, line); // Skip header line
+	while (getline(seqids_fin, line) && remaining-- != 0) {
+		size_t i = line.find(',');
+		timepoint_ns timestamp = stoll(line.substr(0, i));
+		string seqid_tail = line.substr(i + 1);
+
+		// Standard euroc datasets use CRLF line endings, so let's remove the extra '\r'
+		if (seqid_tail.back() == '\r') {
+			seqid_tail.pop_back();
+		}
+
+		// Invalid dataset?
+		if (idx >= samples.size() || samples[idx].timestamp_ns != timestamp) {
+			return false;
+		}
+
+		// Set the sequence ID to the dataset's sequence ID
+		samples[idx].sequence_id = stoull(seqid_tail);
+
+		idx++;
+	}
+
 	return true;
 }
 
@@ -775,7 +811,7 @@ euroc_player_load_next_frame(euroc_player *ep, uint32_t cam_index, xrt_frame *&x
 	// Fields that aren't set by FrameMat
 	xf->owner = ep;
 	xf->source_timestamp = sample.timestamp_ns;
-	xf->source_sequence = cam.latest_sent;
+	xf->source_sequence = sample.sequence_id;
 	xf->source_id = ep->base.source_id;
 }
 
