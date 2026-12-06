@@ -407,11 +407,14 @@ ipc_server_mainloop_deinit(struct ipc_server_mainloop *ml);
 /*!
  * Initialize the mainloop object.
  *
+ * @param ml              The mainloop to initialize.
+ * @param socket_filename Socket filename (named pipe name on Windows) in the runtime dir, ignored on Android.
+ * @param no_stdin        Don't listen on stdin for a request to stop the server.
  * @return <0 on error.
  * @public @memberof ipc_server_mainloop
  */
 int
-ipc_server_mainloop_init(struct ipc_server_mainloop *ml, bool no_stdin);
+ipc_server_mainloop_init(struct ipc_server_mainloop *ml, const char *socket_filename, bool no_stdin);
 
 /*!
  * @brief Poll the mainloop.
@@ -429,7 +432,7 @@ ipc_server_mainloop_poll(struct ipc_server *vs, struct ipc_server_mainloop *ml);
  * directly as the functions above.
  */
 int
-ipc_server_mainloop_apple_init(struct ipc_server_mainloop *ml, bool no_stdin);
+ipc_server_mainloop_apple_init(struct ipc_server_mainloop *ml, const char *socket_filename, bool no_stdin);
 
 void
 ipc_server_mainloop_apple_poll(struct ipc_server *vs, struct ipc_server_mainloop *ml);
@@ -484,15 +487,14 @@ struct ipc_server
 	uint64_t exit_when_idle_delay_ns;
 
 	/*!
-	 * Global start of time timestamp. XrTime that is returned to apps
-	 * start from this timestamps (with an per app offset applied). In order
-	 * to ensure that all timestamps for events and other data that is
-	 * tracked by the runtime within the valid range of XrTime it is offset
-	 * to be 42 minutes in the past from start of the runtime.
+	 * Global start of time timestamp, the epoch of XrTime returned to apps.
+	 * Offset 42 minutes into the past from the start of the runtime, so
+	 * timestamps of events and other tracked data stay within the valid
+	 * range of XrTime.
 	 *
-	 * Used to get all the client's xrt_instance::startup_timestamp, to be
-	 * close to each other but not exactly the same, which is then used to
-	 * be the base of that app's XrTime start of time.
+	 * Used as every client's xrt_instance::startup_timestamp, the OpenXR
+	 * spec requires the same epoch for all simultaneous applications, see
+	 * the "Time" section of the "Fundamentals" chapter (fundamentals-time).
 	 */
 	int64_t start_of_time_timestamp_ns;
 
@@ -537,6 +539,9 @@ struct ipc_server
 
 	//! Automatic floor calibration and optional Sense STAGE recenter polling.
 	struct ipc_server_floor_calibration *floor_calibration;
+
+	//! Session recorder (XRT_SESSION_RECORD_DIR), NULL when not recording.
+	struct ipc_server_session_record *session_record;
 
 	//! Serialize service input polling with IPC input snapshots.
 	struct os_mutex input_lock;
@@ -689,6 +694,26 @@ ipc_server_floor_calibration_start(struct ipc_server *s);
 //! Stop the floor calibration thread, if any. Called before the system is destroyed.
 void
 ipc_server_floor_calibration_stop(struct ipc_server *s);
+
+//! Starts the session recorder if XRT_SESSION_RECORD_DIR is set.
+void
+ipc_server_session_record_start(struct ipc_server *s);
+
+//! Stops and frees the session recorder, if running.
+void
+ipc_server_session_record_stop(struct ipc_server *s);
+
+/*!
+ * Starts recording into @p dir for a client. Succeeds if that directory is
+ * already being recorded; fails if another one is, or before the system exists.
+ * The recording stops when the client disconnects.
+ */
+xrt_result_t
+ipc_server_session_record_start_for_client(volatile struct ipc_client_state *ics, const char *dir);
+
+//! Stops the recording a disconnecting client asked for, if any.
+void
+ipc_server_session_record_client_gone(volatile struct ipc_client_state *ics);
 
 #ifdef __APPLE__
 /*!

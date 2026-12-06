@@ -57,8 +57,9 @@ enum u_space_type
 	U_SPACE_TYPE_ATTACHABLE,
 
 	/*!
-	 * A pose space whose device was removed. Resolving through this space
-	 * yields an invalid relation with no flags set.
+	 * A pose space whose device was removed, or the space of a tracking
+	 * origin that was removed. Resolving through this space yields an
+	 * invalid relation with no flags set.
 	 */
 	U_SPACE_TYPE_ZOMBIE,
 };
@@ -114,7 +115,10 @@ struct b_space_overseer
 	//! Map from xdev to tracked device, each entry holds a reference.
 	struct u_hashmap_int *xdev_map;
 
-	//! Map from xrt_tracking_origin to space, each entry holds a reference.
+	/*!
+	 * Map from xrt_tracking_origin::id to space, filled by add_tracking_origin
+	 * and emptied by remove_tracking_origin. Each entry holds a reference.
+	 */
 	struct u_hashmap_int *xto_map;
 
 	//! Tracks usage of reference spaces.
@@ -242,13 +246,12 @@ static struct u_space *
 find_xto_space_read_locked(struct b_space_overseer *uso, struct xrt_tracking_origin *xto)
 {
 	void *ptr = NULL;
-	uint64_t key = (uint64_t)(intptr_t)xto;
+	uint64_t key = xto->id.val;
 	u_hashmap_int_find(uso->xto_map, key, &ptr);
 
 	if (ptr == NULL) {
-		U_LOG_E("Looking for space belonging to unknown xrt_tracking_origin! '%s'", xto->name);
+		U_LOG_D("Looking for space belonging to unknown xrt_tracking_origin! '%s'", xto->name);
 	}
-	assert(ptr != NULL);
 
 	return (struct u_space *)ptr;
 }
@@ -333,16 +336,22 @@ notify_ref_space_usage_device(struct b_space_overseer *uso, enum xrt_reference_s
 static void
 zombiefy_space_write_locked(struct u_space *us)
 {
-	assert(us->type == U_SPACE_TYPE_POSE);
+	assert(us->type != U_SPACE_TYPE_ROOT);
+	assert(us->type != U_SPACE_TYPE_ZOMBIE);
+
+	if (us->type == U_SPACE_TYPE_POSE) {
+		us->pose.xdev = NULL;
+		us->pose.xname = 0;
+		us->pose.overseer = NULL;
+	} else {
+		U_ZERO(&us->offset.pose);
+	}
 
 	us->type = U_SPACE_TYPE_ZOMBIE;
-	us->pose.xdev = NULL;
-	us->pose.xname = 0;
-	us->pose.overseer = NULL;
 }
 
 static void
-zombiefy_pose_space_cb(struct xrt_space *xs, void *priv)
+zombiefy_pose_space_cb_write_locked(struct xrt_space *xs, void *priv)
 {
 	(void)priv;
 
@@ -366,8 +375,8 @@ hashmap_unreference_tracked_device_items(void *item, void *priv)
 	 * the tracked-device destroy would otherwise see a non-empty pose list.
 	 * Zombify and clear first, matching remove_device.
 	 */
-	b_tracked_device_for_each_pose_space(btd, zombiefy_pose_space_cb, NULL);
-	b_tracked_device_clear_pose_spaces(btd);
+	b_tracked_device_for_each_pose_space_read_locked(btd, zombiefy_pose_space_cb_write_locked, NULL);
+	b_tracked_device_clear_pose_spaces_write_locked(btd);
 	b_tracked_device_reference(&btd, NULL);
 }
 
@@ -380,12 +389,12 @@ hashmap_unreference_tracked_device_items(void *item, void *priv)
 
 /*!
  * For each space, push the relation of that space and then traverse by calling
- * @p push_then_traverse again with the parent space. That means traverse goes
+ * @p push_then_traverse_read_locked again with the parent space. That means traverse goes
  * from a leaf space to a the root space, relations are pushed in the same
  * order.
  */
 static void
-push_then_traverse(struct xrt_relation_chain *xrc, struct u_space *space, int64_t at_timestamp_ns)
+push_then_traverse_read_locked(struct xrt_relation_chain *xrc, struct u_space *space, int64_t at_timestamp_ns)
 {
 	switch (space->type) {
 	case U_SPACE_TYPE_ZOMBIE:
@@ -407,17 +416,17 @@ push_then_traverse(struct xrt_relation_chain *xrc, struct u_space *space, int64_
 
 	// Please tail-call optimise this miss compiler.
 	assert(space->next != NULL);
-	push_then_traverse(xrc, space->next, at_timestamp_ns);
+	push_then_traverse_read_locked(xrc, space->next, at_timestamp_ns);
 }
 
 /*!
- * For each space, traverse by calling @p traverse_then_push_inverse again with
+ * For each space, traverse by calling @p traverse_then_push_inverse_read_locked again with
  * the parent space then push the inverse of the relation of that. That means
  * traverse goes from a leaf space to a the root space, relations are pushed in
  * the reversed order.
  */
 static void
-traverse_then_push_inverse(struct xrt_relation_chain *xrc, struct u_space *space, int64_t at_timestamp_ns)
+traverse_then_push_inverse_read_locked(struct xrt_relation_chain *xrc, struct u_space *space, int64_t at_timestamp_ns)
 {
 	// Done traversing.
 	switch (space->type) {
@@ -433,7 +442,7 @@ traverse_then_push_inverse(struct xrt_relation_chain *xrc, struct u_space *space
 
 	// Can't tail-call optimise this one :(
 	assert(space->next != NULL);
-	traverse_then_push_inverse(xrc, space->next, at_timestamp_ns);
+	traverse_then_push_inverse_read_locked(xrc, space->next, at_timestamp_ns);
 
 	switch (space->type) {
 	case U_SPACE_TYPE_NULL: break; // No-op
@@ -463,8 +472,8 @@ build_relation_chain_read_locked(struct b_space_overseer *uso,
 	assert(base != NULL);
 	assert(target != NULL);
 
-	push_then_traverse(xrc, target, at_timestamp_ns);
-	traverse_then_push_inverse(xrc, base, at_timestamp_ns);
+	push_then_traverse_read_locked(xrc, target, at_timestamp_ns);
+	traverse_then_push_inverse_read_locked(xrc, base, at_timestamp_ns);
 }
 
 static void
@@ -518,7 +527,7 @@ space_destroy(struct xrt_space *xs)
 		pthread_rwlock_wrlock(&uso->lock);
 		struct b_tracked_device *btd = find_xdev_tracked_device_read_locked(uso, us->pose.xdev);
 		if (btd != NULL) {
-			b_tracked_device_untrack_pose_space(btd, xs);
+			b_tracked_device_untrack_pose_space_write_locked(btd, xs);
 		}
 		pthread_rwlock_unlock(&uso->lock);
 	}
@@ -564,35 +573,85 @@ create_and_set_root_space(struct b_space_overseer *uso)
 
 /*
  *
- * Device helpers.
+ * Tracking origin and device helpers.
  *
  */
 
+struct print_devices_ctx
+{
+	struct xrt_space *xs;
+	u_pp_delegate_t dg;
+	uint32_t count;
+};
+
+static void
+print_devices_cb_read_locked(uint64_t key, const void *value, void *priv_ctx)
+{
+	struct print_devices_ctx *ctx = (struct print_devices_ctx *)priv_ctx;
+	struct b_tracked_device *btd = (struct b_tracked_device *)value;
+
+	if (b_tracked_device_get_space(btd) != ctx->xs) {
+		return;
+	}
+
+	u_pp(ctx->dg, "\n\t%s", b_tracked_device_get_xdev(btd)->str);
+	ctx->count++;
+}
+
 /*!
- * Helper function to add a device to the space overseer. This function
- * handles creating or finding a space for the device's tracking origin
- * and linking the device to that space.
+ * Prints the name of every device whose space is the space of a tracking
+ * origin, one per line prefixed with a tab. Returns the number of devices.
+ */
+static uint32_t
+print_tracking_origin_devices_read_locked(struct b_space_overseer *uso, struct u_space *us, u_pp_delegate_t dg)
+{
+	struct print_devices_ctx ctx = {
+	    .xs = &us->base,
+	    .dg = dg,
+	    .count = 0,
+	};
+
+	u_hashmap_int_for_each(uso->xdev_map, print_devices_cb_read_locked, &ctx);
+
+	return ctx.count;
+}
+
+static bool
+check_xto_id(struct xrt_tracking_origin *xto)
+{
+	// Zero is never assigned and can't be used as a key.
+	if (xto->id.val == 0) {
+		U_LOG_E("Tracking origin '%s' has no ID!", xto->name);
+		return false;
+	}
+
+	return true;
+}
+
+/*!
+ * Creates the space of the tracking origin and adds it to the xto_map, does
+ * nothing if the tracking origin already has one.
  */
 static xrt_result_t
-add_device_helper(struct b_space_overseer *uso, struct xrt_device *xdev)
+create_xto_space_write_locked(struct b_space_overseer *uso, struct xrt_tracking_origin *xto)
 {
-	struct xrt_tracking_origin *torig = xdev->tracking_origin;
-	assert(torig != NULL);
+	if (!check_xto_id(xto)) {
+		return XRT_ERROR_INVALID_ARGUMENT;
+	}
 
 	struct xrt_space *root = uso->base.semantic.root;
-	uint64_t key = (uint64_t)(intptr_t)torig;
+	uint64_t key = xto->id.val;
 	struct xrt_space *xs = NULL;
-
-	// Need to take the write lock.
-	pthread_rwlock_wrlock(&uso->lock);
 
 	// Does this tracking origin already have space.
 	void *ptr = NULL;
 	u_hashmap_int_find(uso->xto_map, key, &ptr);
 
 	if (ptr != NULL) {
-		xs = (struct xrt_space *)ptr;
-	} else if (torig->type == XRT_TRACKING_TYPE_ATTACHABLE) {
+		return XRT_SUCCESS;
+	}
+
+	if (xto->type == XRT_TRACKING_TYPE_ATTACHABLE) {
 		/*
 		 * If we ever make b_space_overseer sub-classable make sure
 		 * this calls the right function, can't call interface function
@@ -608,14 +667,81 @@ add_device_helper(struct b_space_overseer *uso, struct xrt_device *xdev)
 		 */
 		xs = (struct xrt_space *)create_space(U_SPACE_TYPE_OFFSET, u_space(root));
 
-		update_offset_write_locked(u_space(xs), &torig->initial_offset);
+		update_offset_write_locked(u_space(xs), &xto->initial_offset);
 
 		u_hashmap_int_insert(uso->xto_map, key, xs);
 	}
 
+	return XRT_SUCCESS;
+}
+
+/*!
+ * Links the device to the space, replacing any tracked device it already had.
+ * The replaced tracked device is returned in @p out_old_btd, the caller must
+ * unreference it after unlocking.
+ */
+static void
+link_space_to_device_write_locked(struct b_space_overseer *uso,
+                                  struct xrt_space *xs,
+                                  struct xrt_device *xdev,
+                                  struct b_tracked_device **out_old_btd)
+{
+	void *ptr = NULL;
+	uint64_t key = xdev->id.val;
+	u_hashmap_int_find(uso->xdev_map, key, &ptr);
+	if (ptr != NULL) {
+		/*
+		 * Re-linking the same device must not happen in production.
+		 * Pose spaces stay on the old b_tracked_device pose list; dropping
+		 * that object here skips zombify on remove_device and can leave
+		 * destroy asserting on a non-empty pose list.
+		 */
+		U_LOG_E("Device '%s' (name=%s, id=%" PRIu64 ") already has a space attached!", xdev->str,
+		        u_str_xrt_device_name(xdev->name), xdev->id.val);
+		assert(false);
+	}
+
+	struct b_tracked_device *new_btd = b_tracked_device_create(xdev, xs);
+
+	u_hashmap_int_insert(uso->xdev_map, key, new_btd);
+
+	*out_old_btd = (struct b_tracked_device *)ptr;
+}
+
+/*!
+ * Helper function to add a device to the space overseer. This function
+ * finds the space of the device's tracking origin, which must have been
+ * added, and links the device to that space.
+ */
+static xrt_result_t
+add_device_helper(struct b_space_overseer *uso, struct xrt_device *xdev)
+{
+	struct xrt_tracking_origin *xto = xdev->tracking_origin;
+	assert(xto != NULL);
+
+	if (!check_xto_id(xto)) {
+		return XRT_ERROR_INVALID_ARGUMENT;
+	}
+
+	struct b_tracked_device *old_btd = NULL;
+
+	// Held across the lookup and linking so the tracking origin can't be removed in between.
+	pthread_rwlock_wrlock(&uso->lock);
+
+	struct u_space *us = find_xto_space_read_locked(uso, xto);
+	if (us != NULL) {
+		link_space_to_device_write_locked(uso, &us->base, xdev, &old_btd);
+	}
+
 	pthread_rwlock_unlock(&uso->lock);
 
-	b_space_overseer_link_space_to_device(uso, xs, xdev);
+	if (us == NULL) {
+		U_LOG_E("Tracking origin '%s' of device '%s' has not been added!", xto->name, xdev->str);
+		return XRT_ERROR_TRACKING_ORIGIN_NOT_ADDED;
+	}
+
+	// Dereference old tracked device outside of lock.
+	b_tracked_device_reference(&old_btd, NULL);
 
 	return XRT_SUCCESS;
 }
@@ -687,7 +813,7 @@ create_pose_space(struct xrt_space_overseer *xso,
 	us->pose.xname = name;
 	us->pose.overseer = uso;
 
-	b_tracked_device_track_pose_space(btd, &us->base);
+	b_tracked_device_track_pose_space_write_locked(btd, &us->base);
 
 	pthread_rwlock_unlock(&uso->lock);
 
@@ -926,6 +1052,44 @@ ref_space_dec(struct xrt_space_overseer *xso, enum xrt_reference_space_type type
 	return XRT_SUCCESS;
 }
 
+/*!
+ * Put a LOCAL or LOCAL_FLOOR offset space under the head, facing the head's
+ * yaw, keeping its height. Computed in the space's own parent so it works for
+ * the shared spaces and per-application ones parented elsewhere.
+ */
+static bool
+recenter_local_space_locked(struct b_space_overseer *uso, struct u_space *us, struct u_space *uview, int64_t ns)
+{
+	if (us == NULL || us == uview || !space_is_offset_compatible(us) || us->next == NULL) {
+		return false;
+	}
+
+	struct xrt_relation_chain xrc = {0};
+	build_relation_chain_read_locked(uso, &xrc, us->next, uview, ns);
+
+	struct xrt_space_relation rel;
+	special_resolve(&xrc, &rel);
+
+	bool pos_valid = (rel.relation_flags & XRT_SPACE_RELATION_POSITION_VALID_BIT) != 0;
+	bool ori_valid = (rel.relation_flags & XRT_SPACE_RELATION_ORIENTATION_VALID_BIT) != 0;
+	if (!pos_valid || !ori_valid) {
+		return false;
+	}
+
+	// Only keep the rotation around the y axis.
+	rel.pose.orientation.x = 0;
+	rel.pose.orientation.z = 0;
+	math_quat_normalize(&rel.pose.orientation);
+
+	struct xrt_pose offset;
+	get_offset_or_ident_read_locked(us, &offset);
+	offset.orientation = rel.pose.orientation;
+	offset.position.x = rel.pose.position.x;
+	offset.position.z = rel.pose.position.z; // Keep y the same.
+	update_offset_write_locked(us, &offset);
+	return true;
+}
+
 static xrt_result_t
 recenter_local_spaces(struct xrt_space_overseer *xso)
 {
@@ -941,68 +1105,31 @@ recenter_local_spaces(struct xrt_space_overseer *xso)
 	}
 
 
-	/*
-	 * We go from the view to the parent of local/local_view,
-	 * they must share the same parent.
-	 */
-
 	uint64_t new_ns = os_monotonic_get_ns();
 	struct u_space *uview = u_space(xso->semantic.view);
-	struct u_space *ulocal = u_space(xso->semantic.local);
-	struct u_space *ulocal_floor = u_space(xso->semantic.local_floor);
-	assert(uview != NULL);
-	assert(ulocal != NULL);
-	assert(ulocal_floor != NULL);
-
-	struct u_space *uparent = ulocal->next;
-	assert(uparent != NULL);
-	assert(uparent == ulocal_floor->next);
-
-
-	/*
-	 * Get the offset of view in the parent space of local and local_floor.
-	 */
-
-	struct xrt_relation_chain xrc = {0};
-	build_relation_chain_read_locked(uso, &xrc, uparent, uview, new_ns);
-
-	struct xrt_space_relation rel;
-	special_resolve(&xrc, &rel);
-
-	bool pos_valid = (rel.relation_flags & XRT_SPACE_RELATION_POSITION_VALID_BIT) != 0;
-	bool ori_valid = (rel.relation_flags & XRT_SPACE_RELATION_ORIENTATION_VALID_BIT) != 0;
-
-	if (!pos_valid || !ori_valid) {
+	if (uview == NULL) {
 		goto err_unlock;
 	}
 
+	/*
+	 * The shared spaces first: refuse the whole recenter if the head can't
+	 * be located, rather than moving some spaces and not others.
+	 */
+	if (!recenter_local_space_locked(uso, u_space(xso->semantic.local), uview, new_ns) ||
+	    !recenter_local_space_locked(uso, u_space(xso->semantic.local_floor), uview, new_ns)) {
+		goto err_unlock;
+	}
 
 	/*
-	 * Calculate new offsets for the spaces.
+	 * Per-application spaces are offset spaces of their own (LOCAL under
+	 * root, LOCAL_FLOOR under a managed stage), so each is moved in its own
+	 * parent. Without this a running application's LOCAL never follows a
+	 * recenter, though it receives the change event below.
 	 */
-
-	// Only save the rotation around y axis.
-	rel.pose.orientation.x = 0;
-	rel.pose.orientation.z = 0;
-	math_quat_normalize(&rel.pose.orientation);
-
-	struct xrt_pose local_offset, local_floor_offset;
-	get_offset_or_ident_read_locked(ulocal, &local_offset);
-	get_offset_or_ident_read_locked(ulocal_floor, &local_floor_offset);
-
-	// Take the "flat" rotations and apply to both.
-	local_offset.orientation = rel.pose.orientation;
-	local_floor_offset.orientation = rel.pose.orientation;
-
-	// Keep y offset the same.
-	local_offset.position.x = rel.pose.position.x;
-	local_offset.position.z = rel.pose.position.z;
-	local_floor_offset.position.x = rel.pose.position.x;
-	local_floor_offset.position.z = rel.pose.position.z;
-
-	// Update the offsets.
-	update_offset_write_locked(ulocal, &local_offset);
-	update_offset_write_locked(ulocal_floor, &local_floor_offset);
+	for (int id = 0; id < XRT_MAX_CLIENT_SPACES; id++) {
+		recenter_local_space_locked(uso, u_space(xso->localspace[id]), uview, new_ns);
+		recenter_local_space_locked(uso, u_space(xso->localfloorspace[id]), uview, new_ns);
+	}
 
 	// Push the events.
 	union xrt_session_event xse = XRT_STRUCT_INIT;
@@ -1261,6 +1388,62 @@ unlock:
 }
 
 static xrt_result_t
+add_tracking_origin(struct xrt_space_overseer *xso, struct xrt_tracking_origin *xto)
+{
+	struct b_space_overseer *uso = b_space_overseer(xso);
+
+	pthread_rwlock_wrlock(&uso->lock);
+	xrt_result_t xret = create_xto_space_write_locked(uso, xto);
+	pthread_rwlock_unlock(&uso->lock);
+
+	return xret;
+}
+
+static xrt_result_t
+remove_tracking_origin(struct xrt_space_overseer *xso, struct xrt_tracking_origin *xto)
+{
+	struct b_space_overseer *uso = b_space_overseer(xso);
+
+	struct u_pp_sink_stack_only sink;
+	u_pp_delegate_t dg = u_pp_sink_stack_only_init(&sink);
+	uint32_t device_count = 0;
+
+	pthread_rwlock_wrlock(&uso->lock);
+
+	void *ptr = NULL;
+	uint64_t key = xto->id.val;
+	u_hashmap_int_find(uso->xto_map, key, &ptr);
+	if (ptr != NULL) {
+		u_hashmap_int_erase(uso->xto_map, key);
+
+		struct u_space *us = (struct u_space *)ptr;
+
+		u_pp(dg, "Removing tracking origin '%s' that is still used by devices, they can no longer be located:",
+		     xto->name);
+		device_count = print_tracking_origin_devices_read_locked(uso, us, dg);
+
+		/*
+		 * Devices and pose spaces still using the space hold their own
+		 * references, so make them unlocatable instead of leaving them
+		 * at a stale offset.
+		 */
+		zombiefy_space_write_locked(us);
+	}
+
+	pthread_rwlock_unlock(&uso->lock);
+
+	if (device_count > 0) {
+		U_LOG_E("%s", sink.buffer);
+	}
+
+	// Drop the reference the map held outside of the lock.
+	struct u_space *us = (struct u_space *)ptr;
+	u_space_reference(&us, NULL);
+
+	return XRT_SUCCESS;
+}
+
+static xrt_result_t
 add_device(struct xrt_space_overseer *xso, struct xrt_device *xdev)
 {
 	struct b_space_overseer *uso = b_space_overseer(xso);
@@ -1277,8 +1460,8 @@ remove_device(struct xrt_space_overseer *xso, struct xrt_device *xdev)
 
 	struct b_tracked_device *btd = find_xdev_tracked_device_read_locked(uso, xdev);
 	if (btd != NULL) {
-		b_tracked_device_for_each_pose_space(btd, zombiefy_pose_space_cb, NULL);
-		b_tracked_device_clear_pose_spaces(btd);
+		b_tracked_device_for_each_pose_space_read_locked(btd, zombiefy_pose_space_cb_write_locked, NULL);
+		b_tracked_device_clear_pose_spaces_write_locked(btd);
 
 		uint64_t key = xdev->id.val;
 		u_hashmap_int_erase(uso->xdev_map, key);
@@ -1289,7 +1472,7 @@ remove_device(struct xrt_space_overseer *xso, struct xrt_device *xdev)
 	/*
 	 * Drop the reference the device held on its tracked device outside of the
 	 * lock. The per-tracking-origin space in xto_map is shared between devices
-	 * so it is intentionally left in place.
+	 * so it is intentionally left in place, see remove_tracking_origin.
 	 */
 	b_tracked_device_reference(&btd, NULL);
 
@@ -1317,18 +1500,21 @@ attach_device(struct xrt_space_overseer *xso, struct xrt_device *xdev, struct xr
 	pthread_rwlock_wrlock(&uso->lock);
 
 
-	void *ptr = NULL;
-	uint64_t key = (uint64_t)(intptr_t)xdev->tracking_origin;
-	u_hashmap_int_find(uso->xto_map, key, &ptr);
-	if (ptr == NULL) {
-		U_LOG_E("Device doesn't have space associated with it!");
+	/*
+	 * Use the space the device was added with, not the one currently in the
+	 * xto_map, if the tracking origin was removed (and maybe re-added) it is
+	 * a zombie space and the device can't be attached.
+	 */
+	struct b_tracked_device *btd = find_xdev_tracked_device_read_locked(uso, xdev);
+	if (btd == NULL) {
+		U_LOG_E("Device '%s' has not been added!", xdev->str);
 		xret = XRT_ERROR_DEVICE_NOT_ATTACHABLE;
 		goto err_unlock;
 	}
 
-	struct u_space *us = (struct u_space *)ptr;
+	struct u_space *us = u_space(b_tracked_device_get_space(btd));
 	if (us->type != U_SPACE_TYPE_ATTACHABLE) {
-		U_LOG_E("Device doesn't have a attachable space!");
+		U_LOG_E("Device '%s' doesn't have an attachable space!", xdev->str);
 		xret = XRT_ERROR_DEVICE_NOT_ATTACHABLE;
 		goto err_unlock;
 	}
@@ -1398,6 +1584,8 @@ b_space_overseer_create(struct xrt_session_event_sink *broadcast)
 	uso->base.set_tracking_origin_offset = set_tracking_origin_offset;
 	uso->base.get_reference_space_offset = get_reference_space_offset;
 	uso->base.set_reference_space_offset = set_reference_space_offset;
+	uso->base.add_tracking_origin = add_tracking_origin;
+	uso->base.remove_tracking_origin = remove_tracking_origin;
 	uso->base.add_device = add_device;
 	uso->base.remove_device = remove_device;
 	uso->base.attach_device = attach_device;
@@ -1430,6 +1618,15 @@ b_space_overseer_legacy_setup(struct b_space_overseer *uso,
                               bool per_app_local_spaces)
 {
 	uso->per_app_local_spaces = per_app_local_spaces;
+
+	// Add the tracking origins of all devices, adding the same one again is a no-op.
+	for (uint32_t i = 0; i < xdev_count; i++) {
+		xrt_result_t xret = add_tracking_origin(&uso->base, xdevs[i]->tracking_origin);
+		if (xret != XRT_SUCCESS) {
+			U_LOG_E("Failed to add tracking origin '%s' to space overseer!",
+			        xdevs[i]->tracking_origin->name);
+		}
+	}
 
 	// Add all devices to the space overseer.
 	for (uint32_t i = 0; i < xdev_count; i++) {
@@ -1500,29 +1697,12 @@ b_space_overseer_create_null_space(struct b_space_overseer *uso, struct xrt_spac
 void
 b_space_overseer_link_space_to_device(struct b_space_overseer *uso, struct xrt_space *xs, struct xrt_device *xdev)
 {
+	struct b_tracked_device *old_btd = NULL;
+
 	pthread_rwlock_wrlock(&uso->lock);
-
-	void *ptr = NULL;
-	uint64_t key = xdev->id.val;
-	u_hashmap_int_find(uso->xdev_map, key, &ptr);
-	if (ptr != NULL) {
-		/*
-		 * Re-linking the same device must not happen in production.
-		 * Pose spaces stay on the old b_tracked_device pose list; dropping
-		 * that object here skips zombify on remove_device and can leave
-		 * destroy asserting on a non-empty pose list.
-		 */
-		U_LOG_W("Device '%s' (name=%s, id=%" PRIu64 ") already has a space attached!", xdev->str,
-		        u_str_xrt_device_name(xdev->name), xdev->id.val);
-	}
-
-	struct b_tracked_device *new_btd = b_tracked_device_create(xs);
-
-	u_hashmap_int_insert(uso->xdev_map, key, new_btd);
-
+	link_space_to_device_write_locked(uso, xs, xdev, &old_btd);
 	pthread_rwlock_unlock(&uso->lock);
 
 	// Dereference old tracked device outside of lock.
-	struct b_tracked_device *old_btd = (struct b_tracked_device *)ptr;
 	b_tracked_device_reference(&old_btd, NULL);
 }

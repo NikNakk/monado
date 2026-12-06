@@ -1,10 +1,10 @@
 From 23bcf0d4ae0095424ba08b7b7786f960e5844c4d Mon Sep 17 00:00:00 2001
-From: Nick Kennedy <code@nick-kennedy.com>
+From: Nick Kennedy <nick@nick-kennedy.com>
 Date: Tue, 20 Oct 2026 09:15:08 +0200
 Subject: [PATCH] vulkan: opt in to supported sample-location state for native
  Alyx
 
-Signed-off-by: Nick Kennedy <code@nick-kennedy.com>
+Signed-off-by: Nick Kennedy <nick@nick-kennedy.com>
 ---
  runtime/gfx/kl_vulkan.c                | 56 +++++++++++++++++--
  tests/t_vulkan_sample_locations.c      | 74 ++++++++++++++++++++++++++

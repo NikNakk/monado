@@ -1,9 +1,9 @@
 From aa6ea3f1f0fa3b11cd481a82d7391a4c64fb6e2a Mon Sep 17 00:00:00 2001
-From: Nick Kennedy <code@nick-kennedy.com>
+From: Nick Kennedy <nick@nick-kennedy.com>
 Date: Tue, 20 Oct 2026 14:46:30 +0200
 Subject: [PATCH] Retain launch identity and tolerate binary crash-log output
 
-Signed-off-by: Nick Kennedy <code@nick-kennedy.com>
+Signed-off-by: Nick Kennedy <nick@nick-kennedy.com>
 ---
  NativeARM/scripts/launch_xrizer.py         |  4 +-
  NativeARM/scripts/test_launch_log_bytes.py | 44 ++++++++++++++++++++++

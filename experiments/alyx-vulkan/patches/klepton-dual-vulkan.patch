@@ -1,10 +1,10 @@
 From debda5ff48a2a7265c5b4522bae9b0a40c671071 Mon Sep 17 00:00:00 2001
-From: Nick Kennedy <code@nick-kennedy.com>
+From: Nick Kennedy <nick@nick-kennedy.com>
 Date: Mon, 19 Oct 2026 23:42:54 +0200
 Subject: [PATCH] vulkan: select a common loader and trace foveation
  negotiations
 
-Signed-off-by: Nick Kennedy <code@nick-kennedy.com>
+Signed-off-by: Nick Kennedy <nick@nick-kennedy.com>
 ---
  VULKAN_BACKENDS.md            | 41 +++++++++++++++
  runtime/gfx/kl_vulkan.c       | 96 +++++++++++++++++++++++++++++++++--

@@ -1,9 +1,9 @@
 From 8417a1df4a43304fa6ed53ea929879efcc025432 Mon Sep 17 00:00:00 2001
-From: Nick Kennedy <code@nick-kennedy.com>
+From: Nick Kennedy <nick@nick-kennedy.com>
 Date: Tue, 20 Oct 2026 11:10:06 +0200
 Subject: [PATCH] vulkan: set overlay pipeline samples to match the render pass
 
-Signed-off-by: Nick Kennedy <code@nick-kennedy.com>
+Signed-off-by: Nick Kennedy <nick@nick-kennedy.com>
 ---
  src/graphics_backends/vulkan.rs | 84 ++++++++++++++++++++++++++++++++-
  1 file changed, 83 insertions(+), 1 deletion(-)

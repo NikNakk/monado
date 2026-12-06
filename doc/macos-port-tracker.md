@@ -7,6 +7,59 @@ SPDX-License-Identifier: BSL-1.0
 
 # macOS Port Tracker
 
+**3 December 2026: the foveation image-map work is merged** from
+`integration/foveation-image-maps`. It brings angular profiles through
+threshold-foveation, rate maps and profiles published on Metal swapchain
+images, the process profile and frame-end signal for foveating drivers,
+[selectable Gaussian shapes](macos-openxr-foveation.md#selectable-angular-shapes-experimental-version-6),
+[legacy angular intermediate maps](macos-openxr-foveation.md#legacy-angular-intermediate-maps-experimental-version-5),
+[non-selecting lookups](macos-openxr-foveation.md#non-selecting-lookup-experimental-version-4)
+and simulated gaze and rotation controls. Optional threshold-foveation
+functions now come from the copy Monado links rather than the first one
+loaded. All of it remains opt-in; installed runtimes are unchanged.
+
+The [26 November loader repair](macos-service-direct-xpc.md#foveation-runtime-loader-repair-2026-11-26)
+restores the active `integration/foveation-image-maps` native install at
+`v25.1.0-2746-g4bdc82e50`. The installed client and service pass offscreen.
+
+The 26 November 2026 GitLab sync brings `macos-upstream-clean` through
+`ce2b721eb`. PS Sense continues to use the established opt-in joint tracker
+and EKF. The independent constellation experiment was retired. See the
+[upstream sync record](macos-port.md#upstream-sync).
+
+**22 November 2026: WSI is the default presenter**, with native as the
+explicit passthrough fallback. See
+[the selector](macos-wsi-migration.md#wsi-default-22-november-2026).
+
+The [20 November native presentation feedback change](macos-psvr2-timing-diagnostics.md#native-presentation-feedback--20-november-2026)
+decouples prediction calibration from tracing, adds ordered display-generation
+feedback and observes a provisional baseline separately from extra refreshes.
+The legacy EMA still drives prediction; split prediction and headset acceptance
+remain pending. Presentation scheduling and the opt-in guard policy are retained.
+
+The [17 November Sense confirmation retry](macos-pssense-occlusion.md#recorded-prior-reproduction-and-confirmation-retry-17-november)
+addresses a recorded live-prior confirmation loop. The follow-up also refreshes
+alignment after filter resets. Offline recovery and focused tests improve/pass;
+startup tradeoff and hardware/Linux validation remain.
+Service/native and Wine runtimes are installed at `v25.1.0-2701-gc777eeb73`
+for the user-operated check, preserving saved preferences.
+
+The [17 November Sense LED model comparison](macos-pssense-led-model-comparison.md)
+finds no replacement benefit from PSVR2Toolkit's new table on eight recorded
+sessions. Our measured correction fits better for both hands in all eight;
+no runtime/default or installed-settings change is made.
+
+The [31 October acquisition-phase candidate](macos-wsi-acquire-phase.md)
+tested render-entry rather than post-submit acquisition for graphics WSI.
+Headset pilots did not support it (more source reuse, one unexplained
+game-side Metal abort), and its code was removed on 7 November.
+
+A [2026-11-11 all-1.0 rate-map control](macos-psvr2-gaze-foveation.md#all-10-rate-map-control-2026-11-11)
+adds a cached identity-map mode to the diagnostic and a simulated-HMD off/on/on/off
+GPU comparison, isolating map binding from reconstruction. One/four-pass tests
+on Apple M5 find no consistent GPU penalty above run-to-run variation. It changes
+no runtime defaults or installed service settings.
+
 The [native ARM64 Alyx dual-Vulkan investigation](macos-alyx-kosmickrisp.md)
 (19-20 October, from `codex/alyx-dual-vulkan`) records isolated KosmicKrisp and
 MoltenVK selection, the [ARM64 static audit](macos-alyx-arm64-static-audit.md),
@@ -26,6 +79,24 @@ no runtime or installed configuration changes were made.
 For native Alyx specifically, the follow-up instead recommends its existing
 application-directed FDM plan: implement OpenVR centres in xrizer and pass-end
 Vulkan density-map offsets in KK, replacing the private gaze handoff.
+
+The [WSI KK follow-up](macos-wsi-kk-followup.md) tests explicit WSI graphics and
+compute paths and removes a service-only dependency on GOOGLE display timing.
+Hosted/adaptive feedback gates and native runtime defaults remain unchanged.
+
+The isolated [KK compositor follow-up](macos-kk-compositor-followup.md) adds an
+opt-in private-scratch path and records timestamp and host-event compatibility
+gates. Desktop Alyx reaches the single-projection fast path; headset acceptance
+and an installed compositor driver change remain outstanding (24 October 2026).
+
+WSI became the default presenter on 22 November 2026: an unset or invalid
+`XRT_MACOS_PRESENTER` now selects calibrated CV WSI. `native` remains the
+explicit fallback and is still needed for PS VR2 passthrough, which WSI
+reports as unsupported unless `XRT_MACOS_WSI_PASSTHROUGH=1`; WSI passthrough
+needs compute and still shimmers in motion. The selector is read once per
+process, so switching needs a service restart. Fixing WSI passthrough, then
+retiring the native presenter, is the plan. The user's installed service
+already ran WSI; fresh installs and CI now do too.
 
 Presenter selection now uses `XRT_MACOS_PRESENTER=wsi|wsi-adaptive|native`
 (default `native`). `wsi` selects calibrated CV WSI; the old WSI selection
@@ -137,6 +208,17 @@ This is the concise branch-oriented companion to
 high-level status/roadmap.
 
 ## Current integration branch
+
+The [2026-11-15 consolidation and upstream integration](macos-upstream-review-2026-11-15.md)
+merges the session/Ceres/simulator and committed quad-view work, followed by
+upstream `9dc151cd2`, on `integration/macos-upstream-2026-11-15`. The established
+Sense tracker, calibration and LED policy are preserved; coupled tracking changes
+remain explicitly deferred. Native and x86-64 builds pass, with 98/98 native
+tests including isolated service recovery, 62/62 Linux tests and 5/5 no-Ceres
+tracking checks. The tested result is fast-forwarded
+locally into `macos-upstream-clean`, with the review branch retained. Existing
+uncommitted investigations and installed runtimes are preserved.
+
 
 The native GPU startup resource-lifetime race is fixed. Native three/four-image
 headset comparisons pass; the new presentation latency guard remains opt-in

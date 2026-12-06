@@ -10,6 +10,7 @@
  * @ingroup comp_client
  */
 
+#include "vk/vk_pretty_print.h"
 #include "vk/vk_compositor_flags.h"
 
 #include "util/u_misc.h"
@@ -55,11 +56,6 @@ to_native_swapchain(struct xrt_swapchain *xsc)
 static inline struct xrt_swapchain *
 to_backing_swapchain(struct xrt_swapchain *xsc)
 {
-#ifdef XRT_HAVE_VK_CLIENT_METAL_TEXTURES
-	struct client_vk_swapchain *sc = client_vk_swapchain(xsc);
-	if (sc->xscm)
-		return &sc->xscm->base;
-#endif
 	return to_native_swapchain(xsc);
 }
 
@@ -102,7 +98,7 @@ submit_image_barrier(struct client_vk_swapchain *sc, VkCommandBuffer cmd_buffer)
 	// Note we do not submit a fence here, it's not needed.
 	ret = vk_cmd_pool_submit_cmd_buffer(vk, &c->pool, cmd_buffer);
 	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vk_cmd_pool_submit_cmd_buffer: %s %u", vk_result_string(ret), ret);
+		VK_ERROR(vk, "vk_cmd_pool_submit_cmd_buffer: %s %u", vk_str_result(ret), ret);
 		return XRT_ERROR_FAILED_TO_SUBMIT_VULKAN_COMMANDS;
 	}
 
@@ -135,7 +131,7 @@ setup_semaphore(struct client_vk_compositor *c)
 	VkSemaphore semaphore = VK_NULL_HANDLE;
 	ret = vk_create_timeline_semaphore_from_native(vk, handle, &semaphore);
 	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vkCreateSemaphore: %s", vk_result_string(ret));
+		VK_ERROR(vk, "vkCreateSemaphore: %s", vk_str_result(ret));
 		u_graphics_sync_unref(&handle);
 		xrt_compositor_semaphore_reference(&xcsem, NULL);
 		return XRT_ERROR_VULKAN;
@@ -210,7 +206,7 @@ submit_semaphore(struct client_vk_compositor *c, xrt_result_t *out_xret)
 	    VK_NULL_HANDLE);       // fence
 	vk_queue_unlock(vk->main_queue);
 	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vkQueueSubmit: %s", vk_result_string(ret));
+		VK_ERROR(vk, "vkQueueSubmit: %s", vk_str_result(ret));
 		*out_xret = XRT_ERROR_VULKAN;
 		return true;
 	}
@@ -404,10 +400,6 @@ client_vk_swapchain_destroy(struct xrt_swapchain *xsc)
 	}
 	if (sc->destroy_fence)
 		vk->vkDestroyFence(vk->device, sc->destroy_fence, NULL);
-	if (sc->xscm) {
-		struct xrt_swapchain *metal = &sc->xscm->base;
-		xrt_swapchain_reference(&metal, NULL);
-	}
 #endif
 	// Drop our reference, does NULL checking.
 	xrt_swapchain_native_reference(&sc->xscn, NULL);
@@ -829,7 +821,7 @@ client_vk_compositor_layer_commit(struct xrt_compositor *xc, xrt_graphics_sync_h
 		struct vk_bundle *vk = &c->vk;
 		VkResult ret = vk_cmd_pool_submit_cmd_buffer(vk, &c->pool, c->dcb);
 		if (ret != VK_SUCCESS) {
-			VK_ERROR(vk, "vk_cmd_pool_submit_cmd_buffer: %s %u", vk_result_string(ret), ret);
+			VK_ERROR(vk, "vk_cmd_pool_submit_cmd_buffer: %s %u", vk_str_result(ret), ret);
 			return XRT_ERROR_FAILED_TO_SUBMIT_VULKAN_COMMANDS;
 		}
 	}
@@ -891,18 +883,20 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 
 	struct xrt_swapchain_native *xscn = NULL;
 #ifdef XRT_HAVE_VK_CLIENT_METAL_TEXTURES
-	struct xrt_swapchain_metal *xscm = NULL;
-	if (client_vk_metal_texture_required(&xinfo)) {
-		if (!client_vk_metal_texture_enabled())
-			return XRT_ERROR_SWAPCHAIN_FLAG_VALID_BUT_UNSUPPORTED;
-		xret = client_vk_metal_texture_swapchain_create(c->metal, &xinfo, &xscm, &xscn);
-	} else
+	// Arrays and depth need Metal texture handles, which need VK_EXT_metal_objects.
+	if (client_vk_metal_texture_required(&xinfo) &&
+	    (!client_vk_metal_texture_enabled() || !client_vk_unified_handle_usable(c->xcn, &xinfo)))
+		return XRT_ERROR_SWAPCHAIN_FLAG_VALID_BUT_UNSUPPORTED;
 #endif
-	{
-		xret = xrt_comp_native_create_swapchain(c->xcn, &xinfo, &xscn);
-	}
+	xret = xrt_comp_native_create_swapchain(c->xcn, &xinfo, &xscn);
 	if (xret != XRT_SUCCESS)
 		return xret;
+#ifdef XRT_HAVE_VK_CLIENT_METAL_TEXTURES
+	if (client_vk_metal_texture_required(&xinfo)) {
+		U_LOG_I("Vulkan swapchain with Metal texture handles: format=%lld layers=%u images=%u remote=%u",
+		        (long long)xinfo.format, xinfo.array_size, xscn->base.image_count, c->xcn->is_remote);
+	}
+#endif
 	struct xrt_swapchain *xsc = &xscn->base;
 
 	VkAccessFlags barrier_access_mask = vk_csci_get_barrier_access_mask(xinfo.bits);
@@ -915,12 +909,6 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 
 	struct client_vk_swapchain *sc = U_TYPED_CALLOC(struct client_vk_swapchain);
 	if (!sc) {
-#ifdef XRT_HAVE_VK_CLIENT_METAL_TEXTURES
-		if (xscm) {
-			struct xrt_swapchain *metal = &xscm->base;
-			xrt_swapchain_reference(&metal, NULL);
-		}
-#endif
 		xrt_swapchain_native_reference(&xscn, NULL);
 		return XRT_ERROR_ALLOCATION;
 	}
@@ -933,20 +921,9 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 	sc->base.base.image_count = xsc->image_count; // Fetch the number of images from the native swapchain.
 	sc->c = c;
 	sc->xscn = xscn;
-#ifdef XRT_HAVE_VK_CLIENT_METAL_TEXTURES
-	sc->xscm = xscm;
-#endif
 
 	for (uint32_t i = 0; i < xsc->image_count; i++) {
-#ifdef XRT_HAVE_VK_CLIENT_METAL_TEXTURES
-		if (sc->xscm)
-			ret = client_vk_metal_texture_import(vk, &xinfo, sc->xscm->images[i], &sc->base.images[i]);
-		else
-#endif
-		{
-			ret = vk_create_image_from_native(vk, &xinfo, &xscn->images[i], &sc->base.images[i],
-			                                  &sc->mems[i]);
-		}
+		ret = vk_create_image_from_native(vk, &xinfo, &xscn->images[i], &sc->base.images[i], &sc->mems[i]);
 
 		if (ret != VK_SUCCESS) {
 			client_vk_swapchain_destroy(&sc->base.base);
@@ -999,20 +976,20 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 		};
 
 		VkImageMemoryBarrier release = {
-		    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-		    .srcAccessMask = barrier_access_mask,
-		    .dstAccessMask = 0,
-		    .oldLayout = barrier_optimal_layout,
-		    .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-		    .srcQueueFamilyIndex = vk->main_queue->family_index,
+			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+			.srcAccessMask = barrier_access_mask,
+			.dstAccessMask = 0,
+			.oldLayout = barrier_optimal_layout,
+			.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			.srcQueueFamilyIndex = vk->main_queue->family_index,
 #if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_IOSURFACE)
-		    // IOSurface-backed images stay within the same logical queue ownership model on Apple.
-		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+			// IOSurface-backed images stay within the same logical queue ownership model on Apple.
+			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 #else
-		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
+			.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
 #endif
-		    .image = sc->base.images[i],
-		    .subresourceRange = subresource_range,
+			.image = sc->base.images[i],
+			.subresourceRange = subresource_range,
 		};
 
 #ifdef XRT_HAVE_VK_CLIENT_METAL_TEXTURES
@@ -1046,14 +1023,14 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 
 		ret = vk->vkEndCommandBuffer(sc->acquire[i]);
 		if (ret != VK_SUCCESS) {
-			VK_ERROR(vk, "vkEndCommandBuffer: %s", vk_result_string(ret));
+			VK_ERROR(vk, "vkEndCommandBuffer: %s", vk_str_result(ret));
 			vk_cmd_pool_unlock(&c->pool);
 			client_vk_swapchain_destroy(&sc->base.base);
 			return XRT_ERROR_VULKAN;
 		}
 		ret = vk->vkEndCommandBuffer(sc->release[i]);
 		if (ret != VK_SUCCESS) {
-			VK_ERROR(vk, "vkEndCommandBuffer: %s", vk_result_string(ret));
+			VK_ERROR(vk, "vkEndCommandBuffer: %s", vk_str_result(ret));
 			vk_cmd_pool_unlock(&c->pool);
 			client_vk_swapchain_destroy(&sc->base.base);
 			return XRT_ERROR_VULKAN;
@@ -1208,7 +1185,7 @@ client_vk_compositor_create(struct xrt_compositor_native *xcn,
 	ret = vk_cmd_pool_create_begin_insert_label_and_end_cmd_buffer_locked(
 	    vk, &c->pool, "vr-marker,frame_end,type,application", &c->dcb);
 	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vk_cmd_pool_create_insert_debug_label_and_end_cmd_buffer: %s", vk_result_string(ret));
+		VK_ERROR(vk, "vk_cmd_pool_create_insert_debug_label_and_end_cmd_buffer: %s", vk_str_result(ret));
 		goto err_pool;
 	}
 
@@ -1249,7 +1226,7 @@ client_vk_compositor_blit_to_swapchain(struct client_vk_compositor *c,
 
 	ret = vk_cmd_pool_create_and_begin_cmd_buffer_locked(vk, &c->pool, 0, &cmd_buffer);
 	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vk_cmd_pool_create_and_begin_cmd_buffer_locked: %s", vk_result_string(ret));
+		VK_ERROR(vk, "vk_cmd_pool_create_and_begin_cmd_buffer_locked: %s", vk_str_result(ret));
 		vk_cmd_pool_unlock(&c->pool);
 		return XRT_ERROR_VULKAN;
 	}
@@ -1278,7 +1255,7 @@ client_vk_compositor_blit_to_swapchain(struct client_vk_compositor *c,
 	vk_cmd_pool_unlock(&c->pool);
 
 	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vk_cmd_pool_end_submit_wait_and_free_cmd_buffer_locked: %s", vk_result_string(ret));
+		VK_ERROR(vk, "vk_cmd_pool_end_submit_wait_and_free_cmd_buffer_locked: %s", vk_str_result(ret));
 		return XRT_ERROR_VULKAN;
 	}
 

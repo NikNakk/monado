@@ -1,9 +1,9 @@
 From e97ae5246b4e0b076bd95a2b71b9ba353fe8fc51 Mon Sep 17 00:00:00 2001
-From: Nick Kennedy <code@nick-kennedy.com>
+From: Nick Kennedy <nick@nick-kennedy.com>
 Date: Tue, 20 Oct 2026 01:16:07 +0200
 Subject: [PATCH] test: verify raw SVC guard before guest mapping
 
-Signed-off-by: Nick Kennedy <code@nick-kennedy.com>
+Signed-off-by: Nick Kennedy <nick@nick-kennedy.com>
 ---
  NativeARM/host/Makefile          |  6 +++++
  NativeARM/host/XRIZER.md         | 19 ++++++++++++++++

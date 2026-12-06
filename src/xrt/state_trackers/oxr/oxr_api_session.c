@@ -213,6 +213,12 @@ oxr_xrEndFrame(XrSession session, const XrFrameEndInfo *frameEndInfo)
 
 	XrResult res = oxr_session_frame_end(&log, sess, frameEndInfo);
 
+	// The application's frame is over: drivers foveating its own targets may change
+	// maps from its next frame (threshold-foveation API level 5).
+	if (XR_SUCCEEDED(res)) {
+		u_foveation_angular_end_frame();
+	}
+
 	return res;
 }
 

@@ -6,6 +6,9 @@
 set(tests
     tests_comp_refresh_request
     tests_present_feedback_correction
+    tests_macos_present_feedback
+    tests_latency_drain
+    tests_present_wait_delay
     tests_cxx_wrappers
     tests_macos_display_timing
     tests_macos_presenter
@@ -14,8 +17,11 @@ set(tests
     tests_floor_calibration
     tests_generic_callbacks
     tests_foveation
+    tests_glue_blob_sink
+    tests_foveation_angular
     tests_glue_device
     tests_glue_frameserver
+    tests_glue_imu_sink
     tests_glue_traits
     tests_history_buf
     tests_id_ringbuffer
@@ -24,16 +30,19 @@ set(tests
     tests_lowpass_integer
     tests_pacing
     tests_passthrough_calibration
-    tests_quatexpmap
+    tests_pose
     tests_quat_change_of_basis
     tests_quat_swing_twist
+    tests_quatexpmap
     tests_rational
     tests_relation_chain
+    tests_relation_history
     tests_space_overseer
+    tests_tracking_origin
+    tests_tracking_origin_id
+    tests_vec3_angle
     tests_vector
     tests_worker
-    tests_pose
-    tests_vec3_angle
 	)
 if(NOT MSVC)
 	list(APPEND tests tests_frame_share tests_psvr2_tracking_share)
@@ -108,6 +117,9 @@ if(APPLE)
 		set_tests_properties(tests_macos_presenter_${mode} PROPERTIES
 			ENVIRONMENT "XRT_MACOS_PRESENTER=${mode};XRT_MACOS_WSI_GENERIC=1;XRT_MACOS_WSI_GENERIC_CV=1")
 	endforeach()
+	add_test(NAME tests_macos_presenter_unset COMMAND tests_macos_presenter "[presenter-runtime]")
+	set_tests_properties(tests_macos_presenter_unset PROPERTIES ENVIRONMENT_MODIFICATION
+		"XRT_MACOS_PRESENTER=unset:")
 endif()
 
 if(UNIX
@@ -135,7 +147,10 @@ endif()
 target_link_libraries(tests_cxx_wrappers PRIVATE xrt-interfaces)
 target_link_libraries(tests_glue_device PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_foveation PRIVATE aux_foveation)
+target_link_libraries(tests_glue_blob_sink PRIVATE xrt-interfaces aux_glue)
+target_link_libraries(tests_foveation_angular PRIVATE aux_foveation)
 target_link_libraries(tests_glue_frameserver PRIVATE xrt-interfaces aux_glue)
+target_link_libraries(tests_glue_imu_sink PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_glue_traits PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_history_buf PRIVATE aux_math)
 target_link_libraries(tests_lowpass_float PRIVATE aux_math)
@@ -145,6 +160,9 @@ target_link_libraries(tests_rational PRIVATE aux_math)
 target_link_libraries(tests_relation_chain PRIVATE aux_math)
 target_link_libraries(tests_space_overseer PRIVATE xrt-interfaces base aux_math aux_os)
 target_link_libraries(tests_floor_calibration PRIVATE xrt-interfaces base aux_math aux_os)
+target_link_libraries(tests_relation_history PRIVATE aux_math)
+target_link_libraries(tests_tracking_origin PRIVATE xrt-interfaces)
+target_link_libraries(tests_tracking_origin_id PRIVATE xrt-interfaces)
 target_link_libraries(tests_pose PRIVATE aux_math)
 if(NOT MSVC)
 	target_link_libraries(tests_psvr2_tracking_share PRIVATE aux_tracking)
@@ -220,7 +238,8 @@ if(XRT_HAVE_VULKAN)
 			COMMAND ${GLSLANGVALIDATOR_COMMAND} -V --target-env spirv1.0
 				-I${CMAKE_SOURCE_DIR}/src/xrt/auxiliary/render/shaders
 				"${_shader}" --vn distortion_${_group} -o "${_header}"
-			DEPENDS "${_shader}" "${CMAKE_SOURCE_DIR}/src/xrt/auxiliary/render/shaders/srgb.inc.glsl")
+			DEPENDS "${_shader}" "${CMAKE_SOURCE_DIR}/src/xrt/auxiliary/render/shaders/srgb.inc.glsl"
+				"${CMAKE_SOURCE_DIR}/src/xrt/auxiliary/render/shaders/source_filter.inc.glsl")
 		list(APPEND _distortion_bench_headers "${_header}")
 	endforeach()
 	add_executable(
@@ -239,7 +258,7 @@ if(XRT_HAVE_VULKAN)
 	add_test(NAME tests_render_compute COMMAND tests_render_compute)
 	set_tests_properties(tests_render_compute PROPERTIES TIMEOUT 60 LABELS "gpu")
 	if(APPLE)
-		target_sources(tests_render_compute PRIVATE tests_macos_metal_device.mm)
+		target_sources(tests_render_compute PRIVATE tests_macos_metal_device.mm tests_comp_scratch.cpp)
 		target_link_libraries(tests_render_compute PRIVATE "-framework Metal")
 	endif()
 
@@ -376,13 +395,13 @@ if(APPLE)
 
 	add_executable(tests_macos_iosurface_import_probe tests_macos_iosurface_import_probe.c)
 	target_link_libraries(
-		tests_macos_iosurface_import_probe PRIVATE ipc_client xrt-interfaces aux_util
+		tests_macos_iosurface_import_probe PRIVATE target_ipc_defaults ipc_client xrt-interfaces aux_util
 		)
 	set_target_properties(tests_macos_iosurface_import_probe PROPERTIES FOLDER monado_tests)
 
 	add_executable(tests_macos_ipc_swapchain_probe tests_macos_ipc_swapchain_probe.c)
 	target_link_libraries(
-		tests_macos_ipc_swapchain_probe PRIVATE ipc_client xrt-interfaces aux_util
+		tests_macos_ipc_swapchain_probe PRIVATE target_ipc_defaults ipc_client xrt-interfaces aux_util
 		)
 	set_target_properties(tests_macos_ipc_swapchain_probe PROPERTIES FOLDER monado_tests)
 
@@ -442,6 +461,32 @@ if(APPLE)
 		set_tests_properties(tests_macos_vk_metal_texture_import PROPERTIES TIMEOUT 30
 			LABELS "macos;gpu" RUN_SERIAL TRUE)
 		set_target_properties(tests_macos_vk_metal_texture_import PROPERTIES FOLDER monado_tests)
+	endif()
+	if(XRT_HAVE_VULKAN AND XRT_MODULE_COMPOSITOR_UTIL)
+		add_executable(tests_macos_unified_handle tests_macos_unified_handle.mm)
+		target_compile_features(tests_macos_unified_handle PRIVATE cxx_std_20)
+		target_link_libraries(
+			tests_macos_unified_handle
+			PRIVATE
+				xrt-external-catch2
+				comp_util
+				aux_vk
+				aux_util
+				"-framework Metal"
+				"-framework IOSurface"
+			)
+		add_test(NAME tests_macos_unified_handle COMMAND tests_macos_unified_handle "[gpu]")
+		set_tests_properties(
+			tests_macos_unified_handle
+			PROPERTIES
+				TIMEOUT
+				45
+				LABELS
+				"macos;gpu"
+				SKIP_RETURN_CODE
+				4
+			)
+		set_target_properties(tests_macos_unified_handle PROPERTIES FOLDER monado_tests)
 	endif()
 	add_executable(tests_macos_openxr_vulkan_probe tests_macos_openxr_vulkan_probe.c)
 	target_link_libraries(
@@ -619,7 +664,10 @@ if(TARGET constellation)
 			PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/xrt/tracking/constellation
 				${CMAKE_CURRENT_SOURCE_DIR}/../src/xrt/tracking
 			)
-		target_link_libraries(${testname} PRIVATE Eigen3::Eigen xrt-external-bigceres)
+		target_link_libraries(${testname} PRIVATE Eigen3::Eigen)
+		if(XRT_HAVE_BIGCERES)
+			target_link_libraries(${testname} PRIVATE xrt-external-bigceres)
+		endif()
 	endforeach()
 endif()
 if(TARGET constellation_fusion)
@@ -659,6 +707,13 @@ if(XRT_BUILD_DRIVER_PSVR2 AND XRT_BUILD_DRIVER_PSSENSE)
 	add_test(NAME tests_psvr2_sense_tracking COMMAND tests_psvr2_sense_tracking)
 endif()
 
+add_executable(
+	tests_visibility_mask tests_visibility_mask.cpp
+	${CMAKE_CURRENT_SOURCE_DIR}/../src/xrt/drivers/psvr2/psvr2_distortion.c
+	)
+target_link_libraries(tests_visibility_mask PRIVATE xrt-external-catch2 xrt-interfaces aux_util)
+add_test(NAME tests_visibility_mask COMMAND tests_visibility_mask)
+
 if(XRT_BUILD_DRIVER_PSSENSE)
 	add_executable(
 		tests_pssense_clock
@@ -683,6 +738,8 @@ if(APPLE AND TARGET psvr2-openxr-test)
 			aux_metal_foveation
 			"-framework Foundation"
 			"-framework Metal"
+			"-framework CoreGraphics"
+			"-framework ImageIO"
 		)
 	add_test(NAME tests_psvr2_controller_visuals COMMAND tests_psvr2_controller_visuals)
 endif()
@@ -706,4 +763,15 @@ if(UNIX AND XRT_FEATURE_OPENXR AND TARGET ipc_server AND TARGET target_instance)
 		base st_oxr aux_util aux_os xrt-external-openxr xrt-external-catch2)
 	add_test(NAME tests_io_cache_ipc COMMAND tests_io_cache_ipc)
 	set_tests_properties(tests_io_cache_ipc PROPERTIES TIMEOUT 30)
+endif()
+
+if(APPLE)
+ add_executable(tests_metal_foveation_angular tests_metal_foveation_angular.mm)
+ target_compile_features(tests_metal_foveation_angular PRIVATE cxx_std_17)
+ target_link_libraries(tests_metal_foveation_angular PRIVATE aux_metal_foveation xrt-external-openxr xrt-external-catch2 "-framework Metal")
+ add_test(NAME tests_metal_foveation_angular COMMAND tests_metal_foveation_angular)
+# The profile assertions call level-4 functions directly.
+if(XRT_THRESHOLD_FOVEATION_VERSION AND XRT_THRESHOLD_FOVEATION_VERSION VERSION_GREATER_EQUAL 0.4)
+	target_compile_definitions(tests_metal_foveation_angular PRIVATE XRT_TEST_HAVE_THRESHOLD_FOVEATION)
+endif()
 endif()

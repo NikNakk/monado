@@ -43,7 +43,9 @@
 #include "util/u_sink.h"
 #include "util/u_time.h"
 #include "util/u_trace_marker.h"
+#include "util/u_tracking_origin.h"
 #include "util/u_var.h"
+#include "util/u_visibility_mask.h"
 #include "util/u_debug.h"
 
 #include <assert.h>
@@ -73,6 +75,17 @@
 // clang-format on
 
 DEBUG_GET_ONCE_FLOAT_OPTION(psvr2_default_brightness, "PSVR2_DEFAULT_BRIGHTNESS", 1.0f)
+// Hidden-area mask from the lens distortion; off gives Monado's default corner triangles.
+#ifdef XRT_OS_OSX
+DEBUG_GET_ONCE_BOOL_OPTION(psvr2_visibility_mask, "PSVR2_VISIBILITY_MASK", false)
+#else
+DEBUG_GET_ONCE_BOOL_OPTION(psvr2_visibility_mask, "PSVR2_VISIBILITY_MASK", true)
+#endif
+// Squared lens radius the mask keeps; 0 keeps the whole panel. The distortion table ends at 1, so the
+// default hides only the panel corners beyond it.
+DEBUG_GET_ONCE_FLOAT_OPTION(psvr2_visibility_mask_r2, "PSVR2_VISIBILITY_MASK_R2", 1.0f)
+// Extra room around the visible area, as a fraction of its radius, for reprojection.
+DEBUG_GET_ONCE_FLOAT_OPTION(psvr2_visibility_mask_margin, "PSVR2_VISIBILITY_MASK_MARGIN", 0.03f)
 
 DEBUG_GET_ONCE_LOG_OPTION(psvr2_log, "PSVR2_LOG", U_LOGGING_WARN)
 DEBUG_GET_ONCE_BOOL_OPTION(psvr2_timing_log, "PSVR2_TIMING_LOG", false)
@@ -987,6 +1000,16 @@ psvr2_hmd_get_tracked_pose(struct xrt_device *xdev,
 	default: PSVR2_ERROR(hmd, "unknown input name"); return XRT_ERROR_INPUT_UNSUPPORTED;
 	}
 
+	if (hmd->replay_head != NULL) {
+		// Replay mode: recorded head pose, no gaze (an unworn headset's eye tracker would add noise).
+		if (name == XRT_INPUT_GENERIC_EYE_GAZE_POSE) {
+			*out_relation = (struct xrt_space_relation)XRT_SPACE_RELATION_ZERO;
+			return XRT_SUCCESS;
+		}
+		return xrt_device_get_tracked_pose(hmd->replay_head, XRT_INPUT_GENERIC_HEAD_POSE, at_timestamp_ns,
+		                                   out_relation);
+	}
+
 	os_mutex_lock(&hmd->data_lock);
 
 	if (hmd->timestamp_samples < TIMESTAMP_SAMPLES) {
@@ -1043,6 +1066,34 @@ psvr2_hmd_get_tracked_pose(struct xrt_device *xdev,
 #endif
 
 	return XRT_SUCCESS;
+}
+
+#define PSVR2_VISIBILITY_OUTLINE_POINTS 96
+
+static xrt_result_t
+psvr2_hmd_get_visibility_mask(struct xrt_device *xdev,
+                              enum xrt_visibility_mask_type type,
+                              uint32_t view_index,
+                              struct xrt_visibility_mask **out_mask)
+{
+	struct psvr2_hmd *hmd = psvr2_hmd(xdev);
+	const struct xrt_fov fov = xdev->hmd->distortion.fov[view_index];
+	struct xrt_vec2 centre;
+	struct xrt_vec2 outline[PSVR2_VISIBILITY_OUTLINE_POINTS];
+	const float r2 = debug_get_float_option_psvr2_visibility_mask_r2();
+	const float margin = debug_get_float_option_psvr2_visibility_mask_margin();
+
+	if (view_index < 2 && debug_get_bool_option_psvr2_visibility_mask() &&
+	    psvr2_visibility_outline(hmd->distortion_calibration, (int)view_index, r2, margin, ARRAY_SIZE(outline),
+	                             &centre, outline)) {
+		u_visibility_mask_from_outline(type, &fov, &centre, outline, ARRAY_SIZE(outline), out_mask);
+		PSVR2_INFO(hmd, "Visibility mask type %d for view %u from the lens (r2 %.2f, margin %.2f)", (int)type,
+		           view_index, r2, margin);
+	} else {
+		u_visibility_mask_get_default(type, &fov, out_mask);
+		PSVR2_INFO(hmd, "Visibility mask type %d for view %u: default corners", (int)type, view_index);
+	}
+	return *out_mask != NULL ? XRT_SUCCESS : XRT_ERROR_ALLOCATION;
 }
 
 static xrt_result_t
@@ -1409,10 +1460,10 @@ img_xfer_cb(struct libusb_transfer *xfer)
 						            .sequence_id = diag->last_sequence_id,
 						            .timestamp_ns = diag->last_vts_monotonic_ns,
 						            .frame_period_ns = have_previous_event
-							                           ? (uint64_t)interval_us *
-							                                 U_TIME_1US_IN_NS /
-							                                 sequence_delta
-							                           : 0,
+						                                   ? (uint64_t)interval_us *
+						                                         U_TIME_1US_IN_NS /
+						                                         sequence_delta
+						                                   : 0,
 						            .exposure_time_ns = 0,
 						        },
 						};
@@ -2661,6 +2712,11 @@ psvr2_setup_distortion_and_fovs(struct psvr2_hmd *hmd)
 		hmd->distortion_calibration[7] = sinf(right);
 	}
 
+	// For tools that draw this headset's lens geometry (scripts/psvr2_lens_rings.py in macos-wine-xr).
+	const float *c = hmd->distortion_calibration;
+	PSVR2_INFO(hmd, "Lens calibration version %u: %.9g %.9g %.9g %.9g %.9g %.9g %.9g %.9g",
+	           (unsigned)calibration_block.version_unk, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]);
+
 	struct xrt_fov *fovs = hmd->base.hmd->distortion.fov;
 	fovs[0].angle_up = 53.0f * (M_PI / 180.0f);
 	fovs[0].angle_down = -53.0f * (M_PI / 180.0f);
@@ -2821,9 +2877,7 @@ psvr2_hmd_create(struct xrt_prober_device *xpdev)
 	psvr2_timing_trace_open();
 #endif
 
-	snprintf(hmd->base.tracking_origin->name, XRT_TRACKING_NAME_LEN, "PS VR2 Tracking");
-	hmd->base.tracking_origin->type = XRT_TRACKING_TYPE_EXTERNAL_SLAM;
-	hmd->base.tracking_origin->initial_offset = (struct xrt_pose)XRT_POSE_IDENTITY;
+	u_tracking_origin_init(hmd->base.tracking_origin, XRT_TRACKING_TYPE_EXTERNAL_SLAM, "PS VR2 Tracking");
 
 	if (os_mutex_init(&hmd->data_lock) != 0) {
 		PSVR2_ERROR(hmd, "Failed to init data mutex!");
@@ -2851,6 +2905,7 @@ psvr2_hmd_create(struct xrt_prober_device *xpdev)
 
 	hmd->base.update_inputs = psvr2_hmd_update_inputs;
 	hmd->base.get_view_poses = psvr2_hmd_get_view_poses;
+	hmd->base.get_visibility_mask = psvr2_hmd_get_visibility_mask;
 	hmd->base.get_brightness = psvr2_get_brightness;
 	hmd->base.set_brightness = psvr2_set_brightness;
 	hmd->base.set_output = psvr2_hmd_set_output;

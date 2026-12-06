@@ -1,10 +1,10 @@
 From c05f415ae4d9e8764315d0862302f5dac079b84f Mon Sep 17 00:00:00 2001
-From: Nick Kennedy <code@nick-kennedy.com>
+From: Nick Kennedy <nick@nick-kennedy.com>
 Date: Tue, 20 Oct 2026 09:34:09 +0200
 Subject: [PATCH] native: prepare isolated font dependencies and validate
  cyclic initialization
 
-Signed-off-by: Nick Kennedy <code@nick-kennedy.com>
+Signed-off-by: Nick Kennedy <nick@nick-kennedy.com>
 ---
  NativeARM/host/Makefile                 | 10 +++++
  NativeARM/host/alyx_host.c              |  2 +-

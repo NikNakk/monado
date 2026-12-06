@@ -1,10 +1,10 @@
 From 1b8cb5d879631e1cc813c593cf54989f891141c9 Mon Sep 17 00:00:00 2001
-From: Nick Kennedy <code@nick-kennedy.com>
+From: Nick Kennedy <nick@nick-kennedy.com>
 Date: Tue, 20 Oct 2026 09:21:27 +0200
 Subject: [PATCH] tests: replay captured Alyx device through actual renderer
  dispatch loaders
 
-Signed-off-by: Nick Kennedy <code@nick-kennedy.com>
+Signed-off-by: Nick Kennedy <nick@nick-kennedy.com>
 ---
  NativeARM/host/Makefile                      |  6 ++
  NativeARM/host/tests/alyx_captured_device.h  | 33 +++++++

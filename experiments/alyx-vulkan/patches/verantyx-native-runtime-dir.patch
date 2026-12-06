@@ -1,10 +1,10 @@
 From 8345f0c9463d27a64dae3c5dd37cb257a956ff01 Mon Sep 17 00:00:00 2001
-From: Nick Kennedy <code@nick-kennedy.com>
+From: Nick Kennedy <nick@nick-kennedy.com>
 Date: Tue, 20 Oct 2026 08:56:31 +0200
 Subject: [PATCH] launch: preserve native Monado IPC path when isolating game
  caches
 
-Signed-off-by: Nick Kennedy <code@nick-kennedy.com>
+Signed-off-by: Nick Kennedy <nick@nick-kennedy.com>
 ---
  NativeARM/scripts/launch_xrizer.py      | 11 +++++
  NativeARM/scripts/test_launch_xrizer.py | 57 +++++++++++++++++++++++++

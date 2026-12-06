@@ -13,6 +13,7 @@
  * @ingroup comp_null
  */
 
+#include "vk/vk_pretty_print.h"
 #include "null_compositor.h"
 #include "null_interfaces.h"
 
@@ -110,7 +111,10 @@ static const char *required_device_extensions[] = {
 
 static const char *optional_device_extensions[] = {
     VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME, //
-    VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME,   //
+#if defined(XRT_OS_OSX)
+    "VK_KHR_portability_subset", // Spike: required when the device advertises it.
+#endif
+    VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME, //
 
 // Platform version of "external_fence" and "external_semaphore"
 #if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_FD)      // Optional
@@ -180,7 +184,7 @@ compositor_init_vulkan(struct null_compositor *c)
 	ret = select_instances_extensions(c, required_instance_ext_builder, optional_instance_ext_builder);
 	if (ret != VK_SUCCESS) {
 		VK_ERROR(vk, "select_instances_extensions: %s\n\tFailed to select instance extensions.",
-		         vk_result_string(ret));
+		         vk_str_result(ret));
 		u_extension_list_builder_destroy(&required_instance_ext_builder);
 		u_extension_list_builder_destroy(&optional_instance_ext_builder);
 		return ret;
@@ -189,6 +193,10 @@ compositor_init_vulkan(struct null_compositor *c)
 	// Consumes the builder and returns a new list.
 	struct u_extension_list *required_instance_ext_list =
 	    u_extension_list_builder_build(&required_instance_ext_builder);
+#if defined(XRT_OS_OSX) && defined(VK_KHR_portability_enumeration)
+	// Spike: MoltenVK is a portability driver and is only enumerated on request.
+	u_extension_list_builder_append(optional_instance_ext_builder, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+#endif
 	struct u_extension_list *optional_instance_ext_list =
 	    u_extension_list_builder_build(&optional_instance_ext_builder);
 
@@ -402,10 +410,12 @@ null_compositor_predict_frame(struct xrt_compositor *xc,
 	int64_t null_present_slop_ns = 0;
 	int64_t null_min_display_period_ns = 0;
 
-	u_pc_predict(                        //
+	u_pc_allocate_frame(c->upc, out_frame_id);
+
+	u_pc_predict_frame(                  //
 	    c->upc,                          // upc
+	    *out_frame_id,                   // frame_id
 	    now_ns,                          // now_ns
-	    out_frame_id,                    // out_frame_id
 	    out_wake_time_ns,                // out_wake_up_time_ns
 	    &null_desired_present_time_ns,   // out_desired_present_time_ns
 	    &null_present_slop_ns,           // out_present_slop_ns

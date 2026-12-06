@@ -1,10 +1,10 @@
 From 829f1ec1f60a0a6785d13e1f55e079724e66b2d9 Mon Sep 17 00:00:00 2001
-From: Nick Kennedy <code@nick-kennedy.com>
+From: Nick Kennedy <nick@nick-kennedy.com>
 Date: Tue, 20 Oct 2026 09:21:27 +0200
 Subject: [PATCH] vulkan: apply sample-location profile when Alyx omits both
  extensions
 
-Signed-off-by: Nick Kennedy <code@nick-kennedy.com>
+Signed-off-by: Nick Kennedy <nick@nick-kennedy.com>
 ---
  runtime/gfx/kl_vulkan.c           | 13 ++++++++-----
  tests/t_vulkan_sample_locations.c |  2 +-

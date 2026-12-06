@@ -1,9 +1,9 @@
 From 63bec846f8e545ea0f71dfac3dec20d00c548a78 Mon Sep 17 00:00:00 2001
-From: Nick Kennedy <code@nick-kennedy.com>
+From: Nick Kennedy <nick@nick-kennedy.com>
 Date: Tue, 20 Oct 2026 00:22:51 +0200
 Subject: [PATCH] host: add gated constrained build and Lua callback fixture
 
-Signed-off-by: Nick Kennedy <code@nick-kennedy.com>
+Signed-off-by: Nick Kennedy <nick@nick-kennedy.com>
 ---
  NativeARM/host/Makefile                   | 36 ++++++++++++++-
  NativeARM/host/XRIZER.md                  | 47 +++++++++++++++++++

@@ -452,6 +452,24 @@ oxr_xrGetFoveationMetalStateMNDX(XrSwapchain swapchain,
                                  uint32_t viewIndex,
                                  uint32_t arrayLayer,
                                  XrFoveationMetalStateMNDX *state);
+
+XRAPI_ATTR XrResult XRAPI_CALL
+oxr_xrLookupFoveationMetalStateMNDX(XrSwapchain swapchain,
+                                    uint32_t viewIndex,
+                                    uint32_t arrayLayer,
+                                    XrFoveationMetalStateMNDX *state);
+
+XRAPI_ATTR XrResult XRAPI_CALL
+oxr_xrLookupFoveationMetalStateForExtentMNDX(XrSwapchain swapchain,
+                                             uint32_t viewIndex,
+                                             uint32_t arrayLayer,
+                                             uint32_t width,
+                                             uint32_t height,
+                                             XrFoveationMetalStateMNDX *state);
+XRAPI_ATTR XrResult XRAPI_CALL
+oxr_xrLookupFoveationMetalAngularStateMNDX(XrFoveationProfileFB profile,
+                                           const XrFoveationMetalAngularLookupInfoMNDX *info,
+                                           XrFoveationMetalStateMNDX *state);
 #endif
 
 #ifdef OXR_HAVE_FB_foveation

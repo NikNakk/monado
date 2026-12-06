@@ -1,10 +1,10 @@
 From 7e27157798acf0a65223d96bc9ad73670e8a50a2 Mon Sep 17 00:00:00 2001
-From: Nick Kennedy <code@nick-kennedy.com>
+From: Nick Kennedy <nick@nick-kennedy.com>
 Date: Tue, 20 Oct 2026 14:26:47 +0200
 Subject: [PATCH] Select isolated xrizer builds and summarize API wall-time
  captures
 
-Signed-off-by: Nick Kennedy <code@nick-kennedy.com>
+Signed-off-by: Nick Kennedy <nick@nick-kennedy.com>
 ---
  NativeARM/scripts/launch_xrizer.py       |  5 ++-
  NativeARM/scripts/summarize_api_trace.py | 52 ++++++++++++++++++++++++

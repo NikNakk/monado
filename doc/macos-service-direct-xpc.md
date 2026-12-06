@@ -537,3 +537,63 @@ on-demand preparation, build/install order and build-failure handling. Shell
 syntax and whitespace checks pass. The install mode itself has not been run
 in this follow-up, so the service still has the preceding floor repair only;
 no headset test or runtime replacement is claimed.
+
+## Sense recovery installation — 2026-11-17
+
+User-requested integration commit `c777eeb7325e6b994efbb137afe041264bcaf72a`
+was pushed to `origin/macos-upstream-clean`. The ARM64 service/native runtime
+and development Wine x64 client were rebuilt at `v25.1.0-2701-gc777eeb73` using
+`scripts/macos/rebuild-both --install-local`. The native prefix install required
+host filesystem access after the sandbox denied its first copy. The persistent
+registration helper's bootstrap retries returned launchd error 5; a subsequent
+direct bootstrap of the saved plist succeeded. The loaded on-demand service
+was verified stopped, with every saved environment setting unchanged.
+
+The ARM64 installed service matches the built executable byte for byte; the
+service and both runtime binaries contain the same version tag. Native ARM64
+and translated x64 runtime loading, loader negotiation and extension enumeration
+pass (61/57 extensions), without creating an instance/session. All 96 native
+CTests pass with host IPC/GPU access. Hardware tracking acceptance remains pending.
+Reopen VR applications to load the updated runtime.
+
+The previous prefix and LaunchAgent are preserved at
+`build/arm64/local-install-backups/20261117-203024-sense-recovery/`.
+Build/install/test logs and the binary-hash `installation.json` are retained in
+`build/arm64/controller-evidence/20261117-existing-loss-review/`.
+The following installation-record commit changes documentation only; the
+installed runtime sources are exactly the tracking-fix commit above.
+
+## Foveation runtime loader repair (2026-11-26)
+
+The active ARM64 runtime and registered LaunchAgent use
+`~/.local/monado-foveation` at `v25.1.0-2746-g4bdc82e50`, the local tip of
+`integration/foveation-image-maps`. It contains the published branch head
+`75033ab34`. The system ARM64 manifest and the per-user manifest both point to
+this prefix.
+
+The installed `libopenxr_monado.dylib` lacked an `LC_RPATH` for
+`@rpath/libthreshold_foveation.1.dylib`, although the dependency was already
+in the same directory. The repaired, ad-hoc-signed dylib has an `@loader_path`
+runpath. A copy of the original is alongside it with a
+`before-loader-path` suffix. LaunchAgent settings and manifest paths were
+preserved.
+
+The existing ARM64 build in
+`~/Code/threshold-wine-xr-maps/build-notproton/monado-image-maps-arm64` now
+caches `-DCMAKE_INSTALL_RPATH=@loader_path/../lib`. Use that setting when
+recreating the build and install Threshold Foveation into the same prefix's
+`lib` directory. A staged reinstall with the dependency and manifest in place
+also passes loader enumeration.
+
+The system OpenXR loader reports 63 extensions through both installed
+manifests, including `XR_KHR_metal_enable` and `XR_FB_foveation`.
+`psvr2-openxr-test --frames 120 --fb-foveation` exits successfully using the
+installed runtime and service with a simulated HMD in an isolated LaunchAgent.
+The run creates Metal foveation maps for both eyes and submits layers through
+the service. Physical PS VR2 presentation remains to be checked on-headset.
+
+In the subsequent user-operated run on the same build, launchd activated the
+service and the client created an instance. `xrGetSystem` failed because the
+service could not claim the PS VR2 USB status interface. The macOS I/O Registry
+identified `metalvrd` as the exclusive owner of `PS VR2 Status@7`. Release the
+headset from MetalVR before retrying the Monado hardware check.

@@ -133,7 +133,7 @@ endif()
 
 if(APPLE)
 	target_sources(st_oxr PRIVATE oxr_metal.m oxr_session_gfx_metal.c oxr_swapchain_metal.c)
-	target_link_libraries(st_oxr PRIVATE "-framework Metal")
+	target_link_libraries(st_oxr PRIVATE "-framework Metal" aux_metal_foveation)
 endif()
 
 if(XRT_HAVE_OPENGL OR XRT_HAVE_OPENGLES)
@@ -230,6 +230,10 @@ if(XRT_FEATURE_RENDERDOC)
 	if(XRT_HAVE_LINUX)
 		target_link_libraries(st_oxr PRIVATE ${CMAKE_DL_LIBS})
 	endif()
+endif()
+
+if(XRT_FEATURE_CLIENT_DEBUG_GUI)
+	target_link_libraries(st_oxr PRIVATE aux_util_debug_gui)
 endif()
 
 target_include_directories(

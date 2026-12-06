@@ -1,9 +1,9 @@
 From b8b3ccf17ddddef8dd7eb6fb8276e424899bb9b3 Mon Sep 17 00:00:00 2001
-From: Nick Kennedy <code@nick-kennedy.com>
+From: Nick Kennedy <nick@nick-kennedy.com>
 Date: Tue, 20 Oct 2026 11:24:45 +0200
 Subject: [PATCH] Adapt engine VM commits to macOS page granularity
 
-Signed-off-by: Nick Kennedy <code@nick-kennedy.com>
+Signed-off-by: Nick Kennedy <nick@nick-kennedy.com>
 ---
  NativeARM/host/Makefile                       |   7 +-
  NativeARM/host/alyx_host.c                    |   2 +

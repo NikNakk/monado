@@ -8,6 +8,7 @@
 function(layer_host_probe_target target)
 	# Unlike the rest of the macOS code, this standalone tool uses ARC.
 	target_compile_options(${target} PRIVATE -fobjc-arc)
+	target_include_directories(${target} PRIVATE ../../compositor/main)
 	target_link_libraries(
 		${target} PRIVATE "-framework AppKit" "-framework CoreVideo" "-framework Metal"
 				  "-framework QuartzCore"

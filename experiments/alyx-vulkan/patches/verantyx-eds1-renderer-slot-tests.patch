@@ -1,10 +1,10 @@
 From 9651574f2fdc45743500b5ba45c88b258537fcca Mon Sep 17 00:00:00 2001
-From: Nick Kennedy <code@nick-kennedy.com>
+From: Nick Kennedy <nick@nick-kennedy.com>
 Date: Tue, 20 Oct 2026 09:52:34 +0200
 Subject: [PATCH] tests: exercise every EDS1 command through actual renderer
  dispatch slots
 
-Signed-off-by: Nick Kennedy <code@nick-kennedy.com>
+Signed-off-by: Nick Kennedy <nick@nick-kennedy.com>
 ---
  NativeARM/host/tests/valve_vulkan_dispatch.c | 55 +++++++++++++++++++-
  1 file changed, 54 insertions(+), 1 deletion(-)

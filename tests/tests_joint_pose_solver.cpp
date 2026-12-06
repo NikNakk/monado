@@ -5,6 +5,10 @@
 #include "joint_pose_solver.hpp"
 #include "stereo_bootstrap.hpp"
 #include "oriented_bootstrap.hpp"
+#include "t_constellation_tracker_internal.hpp"
+
+// M_PI on MSVC.
+#include "math/m_mathinclude.h"
 
 #include <Eigen/Geometry>
 
@@ -13,6 +17,47 @@
 #include <vector>
 
 #include "joint_pose_solver_fixtures.hpp"
+
+namespace {
+
+/*
+ * libstdc++ and libc++ implement the standard distributions differently, so
+ * the same seed produced different scenes on Linux and macOS. These draw from
+ * std::mt19937 directly (which is portable) so every platform tests the same
+ * scenes.
+ */
+class PortableUniform
+{
+public:
+	PortableUniform(double lo, double hi) : lo_(lo), hi_(hi) {}
+	double
+	operator()(std::mt19937 &rng) const
+	{
+		return lo_ + (hi_ - lo_) * ((double)rng() / 4294967296.0);
+	}
+
+private:
+	double lo_, hi_;
+};
+
+class PortableNormal
+{
+public:
+	PortableNormal(double mean, double stddev) : mean_(mean), stddev_(stddev) {}
+	double
+	operator()(std::mt19937 &rng) const
+	{
+		// Box-Muller; u1 is in (0, 1] so the logarithm is finite.
+		double u1 = ((double)rng() + 1.0) / 4294967296.0;
+		double u2 = (double)rng() / 4294967296.0;
+		return mean_ + stddev_ * std::sqrt(-2.0 * std::log(u1)) * std::cos(2.0 * M_PI * u2);
+	}
+
+private:
+	double mean_, stddev_;
+};
+
+} // namespace
 
 using namespace xrt::tracking::constellation;
 
@@ -104,8 +149,8 @@ struct Rig
 std::vector<std::vector<t_blob>>
 render(const Rig &rig, const Ring &ring, const xrt_pose &truth, double noise_px, int distractors, std::mt19937 &rng)
 {
-	std::normal_distribution<double> noise(0.0, 1.0);
-	std::uniform_real_distribution<double> anywhere(0.0, 500.0);
+	PortableNormal noise(0.0, 1.0);
+	PortableUniform anywhere(0.0, 500.0);
 	std::vector<std::vector<t_blob>> out(rig.cam_poses.size());
 
 	Eigen::Quaterniond qd = quat_of(truth);
@@ -193,7 +238,7 @@ struct Trial
 Trial
 make_trial(const Rig &rig, const Ring &ring, std::mt19937 &rng, double prior_m, double prior_deg, double noise_px = 0.2)
 {
-	std::uniform_real_distribution<double> u(-1.0, 1.0);
+	PortableUniform u(-1.0, 1.0);
 	Eigen::Quaterniond q_truth(Eigen::AngleAxisd(0.4 * u(rng), Eigen::Vector3d::UnitX()) *
 	                           Eigen::AngleAxisd(0.4 * u(rng), Eigen::Vector3d::UnitY()));
 	Eigen::Vector3d t_truth(0.1 * u(rng), 0.05 * u(rng), 0.4 + 0.1 * u(rng));
@@ -302,7 +347,7 @@ TEST_CASE("Joint solve rejects a prior with nothing to match")
 	Rig rig;
 	std::mt19937 rng(11);
 	std::vector<std::vector<t_blob>> blobs(4);
-	std::uniform_real_distribution<double> anywhere(0.0, 500.0);
+	PortableUniform anywhere(0.0, 500.0);
 	for (auto &cam : blobs) {
 		for (int i = 0; i < 6; i++) {
 			t_blob b{};
@@ -351,7 +396,7 @@ merge_blobs(std::vector<std::vector<t_blob>> a, const std::vector<std::vector<t_
 xrt_pose
 random_pose(std::mt19937 &rng, double x_offset)
 {
-	std::uniform_real_distribution<double> u(-1.0, 1.0);
+	PortableUniform u(-1.0, 1.0);
 	Eigen::Quaterniond q(Eigen::AngleAxisd(0.5 * u(rng), Eigen::Vector3d::UnitX()) *
 	                     Eigen::AngleAxisd(0.5 * u(rng), Eigen::Vector3d::UnitY()) *
 	                     Eigen::AngleAxisd(0.5 * u(rng), Eigen::Vector3d::UnitZ()));
@@ -505,7 +550,7 @@ only_camera(std::vector<std::vector<t_blob>> blobs, size_t keep)
 xrt_quat
 perturbed_orientation(const xrt_pose &truth, double deg, std::mt19937 &rng)
 {
-	std::uniform_real_distribution<double> u(-1.0, 1.0);
+	PortableUniform u(-1.0, 1.0);
 	Eigen::Vector3d axis = Eigen::Vector3d(u(rng), u(rng), u(rng)).normalized();
 	Eigen::Quaterniond q = Eigen::AngleAxisd(deg * M_PI / 180.0, axis) * quat_of(truth);
 	return make_pose(q, Eigen::Vector3d::Zero()).orientation;
@@ -583,6 +628,45 @@ TEST_CASE("Oriented bootstrap tolerates a few degrees of orientation error")
 	CHECK(found >= trials * 8 / 10);
 }
 
+TEST_CASE("Oriented bootstrap still finds its own ring with the other hand as a rival")
+{
+	Ring ring;
+	Ring mirror(true);
+	Rig rig;
+	std::mt19937 rng(31);
+
+	int trials = 0, found_alone = 0, found_with_rival = 0;
+	for (int i = 0; i < 60; i++) {
+		CAPTURE(i);
+		xrt_pose truth = random_pose(rng, 0.0);
+		size_t camera = (size_t)i % rig.cam_poses.size();
+		auto blobs = only_camera(render(rig, ring, truth, 0.2, 3, rng), camera);
+		if (blobs[camera].size() < 3 + 6) {
+			continue;
+		}
+		trials++;
+		auto all = cameras_for(rig, blobs);
+		std::vector<JointSolveCamera> cams{all[camera]};
+		xrt_quat orientation = perturbed_orientation(truth, 2.0, rng);
+		// The other hand somewhere else at an unrelated orientation, or at about this hand's (the worst case).
+		xrt_quat other = i % 2 ? random_pose(rng, 0.0).orientation : perturbed_orientation(truth, 2.0, rng);
+		std::vector<OrientedBootstrapRival> rivals{OrientedBootstrapRival{&mirror.model, other}};
+
+		OrientedBootstrapResult alone;
+		found_alone += oriented_bootstrap(cams, ring.model, orientation, OrientedBootstrapParams{}, alone);
+		OrientedBootstrapResult result;
+		if (!oriented_bootstrap(cams, ring.model, orientation, OrientedBootstrapParams{}, result, &rivals)) {
+			continue;
+		}
+		found_with_rival++;
+		CHECK((pos_of(result.refined.Tcv_world_device) - pos_of(truth)).norm() < 0.01);
+	}
+	INFO("found " << found_with_rival << " with a rival, " << found_alone << " alone, of " << trials);
+	REQUIRE(trials >= 20);
+	// The true model fits its own ring better than the mirror image does, so a rival costs few sightings.
+	CHECK(found_with_rival * 10 >= found_alone * 9);
+}
+
 TEST_CASE("Oriented bootstrap does not fit the other hand's ring")
 {
 	// The other controller's ring, untracked and seen by one camera, with this hand's model and orientation.
@@ -605,8 +689,13 @@ TEST_CASE("Oriented bootstrap does not fit the other hand's ring")
 		// This hand's orientation: unrelated to the other ring's, or the same (the worst case).
 		xrt_quat orientation =
 		    i % 2 ? random_pose(rng, 0.0).orientation : perturbed_orientation(other, 2.0, rng);
+		// As in tracking, the other hand is a rival at its own (IMU) orientation. Without it, the
+		// same-orientation case can pass the acceptance limits by a hair (x86-64 accepted 2 of 60 at 0.78 px,
+		// 0.50 coverage).
+		std::vector<OrientedBootstrapRival> rivals{
+		    OrientedBootstrapRival{&mirror.model, perturbed_orientation(other, 2.0, rng)}};
 		OrientedBootstrapResult result;
-		if (oriented_bootstrap(cams, ring.model, orientation, OrientedBootstrapParams{}, result)) {
+		if (oriented_bootstrap(cams, ring.model, orientation, OrientedBootstrapParams{}, result, &rivals)) {
 			accepted++;
 			CAPTURE(i, result.inliers, result.refined.matches, result.refined.rms_px,
 			        result.refined.coverage);
@@ -685,7 +774,7 @@ sparse_camera(std::vector<std::vector<t_blob>> blobs, size_t keep, size_t k, int
 	if (blobs[keep].size() > k) {
 		blobs[keep].resize(k);
 	}
-	std::uniform_real_distribution<double> anywhere(0.0, 500.0);
+	PortableUniform anywhere(0.0, 500.0);
 	for (int i = 0; i < distractors; i++) {
 		t_blob b{};
 		b.center = xrt_vec2{(float)anywhere(rng), (float)anywhere(rng)};
@@ -697,7 +786,7 @@ sparse_camera(std::vector<std::vector<t_blob>> blobs, size_t keep, size_t k, int
 xrt_vec3
 offset_position(const xrt_pose &truth, double metres, std::mt19937 &rng)
 {
-	std::normal_distribution<double> n(0.0, 1.0);
+	PortableNormal n(0.0, 1.0);
 	Eigen::Vector3d d = Eigen::Vector3d(n(rng), n(rng), n(rng)).normalized() * metres;
 	Eigen::Vector3d p = pos_of(truth) + d;
 	return xrt_vec3{(float)p.x(), (float)p.y(), (float)p.z()};
@@ -711,7 +800,7 @@ TEST_CASE("Prior re-acquisition finds a sparsely seen ring near its prior")
 	Rig rig;
 	std::mt19937 rng(53);
 
-	int trials = 0, found = 0, oriented_found = 0, over_2cm = 0;
+	int trials = 0, found = 0, oriented_found = 0, over_2cm = 0, over_4cm = 0;
 	double position_error_squared = 0.0;
 	for (int i = 0; i < 80; i++) {
 		CAPTURE(i);
@@ -743,11 +832,14 @@ TEST_CASE("Prior re-acquisition finds a sparsely seen ring near its prior")
 		// Measure aggregate accuracy rather than promising a hard bound on every accepted sparse observation.
 		double error = (pos_of(result.refined.Tcv_world_device) - pos_of(truth)).norm();
 		position_error_squared += error * error;
+		CHECK(error < 0.10);
 		over_2cm += error > 0.02 ? 1 : 0;
+		over_4cm += error > 0.04 ? 1 : 0;
 	}
 	INFO("found " << found << " of " << trials << ", oriented bootstrap " << oriented_found << ", over 2 cm "
-	              << over_2cm);
+	              << over_2cm << ", over 4 cm " << over_4cm);
 	CHECK(over_2cm * 10 <= found);
+	CHECK(over_4cm * 20 <= found);
 	REQUIRE(trials >= 40);
 	CHECK(oriented_found == 0);
 	CHECK(found >= trials * 6 / 10);
@@ -778,4 +870,117 @@ TEST_CASE("Prior re-acquisition stays within its search radius")
 	INFO("accepted " << accepted << " of " << trials);
 	CHECK(trials == 40);
 	CHECK(accepted <= 2);
+}
+
+
+TEST_CASE("Tentative joint tracks confirm despite a drifting device position prior")
+{
+	using namespace xrt::tracking::constellation;
+	Ring ring;
+	Rig rig;
+	const xrt_pose truth = make_pose(Eigen::Quaterniond::Identity(), Eigen::Vector3d(0, 0, 0.5));
+	std::mt19937 rng(7);
+	auto blobs = render(rig, ring, truth, 0.0, 0, rng);
+	t_constellation_tracker_params params{};
+	params.flags = T_CONSTELLATION_TRACKER_FLAGS_DETERMINISTIC;
+	params.num_mosaics = 1;
+	params.mosaics[0].num_cameras = 4;
+	for (auto &camera : params.mosaics[0].cameras) {
+		camera.calibration.image_size_pixels = {508, 508};
+		camera.calibration.intrinsics[0][0] = camera.calibration.intrinsics[1][1] = 188.0;
+		camera.calibration.intrinsics[0][2] = camera.calibration.intrinsics[1][2] = 254.0;
+		camera.calibration.intrinsics[2][2] = 1.0;
+		camera.calibration.distortion_model = T_DISTORTION_OPENCV_RADTAN_8;
+		camera.pose_in_origin = XRT_POSE_IDENTITY;
+		camera.has_concrete_pose = true;
+	}
+	ConstellationTracker tracker(&params);
+	for (auto &camera : tracker.mosaics[0]->cameras) {
+		camera->model.calib = rig.model;
+	}
+	JointProcessor joint(&tracker, 4, true);
+	struct Device : t_constellation_tracker_device
+	{
+		int pushes{0};
+		xrt_space_relation *feedback{nullptr};
+		bool reset_orientation{false};
+	} device{};
+	device.push_optical_sample = [](t_constellation_tracker_device *base, t_constellation_tracker_sample *) {
+		auto *device = static_cast<Device *>(base);
+		if (++device->pushes == 1) {
+			device->feedback->pose.position.x -= 0.2f;
+			if (device->reset_orientation) {
+				// A source can change orientation frame when optical acceptance resets its filter.
+				device->feedback->pose.orientation = {0.0f, 0.0f, (float)M_SQRT1_2, (float)M_SQRT1_2};
+			}
+		}
+		return true;
+	};
+	struct Source : t_constellation_tracker_tracking_source
+	{
+		xrt_space_relation relation{};
+	} source{};
+	device.feedback = &source.relation;
+	device.reset_orientation = GENERATE(false, true);
+	math_pose_convert_from_opencv(&truth, &source.relation.pose);
+	source.relation.pose.position.x += 0.2f;
+	source.relation.relation_flags = (xrt_space_relation_flags)(XRT_SPACE_RELATION_POSITION_VALID_BIT |
+	                                                            XRT_SPACE_RELATION_ORIENTATION_VALID_BIT |
+	                                                            XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT);
+	source.get_tracked_pose = [](t_constellation_tracker_tracking_source *base, int64_t, xrt_space_relation *out) {
+		*out = static_cast<Source *>(base)->relation;
+	};
+	t_constellation_tracker_device_params dparams{};
+	dparams.led_model = ring.model;
+	// The driver API takes an OpenXR model; the solver fixture and blobs use OpenCV.
+	auto xr_leds = ring.leds;
+	for (auto &led : xr_leds) {
+		math_vec3_convert_from_opencv(&led.position, &led.position);
+		math_vec3_convert_from_opencv(&led.normal, &led.normal);
+	}
+	dparams.led_model.leds = xr_leds.data();
+	dparams.tracking_source = &source;
+	const auto id = tracker.addDevice(&dparams, &device);
+	auto &state = joint.devices[id];
+	state.tracking = true;
+	state.confirmations = 1;
+	state.Tcv_world_device = truth;
+	state.last_solved_ns = 1'000'000'000;
+	state.have_align = true;
+	state.align = XRT_QUAT_IDENTITY;
+
+	const bool missing_confirmation = GENERATE(false, true);
+	for (int frame = 1; frame <= (missing_confirmation ? 2 : 4); frame++) {
+		JointExposure exposure;
+		exposure.timestamp_ns = 1'000'000'000 + frame * 16'666'667;
+		exposure.samples.resize(4);
+		for (size_t c = 0; c < 4; c++) {
+			CameraSample sample{};
+			sample.timestamp_ns = exposure.timestamp_ns;
+			sample.mosaic_index = 0;
+			sample.camera_index = c;
+			xrt_pose camera_pose;
+			math_pose_convert_from_opencv(&rig.cam_poses[c], &camera_pose);
+			sample.Txr_world_cam = camera_pose;
+			if (frame == 2 && missing_confirmation) {
+				// A missing confirming exposure must not publish the tentative pose.
+				sample.blob_count = 0;
+			} else {
+				sample.blob_count = blobs[c].size();
+				std::copy(blobs[c].begin(), blobs[c].end(), sample.blobs);
+			}
+			exposure.samples[c] = sample;
+		}
+		joint.process(exposure);
+		if (frame == 1) {
+			CHECK(device.pushes == 0);
+			CHECK(state.confirmations == 2);
+		} else if (frame == 2) {
+			const bool visible = exposure.samples[0]->blob_count != 0;
+			CHECK(device.pushes == (visible ? 1 : 0));
+		} else {
+			CHECK(device.pushes == frame - 1);
+			CHECK(state.confirmations == (uint32_t)frame + 1);
+		}
+	}
 }

@@ -14,6 +14,8 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <ImageIO/ImageIO.h>
 
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
@@ -977,6 +979,9 @@ struct application
 	bool passthrough_only = false;
 	bool test_gaze = false;
 	bool test_generic_controller = false;
+	//! --lens-images: one still image per eye, filling its field of view, instead of the scene.
+	std::array<std::string, 2> lens_image_paths;
+	std::vector<id<MTLTexture>> lens_textures;
 	//! Size of the head-relative input panels (1 = full, 0 = hidden); 'p' in the terminal cycles it.
 	float controller_panel_scale = 1.0f;
 	controller_survey_capture controller_survey;
@@ -992,6 +997,7 @@ struct application
 	bool animate = false;
 	bool gaze_calibrate = false;
 	bool gaze_foveation = false;
+	bool unity_rate_map = false;
 	bool standard_foveation = false;
 	bool standard_eye_foveation = false;
 	int foveation_profile_index = 0;
@@ -1114,7 +1120,7 @@ create_instance(application &app)
 	}
 
 	std::vector<const char *> extensions = {XR_KHR_METAL_ENABLE_EXTENSION_NAME};
-	if (getenv("PSVR2_TEST_REFRESH_CYCLE") != nullptr) {
+	if (getenv("PSVR2_TEST_REFRESH_CYCLE") != nullptr || getenv("PSVR2_TEST_CALIBRATION_HZ") != nullptr) {
 		if (!has_extension(app.xr, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME)) {
 			fatal("refresh integration test requires XR_FB_display_refresh_rate");
 		}
@@ -1152,7 +1158,7 @@ create_instance(application &app)
 	create_info.enabledExtensionNames = extensions.data();
 	check_xr(app.xr.create_instance(&create_info, &app.instance), "xrCreateInstance");
 	load_instance_xr_functions(app.xr, app.instance);
-	if (getenv("PSVR2_TEST_REFRESH_CYCLE") != nullptr) {
+	if (getenv("PSVR2_TEST_REFRESH_CYCLE") != nullptr || getenv("PSVR2_TEST_CALIBRATION_HZ") != nullptr) {
 		load_xr_proc(app.xr.get_instance_proc_addr, app.instance, "xrEnumerateDisplayRefreshRatesFB",
 		             &app.xr.enumerate_refresh);
 		load_xr_proc(app.xr.get_instance_proc_addr, app.instance, "xrGetDisplayRefreshRateFB",
@@ -1289,7 +1295,8 @@ create_system_and_session(application &app)
 	if (device == nil) {
 		fatal("runtime returned a nil Metal device");
 	}
-	if ((app.gaze_foveation || app.standard_foveation) && ![device supportsRasterizationRateMapWithLayerCount:1]) {
+	if ((app.gaze_foveation || app.standard_foveation || app.unity_rate_map) &&
+	    ![device supportsRasterizationRateMapWithLayerCount:1]) {
 		fatal("Metal device does not support variable rasterization rate maps");
 	}
 	app.command_queue = [device newCommandQueue];
@@ -1747,6 +1754,35 @@ create_swapchains(application &app)
 		swapchain.width = app.view_configuration[i].recommendedImageRectWidth;
 		swapchain.height = app.view_configuration[i].recommendedImageRectHeight;
 
+		if (app.unity_rate_map) {
+			const struct u_foveation_profile unity = {"unity", 1.0f, 1.0f, 1.0f, 0.1f, 0.2f};
+			struct m_metal_foveation_map map = {};
+			if (!m_metal_foveation_map_build((void *)device, swapchain.width, swapchain.height, 8, 8,
+			                                 &unity, &map)) {
+				fatal("could not create all-1.0 Metal rate map");
+			}
+			for (uint32_t sample = 0; sample < map.sample_count; ++sample) {
+				if (map.horizontal_rates[sample] != 1.0f || map.vertical_rates[sample] != 1.0f) {
+					fatal("unity rate map contains a non-1.0 rate");
+				}
+			}
+			// Identity coordinates allow ordinary submission without reconstruction.
+			for (uint32_t boundary = 0; boundary < M_METAL_FOVEATION_BOUNDARY_COUNT; ++boundary) {
+				const float expected = (float)boundary / (M_METAL_FOVEATION_BOUNDARY_COUNT - 1);
+				if (fabsf(map.x[boundary] - expected) > 0.00001f ||
+				    fabsf(map.y[boundary] - expected) > 0.00001f) {
+					fatal("all-1.0 Metal rate map is not an identity mapping");
+				}
+			}
+			fprintf(stderr,
+			        "psvr2-openxr-test: unity rate map eye=%u grid=%ux%u rates=1.0 "
+			        "logical=%ux%u physical=%zux%zu identity verified; no resolve\n",
+			        i, map.sample_count, map.sample_count, swapchain.width, swapchain.height,
+			        map.physical_width, map.physical_height);
+			// Own the map until cleanup, using the existing app-owned map lifetime.
+			swapchain.foveation_rate_map = (id<MTLRasterizationRateMap>)map.rate_map;
+		}
+
 		XrSwapchainCreateInfoFoveationFB foveation_create_info =
 		    xr_struct<XrSwapchainCreateInfoFoveationFB>(XR_TYPE_SWAPCHAIN_CREATE_INFO_FOVEATION_FB);
 		foveation_create_info.flags = 0;
@@ -2032,9 +2068,13 @@ finish_gaze_calibration(application &app)
 	 * The OpenXR samples already include any calibration currently loaded by
 	 * the service. Compose the fitted residual correction with that prior
 	 * transform so rerunning calibration refines rather than double-applies it.
+	 * OpenXR view yaw here is positive toward +X. A positive driver rotation
+	 * about +Y turns the forward (-Z) ray toward -X, so negate the yaw residual
+	 * offset when composing in the driver's convention. Pitch uses the same
+	 * sign in both conventions.
 	 */
 	const float yaw_gain = residual_yaw_gain * state.prior_yaw_gain;
-	const float yaw_offset = residual_yaw_gain * state.prior_yaw_offset_deg + residual_yaw_offset;
+	const float yaw_offset = residual_yaw_gain * state.prior_yaw_offset_deg - residual_yaw_offset;
 	const float pitch_gain = residual_pitch_gain * state.prior_pitch_gain;
 	const float pitch_offset = residual_pitch_gain * state.prior_pitch_offset_deg + residual_pitch_offset;
 
@@ -2669,7 +2709,9 @@ append_controller_survey(application &app, XrTime time, const XrPosef &head_pose
 {
 	auto &capture = app.controller_survey;
 	auto &state = capture.state;
-	struct timespec clock{};
+	struct timespec clock
+	{
+	};
 	if (clock_gettime(CLOCK_UPTIME_RAW, &clock) != 0)
 		fatal("survey host clock unavailable");
 	const int64_t now = clock.tv_sec * int64_t{1000000000} + clock.tv_nsec;
@@ -2860,7 +2902,7 @@ append_controller_survey(application &app, XrTime time, const XrPosef &head_pose
 	               : state.paused ? "PAUSED"
 	               : state.phase == controller_survey_phase::ready
 	                   ? (facing_forward ? "TRIGGER TO START" : "LOOK AT BLUE CROSS TO START")
-			   : timer,
+	                   : timer,
 	               white);
 	add_world_text(panel, 0, .04f, .85f, .003f, complete ? "THANK YOU" : status, tracked ? green : gold);
 	if (!complete) {
@@ -3058,7 +3100,7 @@ render_views(application &app, XrTime predicted_display_time)
 				fatal("standard foveation render requested without a runtime Metal rate map");
 			}
 			render_pass.rasterizationRateMap = swapchain.standard_foveation_rate_map;
-		} else if (app.gaze_foveation) {
+		} else if (app.gaze_foveation || app.unity_rate_map) {
 			render_pass.rasterizationRateMap = swapchain.foveation_rate_map;
 		}
 		render_pass.depthAttachment.texture = depth_texture;
@@ -3124,8 +3166,9 @@ render_views(application &app, XrTime predicted_display_time)
 		[command_buffer commit];
 		[resolve_command_buffer commit];
 	} else {
+		const char *timing_label = app.unity_rate_map ? "unity-rate-map" : "normal";
 		[command_buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-		  record_gpu_timing(g_gpu_timing_normal, "normal", completed);
+		  record_gpu_timing(g_gpu_timing_normal, timing_label, completed);
 		}];
 		[command_buffer commit];
 	}
@@ -3141,6 +3184,20 @@ render_views(application &app, XrTime predicted_display_time)
 	}
 }
 
+// Calibration is enabled only by the external lens-image runner.
+static float
+calibration_hz()
+{
+	const char *value = getenv("PSVR2_TEST_CALIBRATION_HZ");
+	if (value == nullptr)
+		return 0.0f;
+	if (strcmp(value, "90") == 0)
+		return 90.0f;
+	if (strcmp(value, "120") == 0)
+		return 120.0f;
+	fatal("PSVR2_TEST_CALIBRATION_HZ must be 90 or 120");
+}
+
 static bool
 poll_events(application &app)
 {
@@ -3154,7 +3211,8 @@ poll_events(application &app)
 			if (state_changed->state == XR_SESSION_STATE_READY && !app.session_running) {
 				if (app.xr.request_refresh != nullptr && app.controller_survey.directory.empty()) {
 					const auto before = std::chrono::steady_clock::now();
-					check_xr(app.xr.request_refresh(app.session, 90.0f),
+					const float requested = calibration_hz() > 0 ? calibration_hz() : 90.0f;
+					check_xr(app.xr.request_refresh(app.session, requested),
 					         "xrRequestDisplayRefreshRateFB(before begin)");
 					const auto elapsed =
 					    std::chrono::duration<double>(std::chrono::steady_clock::now() - before)
@@ -3162,7 +3220,7 @@ poll_events(application &app)
 					float current = 0;
 					check_xr(app.xr.get_refresh(app.session, &current),
 					         "xrGetDisplayRefreshRateFB(before begin)");
-					if (fabsf(current - 90.0f) > 0.5f || elapsed >= 5.0) {
+					if (fabsf(current - requested) > 0.5f || elapsed >= 5.0) {
 						fatal(
 						    "idle refresh request failed or waited for the inactive "
 						    "compositor");
@@ -3192,7 +3250,9 @@ poll_events(application &app)
 				if (state.phase != controller_survey_phase::complete) {
 					state.reset_reference();
 					app.survey_anchor.initialized = false;
-					struct timespec now{};
+					struct timespec now
+					{
+					};
 					clock_gettime(CLOCK_UPTIME_RAW, &now);
 					const auto *change =
 					    reinterpret_cast<const XrEventDataReferenceSpaceChangePending *>(&event);
@@ -3207,6 +3267,90 @@ poll_events(application &app)
 		xr_reset(event, XR_TYPE_EVENT_DATA_BUFFER);
 	}
 	return true;
+}
+
+/*
+ * --lens-images: each eye's image is drawn once, scaled to its swapchain, and
+ * copied into every frame. The projection views carry each eye's located pose
+ * and field of view as usual, so the image covers that eye's render field of
+ * view exactly as a game's frame would (tools/psvr2_lens_rings.py in
+ * macos-wine-xr draws PS VR2 lens rings this way).
+ */
+static void
+load_lens_textures(application &app)
+{
+	const bool bgra =
+	    app.color_format == MTLPixelFormatBGRA8Unorm || app.color_format == MTLPixelFormatBGRA8Unorm_sRGB;
+	for (size_t i = 0; i < app.swapchains.size() && i < app.lens_image_paths.size(); ++i) {
+		const view_swapchain &swapchain = app.swapchains[i];
+		NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:app.lens_image_paths[i].c_str()]];
+		CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
+		CGImageRef image = source ? CGImageSourceCreateImageAtIndex(source, 0, nullptr) : nullptr;
+		if (source)
+			CFRelease(source);
+		if (!image)
+			fatal(("could not read lens image " + app.lens_image_paths[i]).c_str());
+
+		const size_t width = swapchain.width, height = swapchain.height, stride = width * 4;
+		std::vector<uint8_t> pixels(stride * height);
+		CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+		const uint32_t info =
+		    bgra ? (uint32_t(kCGImageAlphaPremultipliedFirst) | uint32_t(kCGBitmapByteOrder32Little))
+		         : (uint32_t(kCGImageAlphaPremultipliedLast) | uint32_t(kCGBitmapByteOrder32Big));
+		CGContextRef context = CGBitmapContextCreate(pixels.data(), width, height, 8, stride, space, info);
+		CGColorSpaceRelease(space);
+		if (!context)
+			fatal("could not create a bitmap context for the lens image");
+		CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
+		CGContextDrawImage(context, CGRectMake(0, 0, (CGFloat)width, (CGFloat)height), image);
+		CGContextRelease(context);
+		CGImageRelease(image);
+
+		MTLTextureDescriptor *descriptor =
+		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:app.color_format
+		                                                       width:width
+		                                                      height:height
+		                                                   mipmapped:NO];
+		descriptor.usage = MTLTextureUsageShaderRead;
+		descriptor.storageMode = MTLStorageModeShared;
+		id<MTLTexture> texture = [[app.command_queue device] newTextureWithDescriptor:descriptor];
+		[texture replaceRegion:MTLRegionMake2D(0, 0, width, height)
+		           mipmapLevel:0
+		             withBytes:pixels.data()
+		           bytesPerRow:stride];
+		app.lens_textures.push_back(texture);
+		fprintf(stderr, "psvr2-openxr-test: view %zu shows %s at %zux%zu\n", i, app.lens_image_paths[i].c_str(),
+		        width, height);
+	}
+}
+
+static void
+render_lens_images(application &app)
+{
+	std::vector<uint32_t> image_indices(app.swapchains.size(), 0);
+	id<MTLCommandBuffer> command_buffer = [app.command_queue commandBuffer];
+	id<MTLBlitCommandEncoder> blit = nil;
+	for (size_t i = 0; i < app.swapchains.size(); ++i) {
+		XrSwapchainImageAcquireInfo acquire_info =
+		    xr_struct<XrSwapchainImageAcquireInfo>(XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO);
+		check_xr(app.xr.acquire_swapchain_image(app.swapchains[i].handle, &acquire_info, &image_indices[i]),
+		         "xrAcquireSwapchainImage");
+		XrSwapchainImageWaitInfo wait_info =
+		    xr_struct<XrSwapchainImageWaitInfo>(XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO);
+		wait_info.timeout = XR_INFINITE_DURATION;
+		check_xr(app.xr.wait_swapchain_image(app.swapchains[i].handle, &wait_info), "xrWaitSwapchainImage");
+		if (blit == nil)
+			blit = [command_buffer blitCommandEncoder];
+		id<MTLTexture> target = (__bridge id<MTLTexture>)app.swapchains[i].images[image_indices[i]].texture;
+		[blit copyFromTexture:app.lens_textures[i] toTexture:target];
+	}
+	[blit endEncoding];
+	[command_buffer commit];
+	for (view_swapchain &swapchain : app.swapchains) {
+		XrSwapchainImageReleaseInfo release_info =
+		    xr_struct<XrSwapchainImageReleaseInfo>(XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO);
+		check_xr(app.xr.release_swapchain_image(swapchain.handle, &release_info), "xrReleaseSwapchainImage");
+	}
 }
 
 static void
@@ -3244,7 +3388,11 @@ render_frame(application &app)
 					update_standard_foveation(app, app.fb_sparse_frame < 12);
 				}
 				@autoreleasepool {
-					render_views(app, frame_state.predictedDisplayTime);
+					if (!app.lens_textures.empty()) {
+						render_lens_images(app);
+					} else {
+						render_views(app, frame_state.predictedDisplayTime);
+					}
 				}
 				app.fb_sparse_have_image = true;
 			}
@@ -3316,6 +3464,24 @@ render_frame(application &app)
 		usleep((useconds_t)delay_us);
 	}
 	check_xr(app.xr.end_frame(app.session, &end_info), "xrEndFrame");
+	if (const float requested = calibration_hz(); requested > 0) {
+		static bool reported = false;
+		if (app.lens_textures.size() != 2)
+			fatal("Calibration mode requires --lens-images");
+		if (submit_projection && !reported) {
+			float current = 0;
+			check_xr(app.xr.get_refresh(app.session, &current), "xrGetDisplayRefreshRateFB(calibration)");
+			if (fabsf(current - requested) > 0.5f)
+				fatal("Calibration refresh changed");
+			printf("{\"event\":\"xr-submitted\",\"refreshHz\":%.3f,\"format\":%llu}\n",
+			       current, (unsigned long long)app.color_format);
+			fflush(stdout);
+			reported = true;
+		} else if (reported && !submit_projection) {
+			fatal("Calibration projection lost tracking or visibility");
+		}
+		return;
+	}
 	if (!app.controller_survey.directory.empty())
 		return; // Keep survey refresh/load stable.
 	if (app.xr.request_refresh != nullptr && (stress_frame == 90 || stress_frame == 270 || stress_frame == 450)) {
@@ -3563,10 +3729,13 @@ run(int argc, char **argv)
 	bool animate = false;
 	bool gaze_calibrate = false;
 	bool gaze_foveation = false;
+	bool unity_rate_map = false;
 	bool standard_foveation = false;
 	bool standard_eye_foveation = false;
 	bool fb_sparse_check = false;
 	int foveation_profile_index = 0;
+	std::array<std::string, 2> lens_image_paths;
+	uint32_t frame_limit = 0;
 	for (int i = 1; i < argc; ++i) {
 		if (strcmp(argv[i], "--loader") == 0 && i + 1 < argc) {
 			loader_path = argv[++i];
@@ -3608,6 +3777,11 @@ run(int argc, char **argv)
 			if (i + 1 >= argc || (panel_scale = strtof(argv[++i], &end), *end != '\0') ||
 			    !(panel_scale >= 0) || panel_scale > 1)
 				fatal("--panel-scale requires a size from 0 (hidden) to 1 (full)");
+		} else if (strcmp(argv[i], "--lens-images") == 0) {
+			if (i + 2 >= argc)
+				fatal("--lens-images requires LEFT.png RIGHT.png");
+			lens_image_paths = {argv[i + 1], argv[i + 2]};
+			i += 2;
 		} else if (strcmp(argv[i], "--animate") == 0) {
 			animate = true;
 		} else if (strcmp(argv[i], "--gaze") == 0) {
@@ -3618,6 +3792,16 @@ run(int argc, char **argv)
 		} else if (strcmp(argv[i], "--gaze-foveation") == 0) {
 			test_gaze = true;
 			gaze_foveation = true;
+		} else if (strcmp(argv[i], "--unity-rate-map") == 0) {
+			unity_rate_map = true;
+		} else if (strcmp(argv[i], "--frames") == 0) {
+			char *end = nullptr;
+			if (i + 1 >= argc)
+				fatal("--frames requires a count from 1 to 1000000");
+			const long count = strtol(argv[++i], &end, 10);
+			if (*end != '\0' || count < 1 || count > 1000000)
+				fatal("--frames requires a count from 1 to 1000000");
+			frame_limit = (uint32_t)count;
 		} else if (strcmp(argv[i], "--fb-foveation") == 0) {
 			standard_foveation = true;
 		} else if (strcmp(argv[i], "--fb-eye-foveation") == 0) {
@@ -3638,7 +3822,7 @@ run(int argc, char **argv)
 			fprintf(
 			    stderr,
 			    "Usage: %s [--loader /path/to/libopenxr_loader.1.dylib] [--blendmode Opaque|AlphaBlend] "
-			    "[--depth-layer] "
+			    "[--depth-layer] [--unity-rate-map] [--frames N] "
 			    "[--passthrough|--passthrough-only] [--generic-controller [--panel-scale S]] "
 			    "[--controller-survey "
 			    "NEW-DIRECTORY] [--animate] "
@@ -3669,6 +3853,8 @@ run(int argc, char **argv)
 			    "  --gaze-calibrate runs a 9-point head-relative calibration and saves it for the driver.\n"
 			    "  --gaze-foveation renders through gaze-driven Metal VRR plus an application resolve "
 			    "pass.\n"
+			    "  --unity-rate-map binds a cached all-1.0 Metal rate map; no gaze or resolve pass.\n"
+			    "  --frames N exits after N frame-loop iterations (default unlimited).\n"
 			    "  --fb-foveation uses XR_FB_foveation with the Metal transport and compositor remap.\n"
 			    "  --fb-eye-foveation adds XR_META_foveation_eye_tracked; gaze stays runtime-owned and "
 			    "XR_EXT_eye_gaze_interaction is not enabled.\n"
@@ -3704,6 +3890,9 @@ run(int argc, char **argv)
 	app.submit_depth_layer = submit_depth_layer;
 	app.submit_passthrough = submit_passthrough;
 	app.passthrough_only = passthrough_only;
+	if (unity_rate_map && (gaze_foveation || standard_foveation || passthrough_only || survey_output)) {
+		fatal("--unity-rate-map requires the ordinary scene without other foveation modes");
+	}
 	if (gaze_foveation && standard_foveation) {
 		fatal("legacy gaze-foveation modes cannot be combined with --fb-foveation/--fb-eye-foveation");
 	}
@@ -3716,6 +3905,12 @@ run(int argc, char **argv)
 	if (gaze_foveation && submit_depth_layer) {
 		fatal("--gaze-foveation cannot currently be combined with --depth-layer");
 	}
+	if (!lens_image_paths[0].empty() && (submit_depth_layer || survey_output || standard_foveation ||
+	                                     gaze_foveation || unity_rate_map || passthrough_only))
+		fatal(
+		    "--lens-images cannot be combined with depth, survey, foveation, rate-map or passthrough-only "
+		    "modes");
+	app.lens_image_paths = lens_image_paths;
 	app.test_gaze = test_gaze;
 	app.test_generic_controller = test_generic_controller;
 	app.controller_panel_scale = panel_scale;
@@ -3725,6 +3920,7 @@ run(int argc, char **argv)
 	}
 	app.gaze_calibrate = gaze_calibrate;
 	app.gaze_foveation = gaze_foveation;
+	app.unity_rate_map = unity_rate_map;
 	app.standard_foveation = standard_foveation;
 	app.standard_eye_foveation = standard_eye_foveation;
 	app.fb_sparse_check = fb_sparse_check;
@@ -3747,9 +3943,12 @@ run(int argc, char **argv)
 	attach_action_sets(app);
 	create_passthrough_resources(app);
 	create_swapchains(app);
+	if (!app.lens_image_paths[0].empty())
+		load_lens_textures(app);
 	create_standard_foveation_resources(app);
 	initialize_terminal_controls(app);
 
+	uint32_t frame_count = 0;
 	while (!g_stop_requested && !app.exit_requested) {
 		if (!poll_events(app)) {
 			break;
@@ -3761,10 +3960,15 @@ run(int argc, char **argv)
 		}
 		poll_generic_controller(app);
 		render_frame(app);
+		if (frame_limit != 0 && ++frame_count >= frame_limit) {
+			break;
+		}
 	}
 
 	if (survey_output) {
-		struct timespec now{};
+		struct timespec now
+		{
+		};
 		clock_gettime(CLOCK_UPTIME_RAW, &now);
 		app.controller_survey.event(now.tv_sec * int64_t{1000000000} + now.tv_nsec, 0, "closed");
 		if (!app.controller_survey.close())

@@ -12,12 +12,15 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 
+#include "vk/vk_pretty_print.h"
 #include "main/comp_window.h"
 #include "main/comp_macos_presenter.h"
 #include "main/comp_macos_frontend.h"
+#include "main/comp_macos_panel_mapping.h"
 #include "main/comp_macos_display.h"
 #include "main/comp_window_macos_trace_buffer.h"
 #include "main/comp_window_macos_latency_guard.h"
+#include "main/comp_window_macos_feedback.h"
 #include "main/comp_window_macos_passthrough_shader.h"
 #include "xrt/xrt_frame.h"
 #include "util/u_debug.h"
@@ -57,6 +60,8 @@
 
 struct macos_present_job
 {
+	uint64_t feedback_generation;
+	int64_t feedback_period_ns;
 	uint64_t frame_id;
 	uint64_t enqueue_ns;
 	uint64_t image_reuse_wait_ns;
@@ -79,8 +84,7 @@ struct macos_present_job
 struct macos_presented_state
 {
 	atomic_uint_fast64_t ref_count;
-	atomic_int_fast64_t latest_observed_present_offset_ns;
-	atomic_uint_fast64_t present_offset_sample_serial;
+	struct macos_present_feedback feedback;
 	pthread_mutex_t guard_mutex;
 	struct macos_latency_guard guard;
 	struct u_gpu_trace_present presentation_trace;
@@ -100,8 +104,7 @@ macos_presented_state_create(FILE *trace_presented)
 		return NULL;
 	}
 	atomic_init(&state->ref_count, 1);
-	atomic_init(&state->latest_observed_present_offset_ns, 0);
-	atomic_init(&state->present_offset_sample_serial, 0);
+	macos_present_feedback_reset(&state->feedback);
 	state->trace_presented = trace_presented;
 	return state;
 }
@@ -180,6 +183,8 @@ struct comp_window_macos
 	char display_name[128];
 	id<MTLCommandQueue> present_queue;
 	id<MTLTexture> metal_images[MACOS_TARGET_IMAGE_COUNT];
+	id<MTLRenderPipelineState> panel_mapping_pipeline;
+	struct macos_panel_mapping panel_mapping;
 
 	/* Camera-backed XR_FB_passthrough resources. */
 	id<MTLTexture> passthrough_camera_textures[2];
@@ -218,7 +223,7 @@ struct comp_window_macos
 	uint64_t prefetched_drawable_end_ns;
 	struct macos_presented_state *presented_state;
 	uint64_t last_image_acquire_wait_ns;
-	xrt_graphics_buffer_handle_t io_surfaces[MACOS_TARGET_IMAGE_COUNT];
+	xrt_graphics_buffer_handle_t native_images[MACOS_TARGET_IMAGE_COUNT];
 	struct vk_image_collection vkic;
 	CVDisplayLinkRef display_link;
 	//! MonadoCADisplayLinkSource, used instead of display_link with XRT_MACOS_DISPLAY_LINK=ca.
@@ -233,11 +238,7 @@ struct comp_window_macos
 	//! CADisplayLink's timestamp-to-target interval, consumed on the compositor thread.
 	atomic_int_fast64_t latest_displaylink_period_ns;
 	atomic_int_fast64_t host_to_monotonic_offset_ns;
-	atomic_int_fast64_t latest_observed_present_offset_ns;
-	atomic_uint_fast64_t present_offset_sample_serial;
-	uint64_t consumed_present_offset_sample_serial;
-	int64_t calibrated_present_offset_ns;
-	uint32_t present_offset_sample_count;
+	struct macos_present_calibration present_calibration;
 	uint64_t last_vblank_ns;
 	uint64_t trace_frame_id;
 	uint64_t cadence_sample_count;
@@ -310,7 +311,8 @@ macos_timing_trace_open(struct comp_window_macos *cwm)
 	    "presented",
 	    "frame_id,presented_handler_ns,desired_present_ns,target_output_ns,presented_time_host_s,"
 	    "presented_monotonic_ns,presented_minus_desired_ns,presented_minus_target_ns,observed_present_offset_ns,"
-	    "present_queue_depth");
+	    "present_queue_depth,feedback_generation,feedback_accepted,baseline_ns,baseline_ready,"
+	    "relative_extra_refreshes,extra_ready");
 	if (cwm->trace_presented != NULL) {
 		cwm->presented_state = macos_presented_state_create(cwm->trace_presented);
 		if (cwm->presented_state == NULL) {
@@ -1366,8 +1368,7 @@ macos_release_source_image_after_render(struct comp_window_macos *cwm,
 		vk_queue_unlock(present_queue);
 	}
 	if (ret != VK_SUCCESS) {
-		COMP_ERROR(ct->c, "Vulkan wait before releasing macOS source image %u: %s", index,
-		           vk_result_string(ret));
+		COMP_ERROR(ct->c, "Vulkan wait before releasing macOS source image %u: %s", index, vk_str_result(ret));
 		atomic_store_explicit(&cwm->present_completion_failed, true, memory_order_release);
 		return;
 	}
@@ -1576,6 +1577,77 @@ macos_drain_present_worker(struct comp_window_macos *cwm)
 
 
 static bool
+macos_panel_mapping_init(struct comp_window_macos *cwm, const char *path)
+{
+	struct comp_target *ct = &cwm->base.base;
+	if (ct->c->settings.use_compute || !macos_panel_mapping_load(path, &cwm->panel_mapping)) {
+		COMP_ERROR(ct->c, "Panel mapping requires XRT_COMPOSITOR_COMPUTE=0 and a valid profile at '%s'", path);
+		return false;
+	}
+
+	CAMetalLayer *layer = cwm->metal_layer;
+	id<MTLDevice> device = layer.device;
+	NSError *error = nil;
+	NSString *source = [NSString stringWithUTF8String:macos_panel_mapping_shader];
+	id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:&error];
+	if (library == nil) {
+		COMP_ERROR(ct->c, "Could not compile panel mapping shader: %s", error.localizedDescription.UTF8String);
+		return false;
+	}
+	id<MTLFunction> vertex = [library newFunctionWithName:@"panel_vertex"];
+	id<MTLFunction> fragment = [library newFunctionWithName:@"panel_fragment"];
+	MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
+	desc.vertexFunction = vertex;
+	desc.fragmentFunction = fragment;
+	desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGR10A2Unorm;
+	cwm->panel_mapping_pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+	[desc release];
+	[fragment release];
+	[vertex release];
+	[library release];
+	if (cwm->panel_mapping_pipeline == nil) {
+		COMP_ERROR(ct->c, "Could not create panel mapping pipeline: %s", error.localizedDescription.UTF8String);
+		return false;
+	}
+
+	CGColorSpaceRef color_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+	if (color_space == NULL) {
+		return false;
+	}
+	layer.pixelFormat = MTLPixelFormatBGR10A2Unorm;
+	layer.colorspace = color_space;
+	layer.wantsExtendedDynamicRangeContent = NO;
+	layer.framebufferOnly = YES;
+	CGColorSpaceRelease(color_space);
+	ct->passthrough_unsupported = true;
+	COMP_INFO(ct->c, "Calibrated panel mapping from '%s': paper white %.2f nits, peak %.2f nits, gamma %.3f",
+	          path, cwm->panel_mapping.paper_white_nits, cwm->panel_mapping.peak_nits, cwm->panel_mapping.gamma);
+	return true;
+}
+
+static bool
+macos_panel_mapping_encode(struct comp_window_macos *cwm,
+                           id<MTLCommandBuffer> command_buffer,
+                           id<MTLTexture> source,
+                           id<MTLTexture> destination)
+{
+	MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+	pass.colorAttachments[0].texture = destination;
+	pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+	id<MTLRenderCommandEncoder> encoder = [command_buffer renderCommandEncoderWithDescriptor:pass];
+	if (encoder == nil) {
+		return false;
+	}
+	[encoder setRenderPipelineState:cwm->panel_mapping_pipeline];
+	[encoder setFragmentTexture:source atIndex:0];
+	[encoder setFragmentBytes:&cwm->panel_mapping length:sizeof(cwm->panel_mapping) atIndex:0];
+	[encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+	[encoder endEncoding];
+	return true;
+}
+
+static bool
 comp_window_macos_init(struct comp_target *ct)
 {
 	struct comp_window_macos *cwm = (struct comp_window_macos *)ct;
@@ -1609,11 +1681,18 @@ comp_window_macos_init(struct comp_target *ct)
 		}
 		cwm->present_queue = present_queue;
 
+		const char *panel_profile = getenv("XRT_MACOS_PANEL_PROFILE");
+		if (panel_profile != NULL && panel_profile[0] != '\0' && !macos_panel_mapping_init(cwm, panel_profile)) {
+			return false;
+		}
+
 		comp_macos_frontend_show(cwm->frontend);
 
 		/* Best effort: ordinary presentation continues if camera passthrough
 		 * is unavailable or PSVR2_CAMERA_STREAMS was not enabled. */
-		(void)macos_passthrough_init(cwm);
+		if (cwm->panel_mapping_pipeline == nil) {
+			(void)macos_passthrough_init(cwm);
+		}
 
 		mach_timebase_info(&cwm->mach_timebase);
 		refresh_host_to_monotonic_offset_ns(cwm);
@@ -1733,7 +1812,7 @@ comp_window_macos_init_vulkan(struct comp_target *ct, uint32_t preferred_width, 
 	if (ret != VK_SUCCESS) {
 		COMP_WARN(ct->c,
 		          "Could not create macOS render-complete timeline semaphore: %s; using queue-idle fallback",
-		          vk_result_string(ret));
+		          vk_str_result(ret));
 		ct->semaphores.render_complete = VK_NULL_HANDLE;
 		ct->semaphores.render_complete_is_timeline = false;
 		macos_disable_drawable_slot_without_shared_event(cwm);
@@ -1795,7 +1874,7 @@ comp_window_macos_free_images(struct comp_window_macos *cwm)
 	for (uint32_t i = 0; i < MACOS_TARGET_IMAGE_COUNT; i++) {
 		[cwm->metal_images[i] release];
 		cwm->metal_images[i] = nil;
-		u_graphics_buffer_unref(&cwm->io_surfaces[i]);
+		u_graphics_buffer_unref(&cwm->native_images[i]);
 	}
 	if (ct->images != NULL) {
 		for (uint32_t i = 0; i < ct->image_count; i++) {
@@ -1828,6 +1907,7 @@ comp_window_macos_create_images(struct comp_target *ct,
 {
 	struct comp_window_macos *cwm = (struct comp_window_macos *)ct;
 	struct vk_bundle *vk = get_vk(cwm);
+	bool mapped = cwm->panel_mapping_pipeline != nil;
 	bool supports_bgra8 = false;
 	assert(present_queue != NULL);
 	for (uint32_t i = 0; i < create_info->format_count; i++) {
@@ -1836,7 +1916,7 @@ comp_window_macos_create_images(struct comp_target *ct,
 			break;
 		}
 	}
-	if (!supports_bgra8) {
+	if (!mapped && !supports_bgra8) {
 		COMP_ERROR(ct->c, "The macOS Metal target requires VK_FORMAT_B8G8R8A8_UNORM");
 		return;
 	}
@@ -1846,7 +1926,7 @@ comp_window_macos_create_images(struct comp_target *ct,
 	    .create = 0,
 	    .bits = XRT_SWAPCHAIN_USAGE_COLOR | XRT_SWAPCHAIN_USAGE_SAMPLED | XRT_SWAPCHAIN_USAGE_TRANSFER_SRC |
 	            XRT_SWAPCHAIN_USAGE_TRANSFER_DST | XRT_SWAPCHAIN_USAGE_UNORDERED_ACCESS,
-	    .format = VK_FORMAT_B8G8R8A8_UNORM,
+	    .format = mapped ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_B8G8R8A8_UNORM,
 	    .sample_count = 1,
 	    .width = cwm->pixel_width,
 	    .height = cwm->pixel_height,
@@ -1854,14 +1934,17 @@ comp_window_macos_create_images(struct comp_target *ct,
 	    .array_size = 1,
 	    .mip_count = 1,
 	};
+	if (mapped) {
+		info.bits &= ~XRT_SWAPCHAIN_USAGE_UNORDERED_ACCESS;
+	}
 	VkResult ret = vk_ic_allocate(vk, &info, MACOS_TARGET_IMAGE_COUNT, &cwm->vkic);
 	if (ret != VK_SUCCESS) {
-		COMP_ERROR(ct->c, "Could not allocate macOS compositor images: %s", vk_result_string(ret));
+		COMP_ERROR(ct->c, "Could not allocate macOS compositor images: %s", vk_str_result(ret));
 		return;
 	}
-	ret = vk_ic_get_handles(vk, &cwm->vkic, MACOS_TARGET_IMAGE_COUNT, cwm->io_surfaces);
+	ret = vk_ic_get_handles(vk, &cwm->vkic, MACOS_TARGET_IMAGE_COUNT, cwm->native_images);
 	if (ret != VK_SUCCESS) {
-		COMP_ERROR(ct->c, "Could not export macOS compositor IOSurfaces: %s", vk_result_string(ret));
+		COMP_ERROR(ct->c, "Could not export macOS compositor images: %s", vk_str_result(ret));
 		comp_window_macos_free_images(cwm);
 		return;
 	}
@@ -1888,17 +1971,25 @@ comp_window_macos_create_images(struct comp_target *ct,
 	[descriptor setUsage:MTLTextureUsageShaderRead];
 	for (uint32_t i = 0; i < MACOS_TARGET_IMAGE_COUNT; i++) {
 		ct->images[i].handle = cwm->vkic.images[i].handle;
-		ret = vk_create_view(vk, ct->images[i].handle, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_B8G8R8A8_UNORM, range,
+		ret = vk_create_view(vk, ct->images[i].handle, VK_IMAGE_VIEW_TYPE_2D, (VkFormat)info.format, range,
 		                     &ct->images[i].view);
 		if (ret != VK_SUCCESS) {
-			COMP_ERROR(ct->c, "Could not create macOS compositor image view: %s", vk_result_string(ret));
+			COMP_ERROR(ct->c, "Could not create macOS compositor image view: %s", vk_str_result(ret));
 			comp_window_macos_free_images(cwm);
 			return;
 		}
 		ct->images[i].storage_view = ct->images[i].view;
-		cwm->metal_images[i] = [[cwm->metal_layer device] newTextureWithDescriptor:descriptor
-		                                                                 iosurface:cwm->io_surfaces[i]
-		                                                                     plane:0];
+		if (mapped) {
+			id<MTLTexture> texture = (__bridge id<MTLTexture>)(void *)cwm->native_images[i];
+			if (texture.pixelFormat == MTLPixelFormatRGBA16Float &&
+			    texture.device.registryID == cwm->metal_layer.device.registryID) {
+				cwm->metal_images[i] = [texture retain];
+			}
+		} else {
+			cwm->metal_images[i] = [[cwm->metal_layer device] newTextureWithDescriptor:descriptor
+			                                                                 iosurface:cwm->native_images[i]
+			                                                                     plane:0];
+		}
 		if (cwm->metal_images[i] == nil) {
 			COMP_ERROR(ct->c, "Could not create a Metal texture for macOS compositor image %u", i);
 			comp_window_macos_free_images(cwm);
@@ -1908,9 +1999,9 @@ comp_window_macos_create_images(struct comp_target *ct,
 
 	ct->width = cwm->pixel_width;
 	ct->height = cwm->pixel_height;
-	ct->format = VK_FORMAT_B8G8R8A8_UNORM;
+	ct->format = (VkFormat)info.format;
 	ct->image_usage = vk_csci_get_image_usage_flags(&ct->c->base.vk, (VkFormat)info.format, info.bits);
-	ct->final_layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	ct->final_layout = mapped ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 	// Same as comp_target_swapchain: the graphics path clears the target.
 	ct->present_load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
 	ct->surface_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
@@ -1924,8 +2015,8 @@ comp_window_macos_create_images(struct comp_target *ct,
 		}
 	}
 	macos_schedule_drawable_slot(cwm);
-	COMP_INFO(ct->c, "Created %u IOSurface-backed macOS compositor images at %ux%u", ct->image_count, ct->width,
-	          ct->height);
+	COMP_INFO(ct->c, "Created %u %s macOS compositor images at %ux%u", ct->image_count,
+	          mapped ? "linear FP16" : "IOSurface-backed", ct->width, ct->height);
 }
 
 static bool
@@ -2042,7 +2133,7 @@ macos_execute_present_job(struct comp_window_macos *cwm, const struct macos_pres
 	}
 	uint64_t after_vk_wait_ns = os_monotonic_get_ns();
 	if (ret != VK_SUCCESS) {
-		COMP_ERROR(ct->c, "Vulkan render-complete wait before Metal presentation: %s", vk_result_string(ret));
+		COMP_ERROR(ct->c, "Vulkan render-complete wait before Metal presentation: %s", vk_str_result(ret));
 		atomic_store_explicit(&cwm->present_completion_failed, true, memory_order_release);
 		return ret;
 	}
@@ -2139,7 +2230,13 @@ macos_execute_present_job(struct comp_window_macos *cwm, const struct macos_pres
 			    macos_passthrough_encode(cwm, command_buffer, drawable, cwm->metal_images[index],
 			                             job->passthrough_has_application_layers, job);
 		}
-		if (!encoded_passthrough) {
+		if (cwm->panel_mapping_pipeline != nil) {
+			if (!macos_panel_mapping_encode(cwm, command_buffer, cwm->metal_images[index], drawable.texture)) {
+				COMP_ERROR(ct->c, "Could not create Metal panel mapping encoder");
+				macos_retire_unpresented_job(cwm, job, "panel_mapping_error", 0);
+				return VK_ERROR_DEVICE_LOST;
+			}
+		} else if (!encoded_passthrough) {
 			id<MTLBlitCommandEncoder> blit = [command_buffer blitCommandEncoder];
 			if (blit == nil) {
 				COMP_ERROR(ct->c, "Could not create Metal blit encoder");
@@ -2180,15 +2277,15 @@ macos_execute_present_job(struct comp_window_macos *cwm, const struct macos_pres
 			}
 		}
 
-		if (cwm->presented_state != NULL &&
-		    (cwm->trace_presented != NULL || cwm->latency_guard_enabled || u_gpu_trace_enabled())) {
+		if (cwm->presented_state != NULL) {
 			struct macos_presented_state *presented_state = cwm->presented_state;
 			macos_presented_state_retain(presented_state);
 			FILE *trace_file = presented_state->trace_presented;
 			uint64_t traced_frame_id = frame_id;
 			int64_t traced_desired_present_ns = desired_present_time_ns;
 			uint64_t traced_target_output_ns = target_output_ns;
-			int64_t traced_display_period_ns = cwm->display_period_ns;
+			int64_t traced_display_period_ns = job->feedback_period_ns;
+			uint64_t feedback_generation = job->feedback_generation;
 			bool latency_guard_enabled = cwm->latency_guard_enabled;
 			uint32_t presented_image_index = index;
 			uint64_t presented_timeline_value = timeline_semaphore_value;
@@ -2201,8 +2298,10 @@ macos_execute_present_job(struct comp_window_macos *cwm, const struct macos_pres
 			      host_frequency > 0.0 ? (int64_t)llround((double)current_host_ticks * 1e9 / host_frequency)
 				                   : 0;
 			  int64_t handler_offset_ns = handler_ns - current_host_ns;
-			  int64_t presented_host_ns =
-			      presented_time_s > 0.0 ? (int64_t)llround(presented_time_s * (double)U_TIME_1S_IN_NS) : 0;
+			  int64_t presented_host_ns = isfinite(presented_time_s) && presented_time_s > 0.0 &&
+				                              presented_time_s < (double)INT64_MAX / 1e9
+				                          ? (int64_t)llround(presented_time_s * (double)U_TIME_1S_IN_NS)
+				                          : 0;
 			  int64_t presented_monotonic_ns =
 			      presented_host_ns != 0 ? presented_host_ns + handler_offset_ns : 0;
 			  int64_t presented_minus_desired_ns =
@@ -2244,30 +2343,42 @@ macos_execute_present_job(struct comp_window_macos *cwm, const struct macos_pres
 					                       presented_monotonic_ns, handler_ns, present_queue_depth);
 				  pthread_mutex_unlock(&presented_state->guard_mutex);
 			  }
-			  if (observed_present_offset_ns > 0 && trace_file != NULL) {
-				  atomic_store_explicit(&presented_state->latest_observed_present_offset_ns,
-					                observed_present_offset_ns, memory_order_release);
-				  atomic_fetch_add_explicit(&presented_state->present_offset_sample_serial, 1,
-					                    memory_order_release);
-			  }
+			  struct macos_present_sample sample = {
+			      .generation = feedback_generation,
+			      .frame = traced_frame_id,
+			      .timeline = presented_timeline_value,
+			      .desired_ns = traced_desired_present_ns,
+			      .presented_ns = presented_monotonic_ns,
+			      .observed_ns = handler_ns,
+			      .period_ns = traced_display_period_ns,
+			  };
+			  pthread_mutex_lock(&presented_state->guard_mutex);
+			  bool feedback_accepted = macos_present_feedback_observe(&presented_state->feedback, &sample);
+			  struct macos_present_feedback feedback = presented_state->feedback;
+			  pthread_mutex_unlock(&presented_state->guard_mutex);
 			  if (latency_guard_enabled) {
 				  pthread_mutex_lock(&presented_state->guard_mutex);
-				  macos_latency_guard_observe(
-				      &presented_state->guard, traced_frame_id,
-				      presented_monotonic_ns > 0 ? (uint64_t)presented_monotonic_ns : 0,
-				      present_queue_depth,
-				      traced_display_period_ns > 0 ? (uint64_t)traced_display_period_ns : 0);
+				  if (feedback_generation == presented_state->feedback.generation) {
+					  macos_latency_guard_observe(
+					      &presented_state->guard, traced_frame_id,
+					      presented_monotonic_ns > 0 ? (uint64_t)presented_monotonic_ns : 0,
+					      present_queue_depth,
+					      traced_display_period_ns > 0 ? (uint64_t)traced_display_period_ns : 0);
+				  }
 				  pthread_mutex_unlock(&presented_state->guard_mutex);
 			  }
 			  if (trace_file != NULL) {
 				  flockfile(trace_file);
 				  fprintf(trace_file,
 					  "%llu,%" PRIi64 ",%" PRIi64 ",%llu,%.17g,%" PRIi64 ",%" PRIi64 ",%" PRIi64
-					  ",%" PRIi64 ",%" PRIi64 "\n",
+					  ",%" PRIi64 ",%" PRIi64 ",%llu,%u,%" PRIi64 ",%u,%" PRIi64 ",%u\n",
 					  (unsigned long long)traced_frame_id, handler_ns, traced_desired_present_ns,
 					  (unsigned long long)traced_target_output_ns, presented_time_s,
 					  presented_monotonic_ns, presented_minus_desired_ns, presented_minus_target_ns,
-					  observed_present_offset_ns, present_queue_depth);
+					  observed_present_offset_ns, present_queue_depth,
+					  (unsigned long long)feedback_generation, feedback_accepted ? 1u : 0u,
+					  feedback.baseline_ns, feedback.baseline_ready ? 1u : 0u,
+					  feedback.extra_refreshes, feedback.extra_ready ? 1u : 0u);
 				  macos_trace_buffered_fflush(trace_file);
 				  funlockfile(trace_file);
 			  }
@@ -2601,10 +2712,14 @@ comp_window_macos_present(struct comp_target *ct,
 	    .display_head_orientation = ct->images[index].display_head_orientation,
 	    .display_head_orientation_valid = ct->images[index].display_head_orientation_valid,
 	};
-	if (u_gpu_trace_enabled() && cwm->presented_state != NULL) {
+	if (cwm->presented_state != NULL) {
 		pthread_mutex_lock(&cwm->presented_state->guard_mutex);
-		u_gpu_trace_present_prepare(&cwm->presented_state->presentation_trace, job.frame_id, index,
-		                            timeline_semaphore_value);
+		job.feedback_generation = cwm->presented_state->feedback.generation;
+		job.feedback_period_ns = atomic_load_explicit(&cwm->display_period_ns, memory_order_acquire);
+		if (u_gpu_trace_enabled()) {
+			u_gpu_trace_present_prepare(&cwm->presented_state->presentation_trace, job.frame_id, index,
+			                            timeline_semaphore_value);
+		}
 		pthread_mutex_unlock(&cwm->presented_state->guard_mutex);
 	}
 	if (!cwm->present_worker_enabled) {
@@ -2691,6 +2806,12 @@ comp_window_macos_update_timings(struct comp_target *ct)
 	// frame IDs and feedback remain valid. The presentation worker reads this atomically.
 	if (observed_period_ns > 0 && llabs(observed_period_ns - cwm->display_period_ns) > 100 &&
 	    cwm->base.upc != NULL) {
+		if (cwm->presented_state != NULL && cwm->display_period_ns > 0 &&
+		    llabs(observed_period_ns - cwm->display_period_ns) > cwm->display_period_ns / 100) {
+			pthread_mutex_lock(&cwm->presented_state->guard_mutex);
+			macos_present_feedback_reset(&cwm->presented_state->feedback);
+			pthread_mutex_unlock(&cwm->presented_state->guard_mutex);
+		}
 		(void)u_pc_update_frame_period(cwm->base.upc, observed_period_ns);
 		cwm->display_period_ns = observed_period_ns;
 		ct->c->frame_interval_ns = observed_period_ns;
@@ -2710,33 +2831,16 @@ comp_window_macos_update_timings(struct comp_target *ct)
 	int64_t host_to_monotonic_offset_ns =
 	    atomic_load_explicit(&cwm->host_to_monotonic_offset_ns, memory_order_acquire);
 
-	uint64_t present_offset_serial = 0;
-	int64_t sample_ns = 0;
+	struct macos_present_feedback feedback = {0};
 	if (cwm->presented_state != NULL) {
-		present_offset_serial =
-		    atomic_load_explicit(&cwm->presented_state->present_offset_sample_serial, memory_order_acquire);
-		sample_ns = atomic_load_explicit(&cwm->presented_state->latest_observed_present_offset_ns,
-		                                 memory_order_acquire);
+		pthread_mutex_lock(&cwm->presented_state->guard_mutex);
+		feedback = cwm->presented_state->feedback;
+		pthread_mutex_unlock(&cwm->presented_state->guard_mutex);
 	}
-	if (present_offset_serial != cwm->consumed_present_offset_sample_serial && cwm->display_period_ns > 0) {
-		cwm->consumed_present_offset_sample_serial = present_offset_serial;
-		int64_t max_reasonable_ns = cwm->display_period_ns * 4;
-		if (sample_ns > 0 && sample_ns <= max_reasonable_ns) {
-			if (cwm->present_offset_sample_count == 0) {
-				cwm->calibrated_present_offset_ns = sample_ns;
-			} else {
-				// 1/8 EMA: stable enough to reject callback/clock-conversion noise while adapting
-				// quickly.
-				cwm->calibrated_present_offset_ns =
-				    (cwm->calibrated_present_offset_ns * 7 + sample_ns) / 8;
-			}
-			if (cwm->present_offset_sample_count < UINT32_MAX) {
-				cwm->present_offset_sample_count++;
-			}
-			if (cwm->present_offset_sample_count >= 8 && cwm->base.upc != NULL) {
-				u_pc_update_present_offset(cwm->base.upc, 0, cwm->calibrated_present_offset_ns);
-			}
-		}
+	if (macos_present_calibration_consume(&cwm->present_calibration, &feedback, (int64_t)os_monotonic_get_ns(),
+	                                      cwm->display_period_ns) &&
+	    cwm->base.upc != NULL) {
+		u_pc_update_present_offset(cwm->base.upc, 0, cwm->present_calibration.offset_ns);
 	}
 	if (vblank_ns == 0 || vblank_ns == cwm->last_vblank_ns || cwm->base.upc == NULL) {
 		return VK_SUCCESS;
@@ -2745,6 +2849,10 @@ comp_window_macos_update_timings(struct comp_target *ct)
 	uint64_t consumed_ns = os_monotonic_get_ns();
 	uint64_t previous_vblank_ns = cwm->last_vblank_ns;
 	if (cwm->trace_vblank != NULL) {
+		unsigned long long vblank_delta_ns = 0;
+		if (previous_vblank_ns != 0 && vblank_ns > previous_vblank_ns) {
+			vblank_delta_ns = vblank_ns - previous_vblank_ns;
+		}
 		fprintf(cwm->trace_vblank,
 		        "%llu,%llu,%llu,%llu,%" PRIi64 ",%llu,%llu,%llu,%" PRIi64 ",%" PRIi64 ",%" PRIi64
 		        ",%llu,%" PRIi64 "\n",
@@ -2754,11 +2862,7 @@ comp_window_macos_update_timings(struct comp_target *ct)
 		        (unsigned long long)displaylink_output_ns, (unsigned long long)vblank_ns,
 		        (int64_t)displaylink_output_ns - (int64_t)displaylink_now_ns,
 		        (int64_t)displaylink_callback_ns - (int64_t)displaylink_output_ns,
-		        (int64_t)displaylink_callback_ns - (int64_t)vblank_ns,
-		        previous_vblank_ns != 0 && vblank_ns > previous_vblank_ns
-		            ? (unsigned long long)(vblank_ns - previous_vblank_ns)
-			    : 0ULL,
-		        cwm->display_period_ns);
+		        (int64_t)displaylink_callback_ns - (int64_t)vblank_ns, vblank_delta_ns, cwm->display_period_ns);
 		cwm->trace_vblank_rows++;
 		if (cwm->trace_vblank_rows % 256 == 0) {
 			macos_trace_buffered_fflush(cwm->trace_vblank);
@@ -2911,6 +3015,7 @@ comp_window_macos_destroy(struct comp_target *ct)
 			comp_macos_frontend_destroy(&cwm->frontend);
 		}
 		[cwm->present_queue release];
+		[cwm->panel_mapping_pipeline release];
 		for (uint32_t eye = 0; eye < 2; eye++) {
 			[cwm->passthrough_camera_textures[eye] release];
 			cwm->passthrough_camera_textures[eye] = nil;
@@ -3024,12 +3129,11 @@ comp_window_macos_create_base(struct comp_compositor *c, struct u_macos_hosted_c
 		          "stalls supersede pending frames instead of dropping them");
 	}
 	macos_timing_trace_open(cwm);
-	/* Keep callback state ready for a capture attached after target creation.
-	 * With tracing/guard disabled, no presented handler is registered. */
+	/* Presentation feedback is runtime state, independent of CSV/Perfetto tracing. */
 	if (cwm->presented_state == NULL) {
 		cwm->presented_state = macos_presented_state_create(NULL);
 		if (cwm->presented_state == NULL) {
-			COMP_WARN(c, "macOS latency guard disabled: could not allocate presentation feedback state");
+			COMP_WARN(c, "macOS presentation feedback unavailable: could not allocate callback state");
 			cwm->latency_guard_enabled = false;
 		}
 	}
@@ -3041,7 +3145,7 @@ comp_window_macos_create_base(struct comp_compositor *c, struct u_macos_hosted_c
 	cwm->base.base.info_gpu = macos_trace_info_gpu;
 	cwm->trace_gpu = macos_timing_trace_open_file("compositor_gpu", "frame_id,start_ns,end_ns,when_ns");
 	for (uint32_t i = 0; i < MACOS_TARGET_IMAGE_COUNT; i++) {
-		cwm->io_surfaces[i] = XRT_GRAPHICS_BUFFER_HANDLE_INVALID;
+		cwm->native_images[i] = XRT_GRAPHICS_BUFFER_HANDLE_INVALID;
 	}
 	cwm->base.base.name = "macOS Metal";
 	cwm->base.display = VK_NULL_HANDLE;
@@ -3229,9 +3333,11 @@ macos_recreate_display_link(struct comp_window_macos *cwm, CGDirectDisplayID dis
 	cwm->cadence_total_ns = 0;
 	cwm->cadence_min_ns = 0;
 	cwm->cadence_max_ns = 0;
-	cwm->present_offset_sample_count = 0;
-	cwm->calibrated_present_offset_ns = 0;
-	cwm->consumed_present_offset_sample_serial = 0;
+	if (cwm->presented_state != NULL) {
+		pthread_mutex_lock(&cwm->presented_state->guard_mutex);
+		macos_present_feedback_reset(&cwm->presented_state->feedback);
+		pthread_mutex_unlock(&cwm->presented_state->guard_mutex);
+	}
 	if (start_link && !macos_display_link_start(cwm)) {
 		return false;
 	}

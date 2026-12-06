@@ -184,12 +184,6 @@ target_include_directories(
 	ipc_client PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR}
 	)
 if(WIN32)
-	if(XRT_SERVICE_EXECUTABLE)
-		target_compile_definitions(
-			ipc_client PUBLIC XRT_SERVICE_EXECUTABLE="${XRT_SERVICE_EXECUTABLE}.exe"
-			)
-	endif()
-
 	target_link_libraries(ipc_client PRIVATE winmm ws2_32)
 endif()
 target_link_libraries(ipc_client PRIVATE aux_util ipc_shared base)
@@ -237,6 +231,7 @@ add_library(
 	server/ipc_server_handler_swapchain.c
 	server/ipc_server_per_client_thread.c
 	server/ipc_server_floor_calibration.c
+	server/ipc_server_session_record.c
 	server/ipc_server_process.c
 	server/ipc_server_thread_shutdown.c
 	server/ipc_server_thread_shutdown.h
@@ -322,4 +317,8 @@ elseif(WIN32)
 		)
 
 	target_link_libraries(ipc_server PRIVATE winmm)
+endif()
+
+if(APPLE)
+	target_link_libraries(ipc_client PRIVATE target_ipc_defaults)
 endif()

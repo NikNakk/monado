@@ -59,6 +59,8 @@ add_library(
 	vk_image_readback_to_xf_pool.c
 	vk_image_readback_to_xf_pool.h
 	vk_mini_helpers.h
+	vk_pretty_print.c
+	vk_pretty_print.h
 	vk_queue_builder.c
 	vk_queue_builder.h
 	vk_queue_family.c
@@ -77,6 +79,11 @@ add_library(
 target_include_directories(aux_vk PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(aux_vk PUBLIC xrt-external-vulkan-headers aux_os aux_util)
 target_link_libraries(aux_vk PRIVATE xrt-external-vulkan-loader)
+
+if(APPLE)
+	target_sources(aux_vk PRIVATE vk_metal_texture.h vk_metal_texture.m)
+	target_link_libraries(aux_vk PRIVATE "-framework Metal")
+endif()
 
 if(ANDROID)
 	target_link_libraries(aux_vk PUBLIC aux_android)

@@ -9,9 +9,14 @@
  * @ingroup comp_main
  */
 
+#include "vk/vk_pretty_print.h"
 #include "xrt/xrt_results.h"
 #include "math/m_mathinclude.h"
 #include "main/comp_mirror_to_debug_gui.h"
+#include "util/u_logging.h"
+#include "util/u_session_mark.h"
+
+#include <stdio.h>
 
 #include "cache/render_compute_pipeline_cache.h"
 #include "cache/render_shader_specialization_helpers.h"
@@ -91,7 +96,7 @@ create_blit_descriptor_set_layout(struct vk_bundle *vk, VkDescriptorSetLayout *o
 	    NULL,                              //
 	    &descriptor_set_layout);           //
 	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vkCreateDescriptorSetLayout failed: %s", vk_result_string(ret));
+		VK_ERROR(vk, "vkCreateDescriptorSetLayout failed: %s", vk_str_result(ret));
 		return ret;
 	}
 
@@ -128,7 +133,7 @@ create_blit_pipeline_layout(struct vk_bundle *vk,
 	    NULL,                         // pAllocator
 	    &pipeline_layout);            // pPipelineLayout
 	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vkCreatePipelineLayout failed: %s", vk_result_string(ret));
+		VK_ERROR(vk, "vkCreatePipelineLayout failed: %s", vk_str_result(ret));
 		return ret;
 	}
 
@@ -166,7 +171,7 @@ ensure_scratch(struct comp_mirror_to_debug_gui *m, struct vk_bundle *vk)
 	    &m->bounce.mem,                 // out_device_memory
 	    &m->bounce.image);              // out_image
 	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vk_create_image_mutable_rgba: %s", vk_result_string(ret));
+		VK_ERROR(vk, "vk_create_image_mutable_rgba: %s", vk_str_result(ret));
 		return false;
 	}
 
@@ -187,7 +192,7 @@ ensure_scratch(struct comp_mirror_to_debug_gui *m, struct vk_bundle *vk)
 	    subresource_range,      // subresource_range
 	    &m->bounce.unorm_view); // out_image_view
 	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vk_create_view_usage: %s", vk_result_string(ret));
+		VK_ERROR(vk, "vk_create_view_usage: %s", vk_str_result(ret));
 		return false;
 	}
 
@@ -301,7 +306,7 @@ comp_mirror_init(struct comp_mirror_to_debug_gui *m,
 
 	ret = vk_cmd_pool_init(vk, &m->cmd_pool, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT);
 	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vk_cmd_pool_init: %s", vk_result_string(ret));
+		VK_ERROR(vk, "vk_cmd_pool_init: %s", vk_str_result(ret));
 		comp_mirror_fini(m, vk);
 		return ret;
 	}
@@ -420,6 +425,11 @@ comp_mirror_is_ready_and_active(struct comp_mirror_to_debug_gui *m,
                                 struct comp_compositor *c,
                                 uint64_t predicted_display_time_ns)
 {
+	if (u_session_mark_capture_pending()) {
+		// The fast path skips the scratch image this blit reads.
+		return !c->base.frame_params.one_projection_layer_fast_path;
+	}
+
 	if (!c->mirroring_to_debug_gui || !u_sink_debug_is_active(&m->debug_sink)) {
 		return false;
 	}
@@ -427,7 +437,7 @@ comp_mirror_is_ready_and_active(struct comp_mirror_to_debug_gui *m,
 	double diff_ms = time_ns_to_ms_f(predicted_display_time_ns - m->last_push_ts_ns);
 
 	// Completely unscientific - lower values probably works fine too.
-	// I figure we don't have very many 500Hz displays and this woorks great for 120-144hz
+	// I figure we don't have very many 500Hz displays and this works great for 120-144hz
 	double slop_ms = 2;
 
 	if (diff_ms < m->target_frame_time_ms - slop_ms) {
@@ -438,6 +448,25 @@ comp_mirror_is_ready_and_active(struct comp_mirror_to_debug_gui *m,
 	m->last_push_ts_ns = predicted_display_time_ns;
 
 	return true;
+}
+
+static void
+write_capture_ppm(const struct xrt_frame *frame, const char *path)
+{
+	FILE *file = fopen(path, "wb");
+	if (file == NULL) {
+		U_LOG_E("Session mark: could not write '%s'", path);
+		return;
+	}
+	fprintf(file, "P6\n%u %u\n255\n", frame->width, frame->height);
+	for (uint32_t y = 0; y < frame->height; y++) {
+		const uint8_t *row = frame->data + (size_t)y * frame->stride;
+		for (uint32_t x = 0; x < frame->width; x++) {
+			fwrite(row + x * 4, 1, 3, file);
+		}
+	}
+	fclose(file);
+	U_LOG_I("Session mark: frame %ux%u written to '%s'", frame->width, frame->height, path);
 }
 
 XRT_CHECK_RESULT xrt_result_t
@@ -472,7 +501,7 @@ comp_mirror_do_blit(struct comp_mirror_to_debug_gui *m,
 	    m->blit.descriptor_set_layout, // descriptor_set_layout
 	    &descriptor_set);              // descriptor_set
 	if (ret != VK_SUCCESS) {
-		VK_ERROR(vk, "vk_create_descriptor_set: %s", vk_result_string(ret));
+		VK_ERROR(vk, "vk_create_descriptor_set: %s", vk_str_result(ret));
 		return XRT_ERROR_VULKAN;
 	}
 
@@ -665,7 +694,7 @@ comp_mirror_do_blit(struct comp_mirror_to_debug_gui *m,
 	// Check results from submit.
 	if (ret != VK_SUCCESS) {
 		//! @todo Better handling of error?
-		VK_ERROR(vk, "vk_cmd_pool_end_submit_wait_and_free_cmd_buffer_locked: %s", vk_result_string(ret));
+		VK_ERROR(vk, "vk_cmd_pool_end_submit_wait_and_free_cmd_buffer_locked: %s", vk_str_result(ret));
 		return XRT_ERROR_VULKAN;
 	}
 
@@ -674,6 +703,11 @@ comp_mirror_do_blit(struct comp_mirror_to_debug_gui *m,
 
 	struct xrt_frame *frame = &wrap->base_frame;
 	wrap = NULL;
+
+	char capture_path[1024];
+	if (u_session_mark_take_capture(capture_path, sizeof(capture_path))) {
+		write_capture_ppm(frame, capture_path);
+	}
 
 	u_sink_debug_push_frame(&m->debug_sink, frame);
 

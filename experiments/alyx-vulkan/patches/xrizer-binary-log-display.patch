@@ -1,9 +1,9 @@
 From 5c2b9c0bb37709cc72900bf67f7f268af75a73d6 Mon Sep 17 00:00:00 2001
-From: Nick Kennedy <code@nick-kennedy.com>
+From: Nick Kennedy <nick@nick-kennedy.com>
 Date: Tue, 20 Oct 2026 14:46:27 +0200
 Subject: [PATCH] Display binary guest logs without masking child exit status
 
-Signed-off-by: Nick Kennedy <code@nick-kennedy.com>
+Signed-off-by: Nick Kennedy <nick@nick-kennedy.com>
 ---
  tools/macos/run-vulkan-backend.py | 2 +-
  1 file changed, 1 insertion(+), 1 deletion(-)

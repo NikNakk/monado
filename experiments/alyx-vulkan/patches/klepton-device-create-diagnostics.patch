@@ -1,10 +1,10 @@
 From cdc60bc9cb36ebdd36bf8e39fca257792262a214 Mon Sep 17 00:00:00 2001
-From: Nick Kennedy <code@nick-kennedy.com>
+From: Nick Kennedy <nick@nick-kennedy.com>
 Date: Tue, 20 Oct 2026 08:59:48 +0200
 Subject: [PATCH] vulkan: trace exact device feature requests and creation
  failures
 
-Signed-off-by: Nick Kennedy <code@nick-kennedy.com>
+Signed-off-by: Nick Kennedy <nick@nick-kennedy.com>
 ---
  runtime/gfx/kl_vulkan.c      | 51 +++++++++++++++++++++++++++++++++++-
  tools/check_vulkan_strict.sh | 14 +++++++++-

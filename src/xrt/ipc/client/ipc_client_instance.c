@@ -41,6 +41,7 @@
 
 
 #include <stdio.h>
+#include <string.h>
 #if defined(XRT_OS_WINDOWS)
 #include <timeapi.h>
 #else
@@ -66,6 +67,8 @@
 #endif // XRT_OS_ANDROID
 
 DEBUG_GET_ONCE_LOG_OPTION(ipc_log, "IPC_LOG", U_LOGGING_WARN)
+// An application can ask the service to record its session into this directory.
+DEBUG_GET_ONCE_OPTION(client_session_record_dir, "XRT_SESSION_RECORD_DIR", NULL)
 
 
 /*
@@ -228,6 +231,25 @@ ipc_client_instance_create_system(struct xrt_instance *xinst,
 
 #undef SET_ROLE
 
+	// Computed by the service, don't recompute it here.
+	xsysd->supported = ii->ipc_c.ism->supported;
+
+	// Ask the service to record this session; it stops when this client disconnects.
+	const char *record_dir = debug_get_option_client_session_record_dir();
+	if (record_dir != NULL && record_dir[0] != '\0') {
+		struct ipc_session_record_request request = {0};
+		if (strlen(record_dir) >= sizeof(request.dir)) {
+			IPC_WARN(&ii->ipc_c, "XRT_SESSION_RECORD_DIR is too long; not recording.");
+		} else {
+			memcpy(request.dir, record_dir, strlen(record_dir));
+			xrt_result_t record_ret = ipc_call_system_session_record_start(&ii->ipc_c, &request);
+			if (record_ret != XRT_SUCCESS) {
+				IPC_WARN(&ii->ipc_c, "The service did not start recording to '%s' (%d); see its log.",
+				         record_dir, record_ret);
+			}
+		}
+	}
+
 	// Done here now.
 	if (out_xsysc == NULL) {
 		goto out;
@@ -334,7 +356,9 @@ ipc_client_instance_destroy(struct xrt_instance *xinst)
  * @public @memberof ipc_instance
  */
 xrt_result_t
-ipc_instance_create(const struct xrt_instance_info *i_info, struct xrt_instance **out_xinst)
+ipc_instance_create(const struct ipc_client_connection_info *icci,
+                    const struct xrt_instance_info *i_info,
+                    struct xrt_instance **out_xinst)
 {
 	struct ipc_client_instance *ii = U_TYPED_CALLOC(struct ipc_client_instance);
 	ii->base.is_system_available = ipc_client_instance_is_system_available;
@@ -356,7 +380,7 @@ ipc_instance_create(const struct xrt_instance_info *i_info, struct xrt_instance 
 	}
 #endif
 
-	xret = ipc_client_connection_init(&ii->ipc_c, debug_get_log_option_ipc_log(), i_info);
+	xret = ipc_client_connection_init(&ii->ipc_c, debug_get_log_option_ipc_log(), icci, i_info);
 	if (xret != XRT_SUCCESS) {
 #ifdef XRT_OS_ANDROID
 		android_instance_base_cleanup(&(ii->android), &(ii->base));

@@ -1,10 +1,10 @@
 From 44985ecdc4b07d0aee048942b3dc76232b1c7cab Mon Sep 17 00:00:00 2001
-From: Nick Kennedy <code@nick-kennedy.com>
+From: Nick Kennedy <nick@nick-kennedy.com>
 Date: Tue, 20 Oct 2026 09:52:34 +0200
 Subject: [PATCH] vulkan: enable supported EDS1 commands for the Alyx fallback
  profile
 
-Signed-off-by: Nick Kennedy <code@nick-kennedy.com>
+Signed-off-by: Nick Kennedy <nick@nick-kennedy.com>
 ---
  runtime/gfx/kl_vulkan.c           | 39 ++++++++++++++++++++++---------
  tests/t_vulkan_sample_locations.c | 12 +++++++++-

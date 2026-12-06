@@ -1,10 +1,10 @@
 From d1e818594262456b20e80b31c957a717ac9cb70d Mon Sep 17 00:00:00 2001
-From: Nick Kennedy <code@nick-kennedy.com>
+From: Nick Kennedy <nick@nick-kennedy.com>
 Date: Tue, 20 Oct 2026 00:28:32 +0200
 Subject: [PATCH 1/2] host: use opt-in guest lifetime for thread probes and
  test real shims
 
-Signed-off-by: Nick Kennedy <code@nick-kennedy.com>
+Signed-off-by: Nick Kennedy <nick@nick-kennedy.com>
 ---
  NativeARM/host/Makefile              |  11 ++-
  NativeARM/host/XRIZER.md             |  25 +++++
@@ -296,12 +296,12 @@ index 0000000..e01d07e
 
 
 From 0659a70aab4d515b06cd2f884e1e4eebda6161f3 Mon Sep 17 00:00:00 2001
-From: Nick Kennedy <code@nick-kennedy.com>
+From: Nick Kennedy <nick@nick-kennedy.com>
 Date: Tue, 20 Oct 2026 00:29:04 +0200
 Subject: [PATCH 2/2] test: cover nested and cross-domain guest thread
  destructors
 
-Signed-off-by: Nick Kennedy <code@nick-kennedy.com>
+Signed-off-by: Nick Kennedy <nick@nick-kennedy.com>
 ---
  NativeARM/host/XRIZER.md             |  5 +++--
  NativeARM/host/tests/guest_threads.c | 10 ++++++----

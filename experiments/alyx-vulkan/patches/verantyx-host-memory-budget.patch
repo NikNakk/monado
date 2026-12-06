@@ -1,9 +1,9 @@
 From 74396b5410a8b07f46d5759a041b45cc1180c85b Mon Sep 17 00:00:00 2001
-From: Nick Kennedy <code@nick-kennedy.com>
+From: Nick Kennedy <nick@nick-kennedy.com>
 Date: Tue, 20 Oct 2026 11:31:12 +0200
 Subject: [PATCH] Report host RAM for native Alyx launches
 
-Signed-off-by: Nick Kennedy <code@nick-kennedy.com>
+Signed-off-by: Nick Kennedy <nick@nick-kennedy.com>
 ---
  NativeARM/scripts/launch_xrizer.py      | 25 ++++++++++++++++++++++++-
  NativeARM/scripts/test_launch_xrizer.py | 11 ++++++++++-

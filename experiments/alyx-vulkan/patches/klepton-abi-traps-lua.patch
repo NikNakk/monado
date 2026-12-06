@@ -1,10 +1,10 @@
 From fa65227a78c8a8267b0abb9dd5c8b2de60decc5c Mon Sep 17 00:00:00 2001
-From: Nick Kennedy <code@nick-kennedy.com>
+From: Nick Kennedy <nick@nick-kennedy.com>
 Date: Tue, 20 Oct 2026 08:43:20 +0200
 Subject: [PATCH 1/3] libc: forward floor through the shared AArch64
  floating-point ABI
 
-Signed-off-by: Nick Kennedy <code@nick-kennedy.com>
+Signed-off-by: Nick Kennedy <nick@nick-kennedy.com>
 ---
  runtime/libc/kl_shim.c | 2 ++
  1 file changed, 2 insertions(+)
@@ -27,12 +27,12 @@ index dc35d2f..979f54d 100644
 
 
 From b29292ebe085824f5c4666e4e5b623dacdff02e7 Mon Sep 17 00:00:00 2001
-From: Nick Kennedy <code@nick-kennedy.com>
+From: Nick Kennedy <nick@nick-kennedy.com>
 Date: Tue, 20 Oct 2026 08:45:34 +0200
 Subject: [PATCH 2/3] loader: validate code SVC sites and add fail-closed
  private-memory traps
 
-Signed-off-by: Nick Kennedy <code@nick-kennedy.com>
+Signed-off-by: Nick Kennedy <nick@nick-kennedy.com>
 ---
  SVC_POLICY.md      | 34 ++++++++++++++++++++++++++++++++++
  runtime/kl_fault.c | 10 ++++++++++
@@ -226,12 +226,12 @@ index 72d5972..b75ae2b 100644
 
 
 From 2ba3b7f949e22f2b4d2249705cdf6bd3dbb9b23c Mon Sep 17 00:00:00 2001
-From: Nick Kennedy <code@nick-kennedy.com>
+From: Nick Kennedy <nick@nick-kennedy.com>
 Date: Tue, 20 Oct 2026 08:45:35 +0200
 Subject: [PATCH 3/3] loader: add explicit recursive relocation-only diagnostic
  mode
 
-Signed-off-by: Nick Kennedy <code@nick-kennedy.com>
+Signed-off-by: Nick Kennedy <nick@nick-kennedy.com>
 ---
  runtime/kl_dl.c | 8 ++++++--
  1 file changed, 6 insertions(+), 2 deletions(-)

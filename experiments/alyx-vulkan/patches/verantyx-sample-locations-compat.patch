@@ -1,10 +1,10 @@
 From d72bdbe52bd46bab667054dae3f0b3d82cf7b100 Mon Sep 17 00:00:00 2001
-From: Nick Kennedy <code@nick-kennedy.com>
+From: Nick Kennedy <nick@nick-kennedy.com>
 Date: Tue, 20 Oct 2026 09:15:08 +0200
 Subject: [PATCH] launch: enable native sample-location compatibility with
  MoltenVK fallback
 
-Signed-off-by: Nick Kennedy <code@nick-kennedy.com>
+Signed-off-by: Nick Kennedy <nick@nick-kennedy.com>
 ---
  NativeARM/scripts/launch_xrizer.py      |  6 ++++++
  NativeARM/scripts/test_launch_xrizer.py | 10 ++++++++++

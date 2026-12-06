@@ -1,10 +1,10 @@
 From 66cf7a0c9c8a4630adec735015c4d6f732fb854d Mon Sep 17 00:00:00 2001
-From: Nick Kennedy <code@nick-kennedy.com>
+From: Nick Kennedy <nick@nick-kennedy.com>
 Date: Tue, 20 Oct 2026 09:34:09 +0200
 Subject: [PATCH] loader: defer initialization until cyclic imports are bound
  in opt-in groups
 
-Signed-off-by: Nick Kennedy <code@nick-kennedy.com>
+Signed-off-by: Nick Kennedy <nick@nick-kennedy.com>
 ---
  runtime/kl_dl.c   | 28 ++++++++++++++++++++++++----
  runtime/klepton.h |  3 +++

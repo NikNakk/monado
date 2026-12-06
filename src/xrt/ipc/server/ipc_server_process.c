@@ -36,6 +36,7 @@
 
 #include "shared/ipc_protocol.h"
 #include "shared/ipc_shmem.h"
+#include "shared/ipc_utils.h"
 #include "server/ipc_server.h"
 #include "server/ipc_server_objects.h"
 #include "server/ipc_server_interface.h"
@@ -183,6 +184,7 @@ teardown_all(struct ipc_server *s)
 	// Client threads reference the resources destroyed below; wait them out first.
 	ipc_server_stop_and_join_client_threads(s);
 	ipc_server_floor_calibration_stop(s);
+	ipc_server_session_record_stop(s);
 #ifdef __APPLE__
 	// Stop the compositor publishing into the share before unmapping it.
 	ipc_server_tracking_share_fini(s);
@@ -224,15 +226,8 @@ init_shm_and_instance_state(struct ipc_server *s, volatile struct ipc_client_sta
 	// Clients expect git version info and timestamp available upon connect.
 	snprintf(ism->u_git_tag, IPC_VERSION_NAME_LEN, "%s", u_git_tag);
 
-	/*
-	 * Used to synchronize all client's xrt_instance::startup_timestamp.
-	 * Add random variation of ±5 minutes around the global runtime startup timestamp
-	 * so clients are close to each other but not exactly the same.
-	 */
-	const int64_t variation_range_ns = (int64_t)(10 * 60) * U_TIME_1S_IN_NS; // 10 minutes total range
-	const int64_t half_range_ns = (int64_t)(5 * 60) * U_TIME_1S_IN_NS;       // 5 minutes
-	int64_t random_offset_ns = ((int64_t)rand() % variation_range_ns) - half_range_ns;
-	ism->startup_timestamp = s->start_of_time_timestamp_ns + random_offset_ns;
+	// Same for all clients, see ipc_server::start_of_time_timestamp_ns.
+	ism->startup_timestamp = s->start_of_time_timestamp_ns;
 
 	return XRT_SUCCESS;
 }
@@ -254,10 +249,10 @@ init_system_shm_state(struct ipc_server *s, volatile struct ipc_client_state *ic
 		}
 
 		// Populate the tracking origin.
-		uint32_t tracking_origin_id = 0;
-		xret = ipc_server_objects_get_xtrack_id_or_add(ics, xdev->tracking_origin, &tracking_origin_id);
+		uint32_t tracking_origin_ipc_id = 0;
+		xret = ipc_server_objects_get_xtrack_ipc_id_or_add(ics, xdev->tracking_origin, &tracking_origin_ipc_id);
 		if (xret != XRT_SUCCESS) {
-			IPC_ERROR(s, "Failed to get/add tracking origin ID for: '%s'", xdev->tracking_origin->name);
+			IPC_ERROR(s, "Failed to get/add tracking origin IPC ID for: '%s'", xdev->tracking_origin->name);
 			continue;
 		}
 
@@ -319,6 +314,8 @@ init_system_shm_state(struct ipc_server *s, volatile struct ipc_client_state *ic
 	SET_HT_ROLE(unobstructed)
 	SET_HT_ROLE(conforming)
 #undef SET_HT_ROLE
+
+	ism->supported = s->xsysd->supported;
 }
 
 static void
@@ -343,7 +340,7 @@ init_all(struct ipc_server *s,
          enum u_logging_level log_level,
          const struct ipc_server_callbacks *callbacks,
          void *callback_data,
-         bool exit_on_disconnect)
+         const struct ipc_server_main_info *ismi)
 {
 	xrt_result_t xret = XRT_SUCCESS;
 	int ret;
@@ -378,16 +375,16 @@ init_all(struct ipc_server *s,
 	 * @todo NULL is also returned when the pidfile can't be created, for example without a runtime dir, which is
 	 * then reported as an already running service.
 	 */
-	s->process = u_process_create_if_not_running();
+	s->process = u_process_create_if_not_running(ismi->pid_filename);
 	if (!s->process) {
-		IPC_ERROR(s, "monado-service is already running! Use XRT_LOG=trace for more information.");
+		IPC_ERROR(s, "Another service instance is already running! Use XRT_LOG=trace for more information.");
 		xret = XRT_ERROR_IPC_SERVICE_ALREADY_RUNNING;
 	}
 	IPC_CHK_WITH_GOTO(s, xret, "u_process_create_if_not_running", error);
 
 	// Yes we should be running.
 	s->running = true;
-	s->exit_on_disconnect = exit_on_disconnect;
+	s->exit_on_disconnect = ismi->exit_on_disconnect;
 	s->exit_when_idle = debug_get_bool_option_exit_when_idle();
 	s->last_client_disconnect_ns = 0;
 	uint64_t delay_ms = debug_get_num_option_exit_when_idle_delay_ms();
@@ -397,17 +394,10 @@ init_all(struct ipc_server *s,
 	const int64_t offset = (int64_t)(42 * 60) * U_TIME_1S_IN_NS;
 	s->start_of_time_timestamp_ns = os_monotonic_get_ns() - offset;
 
-	/*
-	 * Initialize random number generator for startup timestamp variation.
-	 * This not used for any security critical purposes, just to ensure that
-	 * the startup timestamps are not exactly the same for all clients.
-	 */
-	srand((unsigned int)(os_monotonic_get_ns() / U_TIME_1MS_IN_NS));
-
 	xret = xrt_instance_create(NULL, &s->xinst);
 	IPC_CHK_WITH_GOTO(s, xret, "xrt_instance_create", error);
 
-	ret = ipc_server_mainloop_init(&s->ml, s->no_stdin);
+	ret = ipc_server_mainloop_init(&s->ml, ismi->socket_filename, s->no_stdin);
 	if (ret < 0) {
 		xret = XRT_ERROR_IPC_MAINLOOP_FAILED_TO_INIT;
 	}
@@ -908,6 +898,7 @@ ipc_server_init_system_if_available_locked(struct ipc_server *s,
 			IPC_CHK_WITH_GOTO(s, xret, "xrt_instance_create_system", error);
 
 			ipc_server_floor_calibration_start(s);
+			ipc_server_session_record_start(s);
 		}
 	}
 
@@ -1151,6 +1142,7 @@ ipc_server_handle_client_connected(struct ipc_server *vs, xrt_ipc_handle_t ipc_h
 	ics->local_space_overseer_index = UINT32_MAX;
 	ics->client_state.id = id;
 	ics->imc.ipc_handle = ipc_handle;
+	ics->imc.peer_pid = peer_pid;
 	ics->peer_pid = peer_pid;
 	ics->server = vs;
 	ics->server_thread_index = cs_index;
@@ -1207,6 +1199,16 @@ ipc_server_main_common(const struct ipc_server_main_info *ismi,
 	// Log very early who we are.
 	U_LOG_IFL_I(log_level, "%s '%s' starting up...", u_runtime_description, u_git_tag);
 
+#ifndef XRT_OS_ANDROID
+	if (ismi->socket_filename == NULL || ismi->pid_filename == NULL) {
+		U_LOG_IFL_E(log_level, "Both socket_filename and pid_filename must be set in ipc_server_main_info!");
+		callbacks->init_failed(XRT_ERROR_INVALID_ARGUMENT, data);
+		return -1;
+	}
+
+	U_LOG_IFL_I(log_level, "Using socket '%s' and pidfile '%s'", ismi->socket_filename, ismi->pid_filename);
+#endif
+
 	// Allocate the server itself.
 	struct ipc_server *s = U_TYPED_CALLOC(struct ipc_server);
 
@@ -1215,6 +1217,19 @@ ipc_server_main_common(const struct ipc_server_main_info *ismi,
 
 #ifdef XRT_OS_WINDOWS
 	timeBeginPeriod(1);
+
+	// Windows 11 ignores timeBeginPeriod if the process isn't visible or audible.
+	PROCESS_POWER_THROTTLING_STATE throttling = {
+	    .Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+	    .ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+	    .StateMask = 0,
+	};
+	if (!SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttling, sizeof(throttling))) {
+		DWORD err = GetLastError();
+		U_LOG_IFL_I(log_level,
+		            "SetProcessInformation(ProcessPowerThrottling) failed (expected before Windows 11): %lu %s",
+		            err, ipc_winerror(err));
+	}
 #endif
 
 	/*
@@ -1224,7 +1239,7 @@ ipc_server_main_common(const struct ipc_server_main_info *ismi,
 	 */
 	u_debug_gui_create(&ismi->udgci, &s->debug_gui);
 
-	xret = init_all(s, log_level, callbacks, data, ismi->exit_on_disconnect);
+	xret = init_all(s, log_level, callbacks, data, ismi);
 	U_LOG_CHK_ONLY_PRINT(log_level, xret, "init_all");
 	if (xret != XRT_SUCCESS) {
 		// Propagate the failure.

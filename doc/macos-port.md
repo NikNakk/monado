@@ -6,6 +6,52 @@ SPDX-License-Identifier: BSL-1.0
 
 # macOS / PS VR2 Port Status
 
+**3 December 2026: the foveation image-map work is merged** from
+`integration/foveation-image-maps`. It brings angular profiles through
+threshold-foveation, rate maps and profiles published on Metal swapchain
+images, the process profile and frame-end signal for foveating drivers,
+[selectable Gaussian shapes](macos-openxr-foveation.md#selectable-angular-shapes-experimental-version-6),
+[legacy angular intermediate maps](macos-openxr-foveation.md#legacy-angular-intermediate-maps-experimental-version-5),
+[non-selecting lookups](macos-openxr-foveation.md#non-selecting-lookup-experimental-version-4)
+and simulated gaze and rotation controls. Optional threshold-foveation
+functions now come from the copy Monado links rather than the first one
+loaded. All of it remains opt-in; installed runtimes are unchanged.
+
+The active native install and on-demand service use `v25.1.0-2746-g4bdc82e50`
+from `integration/foveation-image-maps`. The [26 November loader repair](macos-service-direct-xpc.md#foveation-runtime-loader-repair-2026-11-26)
+restores extension enumeration and passes an offscreen Metal foveation session.
+
+**22 November 2026: WSI is the default presenter.** Native remains the
+explicit fallback for passthrough sessions (`XRT_MACOS_PRESENTER=native`)
+until passthrough is fixed under WSI. See
+[the selector](macos-wsi-migration.md#wsi-default-22-november-2026).
+
+The [20 November native presentation feedback change](macos-psvr2-timing-diagnostics.md#native-presentation-feedback--20-november-2026)
+decouples prediction calibration from tracing, adds ordered display-generation
+feedback and observes a provisional baseline separately from extra refreshes.
+The legacy EMA still drives prediction; split prediction and headset acceptance
+remain pending. Presentation scheduling and the opt-in guard policy are retained.
+
+The [17 November Sense confirmation investigation](macos-pssense-occlusion.md#recorded-prior-reproduction-and-confirmation-retry-17-november)
+reproduces in-view controller losses using recorded live priors. A tentative-track
+refine retry and a [filter-reset alignment refresh](macos-pssense-occlusion.md#lit-gap-diagnosis-stale-alignment-after-a-filter-reset-17-november)
+improve offline recovery and pass focused tests; one startup tradeoff, Linux CI
+and wearer acceptance remain. Service/native and Wine runtimes are now installed
+at `v25.1.0-2701-gc777eeb73` for the user-operated check; preferences are preserved.
+
+The [17 November Sense LED model replay](macos-pssense-led-model-comparison.md)
+compares Sony, our measured correction and PSVR2Toolkit's new calibrated table
+on eight recordings. Toolkit has worse common-timestamp median reprojection
+error than our correction for both hands in every session, with similar solve
+coverage. Retain the existing correction where selected; runtime defaults and
+installed settings are unchanged.
+
+The [31 October acquisition-phase candidate](macos-wsi-acquire-phase.md)
+moved graphics WSI image acquisition from after submit to render entry. Desktop
+sessions passed, but headset pilots showed more source reuse and one
+unexplained game-side Metal abort, so it was not accepted and its code was
+removed on 7 November. Runtime defaults are unchanged.
+
 The [native ARM64 Alyx dual-Vulkan investigation](macos-alyx-kosmickrisp.md)
 (19-20 October, from `codex/alyx-dual-vulkan`) records isolated KosmicKrisp and
 MoltenVK selection, the [ARM64 static audit](macos-alyx-arm64-static-audit.md),
@@ -17,6 +63,24 @@ work on `claude/kk-fdm-stage1`; of that line only the generic external FD sync
 guard and its test are integrated here. The branch's own Vulkan negotiation
 repair (`914b89368`) is not merged, since the main line's `4a873825d` and
 `90a6cdb64` cover it. PS VR2 gameplay and FDM remain unverified.
+
+The [WSI KK follow-up](macos-wsi-kk-followup.md) tests explicit WSI graphics and
+compute paths and removes a service-only dependency on GOOGLE display timing.
+Hosted/adaptive feedback gates and native runtime defaults remain unchanged.
+
+The isolated [KK compositor follow-up](macos-kk-compositor-followup.md) adds an
+opt-in private-scratch path and records timestamp and host-event compatibility
+gates. Desktop Alyx reaches the single-projection fast path; headset acceptance
+and an installed compositor driver change remain outstanding (24 October 2026).
+
+WSI became the default presenter on 22 November 2026: an unset or invalid
+`XRT_MACOS_PRESENTER` now selects calibrated CV WSI. `native` remains the
+explicit fallback and is still needed for PS VR2 passthrough, which WSI
+reports as unsupported unless `XRT_MACOS_WSI_PASSTHROUGH=1`; WSI passthrough
+needs compute and still shimmers in motion. The selector is read once per
+process, so switching needs a service restart. Fixing WSI passthrough, then
+retiring the native presenter, is the plan. The user's installed service
+already ran WSI; fresh installs and CI now do too.
 
 Presenter selection now uses `XRT_MACOS_PRESENTER=wsi|wsi-adaptive|native`
 (default `native`). `wsi` selects calibrated CV WSI; the old WSI selection
@@ -207,7 +271,7 @@ This is development work, not an upstream-supported or packaged Monado target.
 | --- | --- | --- |
 | Native Monado service/runtime on Apple Silicon | **Working** | `monado-service`, OpenXR runtime, Unix IPC and macOS launchd/XPC integration all run natively. |
 | PS VR2 HMD discovery and 6DoF head tracking | **Working** | Uses the headset's own SLAM/IMU path. |
-| PS VR2 display/compositor output | **Working** | Vulkan/MoltenVK distortion compositor with native Metal/CAMetalLayer final presentation. |
+| PS VR2 display/compositor output | **Working** | Vulkan distortion compositor presenting through Vulkan WSI by default (since 22 November 2026); the native Metal/CAMetalLayer presenter is the passthrough fallback. |
 | Game Mode (fullscreen games) | **Working, opt-in** | macOS throttles `monado-service` under Game Mode. With `XRT_MACOS_CLIENT_COMPOSITOR=1` the client composites in its own process and the service hosts its layer; hardware-validated with Unreal at 120 Hz under Game Mode. Handoff between clients is implemented but not yet run on hardware. |
 | Native OpenXR Metal clients | **Working** | Used by native samples and the engine/browser ports below. |
 | Unity | **Working proof** | Open Brush is the main Unity validation application. |
@@ -630,6 +694,12 @@ What is still missing before this should be considered calibrated MR support:
 
 ## Eye tracking and foveation
 
+A [2026-11-11 all-1.0 rate-map control](macos-psvr2-gaze-foveation.md#all-10-rate-map-control-2026-11-11)
+adds a cached identity-map mode to the diagnostic and a simulated-HMD off/on/on/off
+GPU comparison, isolating map binding from reconstruction. One/four-pass tests
+on Apple M5 find no consistent GPU penalty above run-to-run variation. It changes
+no runtime defaults or installed service settings.
+
 The [2026-10-25 application-owned gaze investigation](macos-app-owned-foveation-investigation.md)
 finds standard gaze-to-game input already available through EXT eye gaze.
 Engine-owned Metal foveation is feasible with application reconstruction;
@@ -725,6 +795,12 @@ than a Monado runtime target. Recreating Valve's compositor is not a goal.
 ## What is left
 
 ### Major capability gaps
+
+The [PS VR2 panel mapping experiment](macos-psvr2-panel-mapping.md)
+adds opt-in 10-bit calibrated presentation through the native Metal target.
+For now the standard macOS transfer curve looks acceptable at 8 and 10 bits,
+so it stays off by default. Headset photometry and native HDR signalling are
+still open.
 
 1. **Reliable PS Sense 6DoF**
    - validate the integrated joint + EKF path in dynamic, two-controller OpenXR sessions;
@@ -891,6 +967,31 @@ The tracker in [macos-port-tracker.md](macos-port-tracker.md) is the shorter
 branch-oriented companion to this document.
 
 ## Upstream sync
+
+The 26 November 2026 sync merges 50 commits from GitLab `main` through
+`ce2b721eb` into `macos-upstream-clean`. It adopts tracking-origin IDs and
+space management, service-reported device capabilities, a shared IPC time
+epoch, and compositor prediction and Rift CV1 display timing updates. The
+existing PS Sense joint tracker, EKF, LED model and opt-in policy are retained.
+The upstream constellation fusion migration and associated Rift default
+change remain deferred. The independent Sense constellation reconstruction
+experiment was retired.
+
+The ARM64 build passes all 103 configured tests, the x86-64 OpenXR client
+builds successfully, and Ubuntu 24.04 ARM64 passes all 67 configured tests
+with no compiler warnings. The IPC changes require matching service and
+client builds when deployed.
+
+The [2026-11-15 consolidation and upstream integration](macos-upstream-review-2026-11-15.md)
+merges the session/Ceres/simulator and committed quad-view work, followed by
+upstream `9dc151cd2`, on `integration/macos-upstream-2026-11-15`. The established
+Sense tracker, calibration and LED policy are preserved; coupled tracking changes
+remain explicitly deferred. Native and x86-64 builds pass, with 98/98 native
+tests including isolated service recovery, 62/62 Linux tests and 5/5 no-Ceres
+tracking checks. The tested result is fast-forwarded
+locally into `macos-upstream-clean`, with the review branch retained. Existing
+uncommitted investigations and installed runtimes are preserved.
+
 
 The [2026-11-02 upstream integration](macos-upstream-merge-review-2026-11.md)
 merges GitLab `main` through `db1903bd4`, resolving the 19 conflicted files

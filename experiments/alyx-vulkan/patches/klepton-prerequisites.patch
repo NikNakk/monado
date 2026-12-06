@@ -1,9 +1,9 @@
 From 67ef51f10c5e5aa14bb9e1a68625d95ab7302d00 Mon Sep 17 00:00:00 2001
-From: Nick Kennedy <code@nick-kennedy.com>
+From: Nick Kennedy <nick@nick-kennedy.com>
 Date: Mon, 19 Oct 2026 23:33:38 +0200
 Subject: [PATCH] Apply VeRantyx native ARM64 compatibility prerequisites
 
-Signed-off-by: Nick Kennedy <code@nick-kennedy.com>
+Signed-off-by: Nick Kennedy <nick@nick-kennedy.com>
 ---
  Makefile                    |   2 +-
  runtime/gfx/kl_vk_async.inc | 408 ++++++++++++++++++++++++++++++++++++
