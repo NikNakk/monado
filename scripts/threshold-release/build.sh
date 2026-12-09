@@ -77,6 +77,8 @@ monado)
     test -x "$PREFIX/bin/monado-service-xpc-control"
   fi
   test -f "$PREFIX/lib/libopenxr_monado.dylib"
+  # The installed service and runtime find it through their @loader_path/../lib rpath.
+  cp "$work/tf/lib/libthreshold_foveation.1.dylib" "$PREFIX/lib/"
   # Supply the client loaders as runtime files, independent of developer prefixes.
   clone_input https://github.com/KhronosGroup/OpenXR-SDK.git f2448a8797c85814aa892efc1ab8707900fbcc78 "$work/OpenXR-SDK"
   cmake -S "$work/OpenXR-SDK" -B "$work/openxr-build" -G Ninja \
