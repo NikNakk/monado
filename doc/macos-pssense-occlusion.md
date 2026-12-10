@@ -535,3 +535,46 @@ registration helper exhausted its transient launchd bootstrap-error-5 retries;
 a subsequent direct bootstrap succeeded and the loaded environment was verified.
 No runtime/source change was needed for registration. The installation is also
 recorded in [the service notes](macos-service-direct-xpc.md#sense-recovery-installation--2026-11-17).
+
+## Sparse-prior replay after the upstream sync (26 November 2026)
+
+The replay built from `07a7d2589` ran the eight existing measured-model
+recordings with the joint solver and closed-loop EKF. With sparse-prior
+reacquisition disabled, the pose CSVs match the November 17 alignment-refresh
+baseline. Enabling it reproduces the setting used by the `PSVR2_SENSE_6DOF`
+helper. The recordings, LED offsets and other solver settings are paired.
+
+| Replay configuration | Accepted optical pose samples | Gaps ≥250 ms | Sum of those gap spans |
+| --- | ---: | ---: | ---: |
+| Sparse prior disabled | 139,926 | 83 | 133.050 s |
+| Current sparse-prior fallback | 141,011 | 72 | 121.839 s |
+| Earlier sparse prior trial | 141,091 | 71 | 121.555 s |
+
+Gap spans run between successive accepted poses for each hand. They include
+intentional occlusions and exclude leading and trailing intervals. The current
+fallback recovers 1,101 timestamps and loses 16. On the right-hand distance
+recording it shortens or splits earlier gaps and introduces three long gaps
+between 50.4 and 54.7 s. Those three have no exposures classified as lit by the
+joint tracker's heuristic. The left hard-case gap of 1.718 s is identical with
+the current fallback on or off.
+
+The earlier trial adapts upstream's tight sparse matching idea to the joint
+solver. After ordinary refinement fails and only one device needs recovery, it
+tries the sparse prior before stereo or oriented bootstrap. It requires a
+confirmed solve within 100 ms and a valid predicted position. An accepted
+position must lie within 50 mm of the prediction and of the last optical
+position. This is a local replay derivative. Upstream's per-camera shallow
+search scheduler has no equivalent wait in the joint path.
+
+In a separate pass with exact recorded priors on the October 25 survey, the
+earlier trial yields a seven-exposure left-hand orientation disagreement of
+38–41° around 228.9 s. The current fallback has 24–33 correspondences and
+0.18–0.28 px RMS on those exposures. The earlier trial has 12–18 correspondences
+and 0.44–0.67 px RMS. The recordings lack independent pose ground truth, and the
+recorded priors stay fixed when results change. The disagreement and weaker
+image fit outweigh the small closed-loop gain. Retain the current fallback
+order. The right-hand distance interval is a candidate for examining blob
+availability and how the prior evolves after a sparse solve.
+
+The derived source, build script, replay receipts, pose CSVs, logs and paired
+scores are under `build/arm64/controller-evidence/20261126-sense-prior-replay/`.
