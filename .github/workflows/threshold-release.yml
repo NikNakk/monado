@@ -92,7 +92,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: [{"platform": "macos-arm64", "os": "macos-26", "role": "service"}, {"platform": "macos-x86_64", "os": "macos-15-intel", "role": "wine-client"}]
+        include: [{"platform": "macos-arm64", "extra_platform": "macos-x86_64", "os": "macos-26", "role": "service", "extra_role": "wine-client"}]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     env:
@@ -155,14 +155,16 @@ jobs:
       - name: Package relocatable artifact
         env:
           ROLE: ${{ matrix.role }}
+          EXTRA_ROLE: ${{ matrix.extra_role }}
         run: |
           python3 scripts/threshold-release/package.py package --component "$COMPONENT" --version "$VERSION" \
             --platform "$PLATFORM" --role "$ROLE" --prefix "$PREFIX" --output dist
+          if [[ "$COMPONENT" == monado ]]; then cp .threshold-build/build-tag "dist/build-tag-$PLATFORM.txt"; fi
           if [[ -n "${EXTRA_PLATFORM:-}" ]]; then
             PLATFORM="$EXTRA_PLATFORM" python3 scripts/threshold-release/package.py package --component "$COMPONENT" --version "$VERSION" \
-              --platform "$EXTRA_PLATFORM" --role "$ROLE" --prefix "$PREFIX_EXTRA" --output dist
+              --platform "$EXTRA_PLATFORM" --role "${EXTRA_ROLE:-$ROLE}" --prefix "$PREFIX_EXTRA" --output dist
+            if [[ "$COMPONENT" == monado ]]; then cp .threshold-build/build-tag "dist/build-tag-$EXTRA_PLATFORM.txt"; fi
           fi
-          if [[ "$COMPONENT" == monado ]]; then cp .threshold-build/build-tag "dist/build-tag-$PLATFORM.txt"; fi
       # Public Steam payload uploads remain held while client/SDK terms are reviewed.
       - uses: actions/upload-artifact@v7
         if: env.COMPONENT != 'macos-wine-xr'

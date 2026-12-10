@@ -132,7 +132,7 @@ monado)
     -DXRT_FEATURE_OPENXR_MNDX_FOVEATION_METAL=ON)
   if [[ "$PLATFORM" == macos-x86_64 ]]; then
     opts+=(-DXRT_BUILD_DRIVER_PSVR2=OFF -DXRT_BUILD_DRIVER_PSSENSE=OFF -DXRT_HAVE_LIBUSB=OFF -DXRT_HAVE_HIDAPI=OFF
-      -DXRT_BUILD_DRIVER_HANDTRACKING=OFF -DXRT_FEATURE_OPENVR=OFF -DXRT_HAVE_OPENCV=OFF
+      -DXRT_HAVE_JPEG=OFF -DXRT_BUILD_DRIVER_HANDTRACKING=OFF -DXRT_FEATURE_OPENVR=OFF -DXRT_HAVE_OPENCV=OFF
       -DCMAKE_C_FLAGS_RELEASE="-O3 -DNDEBUG -flto=thin"
       -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG -flto=thin"
       -DCMAKE_OBJC_FLAGS_RELEASE="-O3 -DNDEBUG -flto=thin"
@@ -174,6 +174,54 @@ monado)
   cmake --build "$work/openxr-build" --target openxr_loader --parallel 3
   cp "$work/openxr-build/src/loader/libopenxr_loader.dylib" "$PREFIX/lib/"
   cp "$(brew --prefix vulkan-loader)/lib/libvulkan.1.dylib" "$PREFIX/lib/"
+
+  if [[ "${EXTRA_PLATFORM:-}" == macos-x86_64 ]]; then
+    # Cross-build the x86_64 Wine IPC client on the arm64 runner to avoid a separate Intel job.
+    build_threshold_foveation "$PREFIX_EXTRA" x86_64
+    loader_version="$(brew list --versions vulkan-headers | awk '{print $2}')"
+    clone_input https://github.com/KhronosGroup/Vulkan-Loader.git "vulkan-sdk-$loader_version" "$work/vulkan-loader" "$PREFIX_EXTRA"
+    cmake -S "$work/vulkan-loader" -B "$work/vulkan-loader-build-x86_64" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_OSX_ARCHITECTURES=x86_64 -DVULKAN_HEADERS_INSTALL_DIR="$(brew --prefix vulkan-headers)" \
+      -DBUILD_TESTS=OFF -DCMAKE_INSTALL_PREFIX="$work/vulkan-loader-prefix-x86_64"
+    cmake --build "$work/vulkan-loader-build-x86_64" --parallel 3
+    cmake --install "$work/vulkan-loader-build-x86_64"
+    cp "$work/vulkan-loader-prefix-x86_64/lib/libvulkan.1.dylib" "$PREFIX_EXTRA/lib/"
+    mkdir -p "$PREFIX_EXTRA/licenses/vulkan-loader"
+    cp "$work/vulkan-loader/LICENSE.txt" "$PREFIX_EXTRA/licenses/vulkan-loader/"
+
+    opts_x64=(-DCMAKE_PREFIX_PATH="$tf" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=x86_64
+      -DCMAKE_INSTALL_PREFIX="$PREFIX_EXTRA" -DCMAKE_INSTALL_RPATH='@loader_path/../lib'
+      -DBUILD_TESTING=OFF -DGIT_DESC="$build_tag" -DXRT_FEATURE_SERVICE=ON
+      -DXRT_HAVE_OPENGLES=OFF -DXRT_HAVE_SDL2=OFF -DXRT_MODULE_MONADO_GUI=OFF
+      -DXRT_FEATURE_WINDOW_PEEK=OFF -DXRT_FEATURE_DEBUG_GUI=OFF -DXRT_FEATURE_CLIENT_DEBUG_GUI=OFF
+      -DXRT_FEATURE_OPENXR_INTERACTION_KHR_GENERIC=ON
+      -DXRT_FEATURE_OPENXR_FB_SWAPCHAIN_UPDATE_STATE=ON -DXRT_FEATURE_OPENXR_FB_FOVEATION=ON
+      -DXRT_FEATURE_OPENXR_FB_FOVEATION_CONFIGURATION=ON -DXRT_FEATURE_OPENXR_META_FOVEATION_EYE_TRACKED=ON
+      -DXRT_FEATURE_OPENXR_MNDX_FOVEATION_METAL=ON
+      -DXRT_BUILD_DRIVER_PSVR2=OFF -DXRT_BUILD_DRIVER_PSSENSE=OFF -DXRT_HAVE_LIBUSB=OFF -DXRT_HAVE_HIDAPI=OFF
+      -DXRT_HAVE_JPEG=OFF -DXRT_BUILD_DRIVER_HANDTRACKING=OFF -DXRT_FEATURE_OPENVR=OFF -DXRT_HAVE_OPENCV=OFF
+      -DVulkan_LIBRARY="$work/vulkan-loader-prefix-x86_64/lib/libvulkan.1.dylib"
+      -DVulkan_INCLUDE_DIR="$(brew --prefix vulkan-headers)/include"
+      -DCMAKE_C_FLAGS_RELEASE="-O3 -DNDEBUG -flto=thin"
+      -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG -flto=thin"
+      -DCMAKE_OBJC_FLAGS_RELEASE="-O3 -DNDEBUG -flto=thin"
+      -DCMAKE_OBJCXX_FLAGS_RELEASE="-O3 -DNDEBUG -flto=thin"
+      -DCMAKE_SHARED_LINKER_FLAGS_RELEASE="-flto=thin")
+    cmake -S . -B "$work/build-x86_64" -G Ninja "${opts_x64[@]}" | tee "$work/configure-x86_64.log"
+    grep -q 'Angular foveation profiles: threshold-foveation' "$work/configure-x86_64.log"
+    cmake --build "$work/build-x86_64" --target openxr_monado --parallel 3
+    cp "$work/build-x86_64/src/xrt/targets/openxr/libopenxr_monado.dylib" "$PREFIX_EXTRA/lib/"
+    mkdir -p "$PREFIX_EXTRA/share/openxr/1"
+    printf '%s\n' '{"file_format_version":"1.0.0","runtime":{"name":"Monado","library_path":"../../../lib/libopenxr_monado.dylib"}}' > "$PREFIX_EXTRA/share/openxr/1/openxr_monado.json"
+    test -f "$PREFIX_EXTRA/lib/libopenxr_monado.dylib"
+    cp "$tf/lib/libthreshold_foveation.1.dylib" "$PREFIX_EXTRA/lib/"
+
+    clone_input https://github.com/KhronosGroup/OpenXR-SDK.git f2448a8797c85814aa892efc1ab8707900fbcc78 "$work/OpenXR-SDK" "$PREFIX_EXTRA"
+    cmake -S "$work/OpenXR-SDK" -B "$work/openxr-build-x86_64" -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=x86_64 -DBUILD_LOADER=ON -DDYNAMIC_LOADER=ON -DBUILD_API_LAYERS=OFF -DBUILD_TESTS=OFF
+    cmake --build "$work/openxr-build-x86_64" --target openxr_loader --parallel 3
+    cp "$work/openxr-build-x86_64/src/loader/libopenxr_loader.dylib" "$PREFIX_EXTRA/lib/"
+  fi
 
   printf '%s' "$build_tag" > "$work/build-tag"
   ;;
