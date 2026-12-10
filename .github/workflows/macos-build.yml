@@ -4,6 +4,8 @@ name: macOS build
 
 on:
   push:
+    branches-ignore:
+      - 'codex/threshold-releases'
   pull_request:
   workflow_dispatch:
 
@@ -21,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15]
+        os: [macos-26]
         name: [default, all features]
         include:
           - name: default

@@ -4,6 +4,8 @@ name: Contribution checks
 
 on:
   push:
+    branches-ignore:
+      - 'codex/threshold-releases'
   pull_request:
   workflow_dispatch:
 
