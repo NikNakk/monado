@@ -386,6 +386,10 @@ os_thread_destroy(struct os_thread *ost)
 static inline int64_t
 os_hardware_thread_count(void)
 {
+#ifdef XRT_OS_OSX
+#include <pthread/qos.h>
+#endif
+
 #if defined(XRT_OS_LINUX) || defined(XRT_OS_OSX)
 	return (int64_t)sysconf(_SC_NPROCESSORS_ONLN);
 #elif defined(XRT_OS_WINDOWS)
@@ -410,8 +414,23 @@ os_thread_name_self(const char *name)
 {
 #ifdef OS_THREAD_HAVE_SETNAME
 	pthread_setname_np(pthread_self(), name);
+#elif defined(XRT_OS_OSX)
+	pthread_setname_np(name);
 #else
 	(void)name;
+#endif
+}
+
+/*!
+ * Hint to the OS scheduler that the current latency-sensitive non-compositor
+ * thread (e.g. USB sensor I/O, IPC service worker, or GPU wait thread) should
+ * stay on performance cores under CPU contention.
+ */
+static inline void
+os_thread_set_qos_user_interactive_self(void)
+{
+#ifdef XRT_OS_OSX
+	(void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
 }
 

@@ -674,6 +674,10 @@ render_compute_init(struct render_compute *render, struct render_resources *r)
 
 	assert(render->r == NULL);
 
+	if (!render_resources_ensure_compute(r)) {
+		return false;
+	}
+
 	struct vk_bundle *vk = r->vk;
 	render->r = r;
 

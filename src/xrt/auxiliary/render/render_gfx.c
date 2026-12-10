@@ -986,6 +986,8 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	rgrp->load_op = load_op;
 	rgrp->final_layout = final_layout;
 
+	render_resources_save_pipeline_cache(r);
+
 	return true;
 }
 

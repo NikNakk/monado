@@ -600,6 +600,12 @@ struct render_resources
 
 			//! @todo other resources
 		} clear;
+
+		//! Whether compute pools, layouts, UBOs, and pipelines have been created.
+		bool initialized;
+
+		//! Cached device hint for identity compute distortion specialization.
+		VkBool32 use_identity_distortion;
 	} compute;
 
 	struct
@@ -640,6 +646,12 @@ struct render_resources
 		bool pending;
 		uint64_t log_count;
 	} apple_target_debug;
+
+	struct
+	{
+		size_t saved_size;
+		char path[512];
+	} pipeline_cache_disk;
 #endif
 };
 
@@ -671,6 +683,24 @@ render_resources_init(struct render_resources *r,
                       struct render_shaders *shaders,
                       struct vk_bundle *vk,
                       struct xrt_device *xdev);
+
+/*!
+ * Lazily initialize compute pools, UBOs, and pipelines if not yet created.
+ * Safe to call repeatedly.
+ *
+ * @public @memberof render_resources
+ */
+bool
+render_resources_ensure_compute(struct render_resources *r);
+
+/*!
+ * Persist the Vulkan pipeline cache to disk on platforms that support it
+ * when new pipeline data has been added since load or last save.
+ *
+ * @public @memberof render_resources
+ */
+void
+render_resources_save_pipeline_cache(struct render_resources *r);
 
 /*!
  * Free all pools and static resources, does not free the struct itself.
