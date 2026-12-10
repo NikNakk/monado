@@ -32,6 +32,7 @@
 
 DEBUG_GET_ONCE_BOOL_OPTION(log_metal_swapchain_samples, "XRT_COMPOSITOR_LOG_METAL_SWAPCHAIN_SAMPLES", false)
 DEBUG_GET_ONCE_BOOL_OPTION(metal_release_timing_trace, "PSVR2_TIMING_TRACE", false)
+DEBUG_GET_ONCE_BOOL_OPTION(macos_10bit, "XRT_MACOS_10BIT", false)
 
 #define METAL_RELEASE_TRACE_WINDOW 240
 
@@ -1142,13 +1143,20 @@ client_metal_compositor_create(struct xrt_compositor_native *xcn, void *metal_de
 	c->base.base.set_thread_hint = client_metal_compositor_set_thread_hint;
 	c->base.base.info.max_texture_size = xcn->base.info.max_texture_size;
 
+	bool has_fp16 = false;
 	for (uint32_t i = 0; i < xcn->base.info.format_count; i++) {
+		has_fp16 = has_fp16 || xcn->base.info.formats[i] == 97; // VK_FORMAT_R16G16B16A16_SFLOAT
 		int64_t format = vk_format_to_metal((uint32_t)xcn->base.info.formats[i]);
 		if (format == 0) {
 			continue;
 		}
 
 		c->base.base.info.formats[c->base.base.info.format_count++] = format;
+	}
+
+	// Last, so apps that take the first format keep their current 8-bit one.
+	if (has_fp16 && debug_get_bool_option_macos_10bit()) {
+		c->base.base.info.formats[c->base.base.info.format_count++] = MTLPixelFormatRGBA16Float;
 	}
 
 	if (c->base.base.info.format_count == 0) {

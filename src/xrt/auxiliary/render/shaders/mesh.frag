@@ -15,9 +15,13 @@
 #define FOVEATION_BINDING 2
 #include "foveation.inc.glsl"
 #include "source_filter.inc.glsl"
+#include "srgb.inc.glsl"
 
 // Source filter, SOURCE_FILTER_* in source_filter.inc.glsl.
 layout(constant_id = 0) const uint k_source_filter = 0;
+
+// The target stores sRGB code values but its format has no hardware encoding.
+layout(constant_id = 1) const uint k_encode_srgb = 0;
 
 // [0]: the source, [1]: the quad-view inset (the source again without one).
 layout (binding = 0) uniform sampler2D tex_sampler[2];
@@ -142,6 +146,10 @@ void main()
 			                  sample_source(tex_sampler[1], fma(in_inset_buv, p.zw, p.xy), p, inset_filter, 2u).z);
 			colour = mix(colour, inset, f);
 		}
+	}
+
+	if (k_encode_srgb != 0u) {
+		colour = from_linear_to_srgb(clamp(colour, vec3(0.0), vec3(1.0)));
 	}
 
 	out_color = vec4(colour, 1.0);
