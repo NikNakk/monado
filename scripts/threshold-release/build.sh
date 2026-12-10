@@ -12,6 +12,9 @@ done
 if [[ -d licenses ]]; then cp -R licenses/. "$PREFIX/licenses/"; fi
 if [[ -f docs/license.rst ]]; then cp docs/license.rst "$PREFIX/licenses/"; fi
 if [[ "$PLATFORM" == macos-arm64 ]]; then expected_arch=arm64; else expected_arch=x86_64; fi
+# DXMT's arm64 half cross-builds on an Intel runner while GitHub's arm64 macOS runners
+# rarely pick up jobs. Drop this exception with the runner change in forks.json.
+if [[ "$COMPONENT" == dxmt && "$PLATFORM" == macos-arm64 ]]; then expected_arch=x86_64; fi
 [[ "$(uname -m)" == "$expected_arch" ]] || { echo "Wrong runner architecture" >&2; exit 1; }
 export MACOSX_DEPLOYMENT_TARGET=14.0
 if [[ "$(uname -s)" == Darwin ]]; then
@@ -32,13 +35,49 @@ clone_input() {
 }
 # The shared foveation library (v0.6.0: process profile sharing, API level 6) that
 # Monado's angular profiles, DXMT's rate maps and KosmicKrisp's implicit foveation link.
+# An arm64 link-only stub of a Wine Unix library, made from an x86_64 build's exports and
+# carrying the same install name. FEX runners' arm64 modules link against these; the
+# runner's own aarch64-unix libraries satisfy the bindings at load. Never packaged.
+link_stub() {
+  python3 -I - "$1" "$2" <<'PY'
+import pathlib, re, subprocess, sys, tempfile
+source, output = sys.argv[1], pathlib.Path(sys.argv[2])
+kinds = {}
+for line in subprocess.check_output(['nm', '-gU', source], text=True).splitlines():
+    fields = line.split()
+    if len(fields) == 3:
+        kinds[fields[2]] = fields[1]
+if not kinds:
+    sys.exit('no exports in ' + source)
+lines = ['.text', '.p2align 2']
+for name, kind in kinds.items():
+    if not re.fullmatch(r'_[A-Za-z_][A-Za-z0-9_$.]*', name):
+        sys.exit('unexpected export ' + name)
+    if kind not in 'DSB':
+        lines += [f'.globl "{name}"', f'"{name}":', '  ret']
+lines += ['.data', '.p2align 3']
+for name, kind in kinds.items():
+    if kind in 'DSB':
+        lines += [f'.globl "{name}"', f'"{name}":', '  .quad 0']
+output.parent.mkdir(parents=True, exist_ok=True)
+with tempfile.TemporaryDirectory() as temporary:
+    assembly = pathlib.Path(temporary) / 'stub.s'
+    assembly.write_text('\n'.join(lines) + '\n')
+    subprocess.run(['clang', '-arch', 'arm64', '-dynamiclib', '-o', str(output), str(assembly),
+                    '-Wl,-install_name,@rpath/' + output.name], check=True)
+PY
+}
+
+# It installs outside the source tree: Meson rejects absolute include paths inside it.
 build_threshold_foveation() {
+  tf=$(mktemp -d "${RUNNER_TEMP:-/tmp}/threshold-foveation.XXXXXX")
   clone_input https://github.com/NikNakk/threshold-foveation.git 7265ebc54f754253f99fff6daf869dedebefdd8e "$work/threshold-foveation"
   cmake -S "$work/threshold-foveation" -B "$work/threshold-foveation-build" -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$work/tf" -DBUILD_TESTING=OFF
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$tf" -DBUILD_TESTING=OFF \
+    ${FOVEATION_ARCHITECTURES:+-DCMAKE_OSX_ARCHITECTURES="$FOVEATION_ARCHITECTURES"}
   cmake --build "$work/threshold-foveation-build" --parallel 3
   cmake --install "$work/threshold-foveation-build"
-  test -f "$work/tf/lib/libthreshold_foveation.1.dylib"
+  test -f "$tf/lib/libthreshold_foveation.1.dylib"
   mkdir -p "$PREFIX/licenses/threshold-foveation"
   cp "$work/threshold-foveation/LICENSE.MIT" "$work/threshold-foveation/COPYING.LIB" "$work/threshold-foveation/NOTICE" \
     "$PREFIX/licenses/threshold-foveation/"
@@ -52,11 +91,13 @@ monado)
   brew install eigen glslang jpeg-turbo libusb molten-vk vulkan-headers vulkan-loader
   build_tag=$(git describe --tags --always --exclude 'threshold-*')
   build_threshold_foveation
-  opts=(-DCMAKE_PREFIX_PATH="$work/tf" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_RPATH='@loader_path/../lib'
+  opts=(-DCMAKE_PREFIX_PATH="$tf" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_RPATH='@loader_path/../lib'
     -DBUILD_TESTING=OFF -DGIT_DESC="$build_tag" -DXRT_FEATURE_SERVICE=ON
     -DXRT_HAVE_OPENGLES=OFF -DXRT_HAVE_SDL2=OFF -DXRT_MODULE_MONADO_GUI=OFF
     -DXRT_FEATURE_WINDOW_PEEK=OFF -DXRT_FEATURE_DEBUG_GUI=OFF -DXRT_FEATURE_CLIENT_DEBUG_GUI=OFF
     -DXRT_BUILD_DRIVER_PSSENSE=OFF -DXRT_FEATURE_OPENXR_INTERACTION_KHR_GENERIC=ON
+    # Foveation extensions default off in Monado. The bridge and KosmicKrisp take the
+    # rate maps and eye-tracked profiles from them.
     -DXRT_FEATURE_OPENXR_FB_SWAPCHAIN_UPDATE_STATE=ON -DXRT_FEATURE_OPENXR_FB_FOVEATION=ON
     -DXRT_FEATURE_OPENXR_FB_FOVEATION_CONFIGURATION=ON -DXRT_FEATURE_OPENXR_META_FOVEATION_EYE_TRACKED=ON
     -DXRT_FEATURE_OPENXR_MNDX_FOVEATION_METAL=ON)
@@ -81,7 +122,7 @@ monado)
   fi
   test -f "$PREFIX/lib/libopenxr_monado.dylib"
   # The installed service and runtime find it through their @loader_path/../lib rpath.
-  cp "$work/tf/lib/libthreshold_foveation.1.dylib" "$PREFIX/lib/"
+  cp "$tf/lib/libthreshold_foveation.1.dylib" "$PREFIX/lib/"
   # Supply the client loaders as runtime files, independent of developer prefixes.
   clone_input https://github.com/KhronosGroup/OpenXR-SDK.git f2448a8797c85814aa892efc1ab8707900fbcc78 "$work/OpenXR-SDK"
   cmake -S "$work/OpenXR-SDK" -B "$work/openxr-build" -G Ninja \
@@ -114,6 +155,42 @@ xrizer)
   test -f xrizer.vrdrivermanifest && cp xrizer.vrdrivermanifest "$PREFIX/" || true
   ;;
 kosmickrisp)
+  if [[ "$PLATFORM" == windows-x86_64 ]]; then
+    # Windows Mesa with Zink (opengl32.dll and libgallium_wgl.dll), from the same source:
+    # Wine games' OpenGL renders through Zink on KosmicKrisp. The branch adds
+    # wglExportMetalTextureMWXR, which xrizer uses to hand OpenGL eye textures to D3D11.
+    brew install meson bison flex mingw-w64
+    python3 -m venv "$work/venv"
+    "$work/venv/bin/pip" install mako pyyaml packaging
+    export PATH="$work/venv/bin:$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
+    printf '%s\n' '[binaries]' "c = 'x86_64-w64-mingw32-gcc'" "cpp = 'x86_64-w64-mingw32-g++'" \
+      "ar = 'x86_64-w64-mingw32-ar'" "strip = 'x86_64-w64-mingw32-strip'" "windres = 'x86_64-w64-mingw32-windres'" \
+      "pkg-config = 'false'" '[host_machine]' "system = 'windows'" "cpu_family = 'x86_64'" "cpu = 'x86_64'" \
+      "endian = 'little'" > "$work/mingw-x86_64.ini"
+    meson setup "$work/wgl-build" "$root" --cross-file "$work/mingw-x86_64.ini" \
+      -Dbuildtype=release -Dwrap_mode=nodownload -Dplatforms=windows -Dgallium-drivers=zink \
+      -Dvulkan-drivers= -Dopengl=true -Degl=disabled -Dgles1=disabled -Dgles2=disabled \
+      -Dllvm=disabled -Dzstd=disabled -Dzlib=disabled -Dshader-cache=disabled -Dexpat=disabled \
+      -Dxmlconfig=disabled -Dspirv-tools=disabled -Dmicrosoft-clc=disabled -Dvalgrind=disabled \
+      -Dlibunwind=disabled -Dbuild-tests=false
+    meson compile -C "$work/wgl-build"
+    mkdir -p "$PREFIX/opengl"
+    for name in opengl32.dll libgallium_wgl.dll; do
+      built=$(find "$work/wgl-build/src" -name "$name" -print -quit)
+      [[ -n "$built" ]] || { echo "Missing $name" >&2; exit 1; }
+      cp "$built" "$PREFIX/opengl/"
+    done
+    # The Mesa DLLs link MinGW's thread library, which ships beside them.
+    winpthread=$(find "$(brew --prefix mingw-w64)/" -path '*x86_64-w64-mingw32/bin/libwinpthread-1.dll' -print -quit)
+    [[ -n "$winpthread" ]] || { echo "Missing libwinpthread-1.dll" >&2; exit 1; }
+    cp "$winpthread" "$PREFIX/opengl/"
+    mkdir -p "$PREFIX/licenses/mingw-w64"
+    cp "$(brew --prefix mingw-w64)/COPYING" "$(brew --prefix mingw-w64)/AUTHORS" "$PREFIX/licenses/mingw-w64/"
+    # Served through wglGetProcAddress, so it is a string in the DLL rather than an export.
+    grep -q -a wglExportMetalTextureMWXR "$PREFIX/opengl/libgallium_wgl.dll" \
+      || { echo "libgallium_wgl.dll lacks wglExportMetalTextureMWXR" >&2; exit 1; }
+    printf 'mingw-w64 %s\n' "$(brew list --versions mingw-w64)" >> "$PREFIX/build-inputs.txt"
+  else
   brew install meson bison flex molten-vk vulkan-headers vulkan-loader llvm spirv-llvm-translator spirv-tools
   python3 -m venv "$work/venv"
   "$work/venv/bin/pip" install mako pyyaml packaging
@@ -122,21 +199,23 @@ kosmickrisp)
   build_threshold_foveation
   meson setup "$work/build" --prefix "$PREFIX" --buildtype release -Dplatforms=macos \
     -Dvulkan-drivers=kosmickrisp -Dgallium-drivers= -Dopengl=false -Dzstd=disabled --prefer-static \
-    -Dthreshold-foveation-root="$work/tf"
+    -Dthreshold-foveation-root="$tf"
   meson compile -C "$work/build"
   meson install -C "$work/build"
   test -n "$(find "$PREFIX" -name '*kosmickrisp*.json' -print -quit)"
-  # Zink's Metal interop and surfaceless fixes currently live on a separate
-  # Mesa branch. Build its pinned source independently of the Vulkan driver.
+  # meson install drops the build rpath; packaging finds the library in the prefix.
+  cp "$tf/lib/libthreshold_foveation.1.dylib" "$PREFIX/lib/"
+  # The Khronos loader lets Wine load the driver without MoltenVK: NotProton's Vulkan
+  # route for unmodified Wine puts it in a FEX runner's aarch64-unix.
+  cp "$(brew --prefix vulkan-loader)/lib/libvulkan.1.dylib" "$PREFIX/lib/"
+  mkdir -p "$PREFIX/licenses/vulkan-loader"
+  cp "$(brew --prefix vulkan-loader)/LICENSE.txt" "$PREFIX/licenses/vulkan-loader/"
+  printf 'vulkan-loader %s\n' "$(brew list --versions vulkan-loader)" >> "$PREFIX/build-inputs.txt"
+  # The release branch carries Zink's Metal interop and surfaceless fixes, so Zink
+  # builds from the same source as the driver.
   # Zink builds GL, whose GLSL preprocessor needs a newer bison than macOS ships.
   export PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
-  zink_revision=7dd363ca8deb91ba9aa95c7a1cf41c79fc4672a6
-  git fetch origin "$zink_revision"
-  git worktree add --detach "$work/zink-source" "$zink_revision"
-  git -C "$work/zink-source" apply "$root/scripts/threshold-release/zink-local.patch"
-  printf 'zink-patch %s\n' "$(shasum -a 256 "$root/scripts/threshold-release/zink-local.patch" | cut -d ' ' -f 1)" >> "$PREFIX/build-inputs.txt"
-  printf '%s %s\n' https://github.com/NikNakk/mesa "$zink_revision" >> "$PREFIX/build-inputs.txt"
-  meson setup "$work/zink-build" "$work/zink-source" --buildtype release \
+  meson setup "$work/zink-build" "$root" --buildtype release \
     -Dplatforms=macos -Dgallium-drivers=zink -Dvulkan-drivers= -Degl=enabled \
     -Dgles1=disabled -Dgles2=enabled -Dopengl=true -Dglx=disabled -Dgbm=disabled -Dllvm=disabled \
     -Dc_link_args="-Wl,-rpath,$(brew --prefix)/lib" -Dcpp_link_args="-Wl,-rpath,$(brew --prefix)/lib"
@@ -145,6 +224,7 @@ kosmickrisp)
   cp "$work/zink-build/src/egl/libEGL.dylib" "$PREFIX/zink/src/egl/"
   cp "$work/zink-build/src/mesa/glapi/es2api/libGLESv2.dylib" "$PREFIX/zink/src/mesa/glapi/es2api/"
   cp "$work/zink-build/src/gallium/targets/dri/"libgallium*.dylib "$PREFIX/zink/src/gallium/targets/dri/"
+  fi
   ;;
 klepton)
   make build/klepton-ld
@@ -176,18 +256,45 @@ dxmt)
   curl --fail --location --retry 3 https://github.com/3Shain/wine/releases/download/v8.16-3shain/wine.tar.gz -o "$work/wine.tar.gz"
   shasum -a 256 "$work/wine.tar.gz" >> "$PREFIX/build-inputs.txt"
   tar -xzf "$work/wine.tar.gz" -C "$work/wine"
-  clone_input https://github.com/llvm/llvm-project.git llvmorg-15.0.7 "$work/llvm-source"
-  cmake -S "$work/llvm-source/llvm" -B "$work/llvm-build" -G Ninja \
-    -DCMAKE_INSTALL_PREFIX="$work/llvm" -DCMAKE_BUILD_TYPE=Release \
-    -DLLVM_ENABLE_ASSERTIONS=ON -DLLVM_ENABLE_ZSTD=OFF -DLLVM_TARGETS_TO_BUILD= \
-    -DLLVM_BUILD_TOOLS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF \
-    -DCMAKE_CXX_FLAGS=-D_LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23
-  cmake --build "$work/llvm-build" --parallel 3
-  cmake --install "$work/llvm-build"
+  if [[ "$PLATFORM" == macos-arm64 ]]; then export FOVEATION_ARCHITECTURES=arm64; fi
+  llvm_prefix="${THRESHOLD_LLVM_PREFIX:-$work/llvm}"
+  source "$(dirname "${BASH_SOURCE[0]}")/dxmt-llvm.sh"
+  build_dxmt_llvm "$llvm_prefix"
   build_threshold_foveation
+  if [[ "$PLATFORM" == macos-arm64 ]]; then
+    # CrossOver Preview's FEX runner runs Wine as arm64, so it loads an arm64 winemetal.so
+    # from aarch64-unix. Only that Unix half is built: the cross file names an aarch64 Wine
+    # host, and its PE compiler only satisfies configure. The Wine it links against is a
+    # stub of the runner's aarch64-unix libraries, made from this Wine's x86_64 exports.
+    stub="$work/wine-arm64"
+    mkdir -p "$stub/bin" "$stub/lib/wine/aarch64-windows"
+    cp "$work/wine/bin/winebuild" "$stub/bin/"
+    for library in libwinecrt0.a libntdll.a libdbghelp.a; do
+      cp "$work/wine/lib/wine/x86_64-windows/$library" "$stub/lib/wine/aarch64-windows/"
+    done
+    for library in ntdll.so winemac.so; do
+      link_stub "$work/wine/lib/wine/x86_64-unix/$library" "$stub/lib/wine/aarch64-unix/$library"
+    done
+    printf '%s\n' '[binaries]' "c = 'x86_64-w64-mingw32-gcc'" "cpp = 'x86_64-w64-mingw32-g++'" \
+      "ar = 'x86_64-w64-mingw32-ar'" "strip = 'x86_64-w64-mingw32-strip'" "windres = 'x86_64-w64-mingw32-windres'" \
+      '[properties]' 'needs_exe_wrapper = true' \
+      '[host_machine]' "system = 'windows'" "cpu_family = 'aarch64'" "cpu = 'aarch64'" "endian = 'little'" \
+      > "$work/aarch64-unix.txt"
+    meson setup "$work/build" --cross-file "$work/aarch64-unix.txt" --buildtype release \
+      -Dnative_llvm_path="$llvm_prefix" -Dwine_install_path="$stub" -Dthreshold_foveation_root="$tf"
+    ninja -C "$work/build" src/winemetal/unix/winemetal.so
+    mkdir -p "$PREFIX/aarch64-unix"
+    cp "$work/build/src/winemetal/unix/winemetal.so" "$PREFIX/aarch64-unix/"
+    lipo "$PREFIX/aarch64-unix/winemetal.so" -verify_arch arm64
+    lipo "$tf/lib/libthreshold_foveation.1.dylib" -verify_arch arm64
+    otool -L "$PREFIX/aarch64-unix/winemetal.so" | grep -q '@rpath/libthreshold_foveation.1.dylib'
+    grep -q DXMT_STAY_WARPED "$PREFIX/aarch64-unix/winemetal.so"
+    cp "$tf/lib/libthreshold_foveation.1.dylib" "$PREFIX/aarch64-unix/"
+    exit 0  # nothing follows the component case
+  fi
   meson setup "$work/build" --cross-file build-win64.txt --buildtype release --prefix "$work/install" \
-    -Dnative_llvm_path="$work/llvm" -Dwine_install_path="$work/wine" -Dwine_builtin_dll=true \
-    -Dthreshold_foveation_root="$work/tf"
+    -Dnative_llvm_path="$llvm_prefix" -Dwine_install_path="$work/wine" -Dwine_builtin_dll=true \
+    -Dthreshold_foveation_root="$tf"
   meson compile -C "$work/build"
   meson install -C "$work/build"
   if [[ "$PLATFORM" == windows-x86_64 ]]; then
@@ -197,7 +304,7 @@ dxmt)
     cp -R "$work/install/x86_64-unix" "$PREFIX/"
     test -f "$PREFIX/x86_64-unix/winemetal.so"
     otool -L "$PREFIX/x86_64-unix/winemetal.so" | grep -q '@rpath/libthreshold_foveation.1.dylib'
-    cp "$work/tf/lib/libthreshold_foveation.1.dylib" "$PREFIX/x86_64-unix/"
+    cp "$tf/lib/libthreshold_foveation.1.dylib" "$PREFIX/x86_64-unix/"
   fi
   ;;
 macos-wine-xr)
