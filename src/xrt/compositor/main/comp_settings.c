@@ -43,6 +43,7 @@ DEBUG_GET_ONCE_NUM_OPTION(default_framerate, "XRT_COMPOSITOR_DEFAULT_FRAMERATE",
 DEBUG_GET_ONCE_BOOL_OPTION(compute, "XRT_COMPOSITOR_COMPUTE", USE_COMPUTE_DEFAULT)
 #ifdef XRT_OS_OSX
 DEBUG_GET_ONCE_BOOL_OPTION(macos_wsi_passthrough, "XRT_MACOS_WSI_PASSTHROUGH", false)
+DEBUG_GET_ONCE_BOOL_OPTION(macos_10bit, "XRT_MACOS_10BIT", false)
 #endif
 // clang-format on
 
@@ -173,6 +174,12 @@ comp_settings_init(struct comp_settings *s, struct xrt_device *xdev)
 		// Fallback
 		add_format(s, VK_FORMAT_R8G8B8A8_SRGB);
 #elif defined(XRT_OS_OSX)
+		if (comp_macos_presenter_is_wsi() && debug_get_bool_option_macos_10bit()) {
+			// The mesh shader does the sRGB encoding for these.
+			add_format(s, VK_FORMAT_A2R10G10B10_UNORM_PACK32);
+			add_format(s, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+		}
+
 		/*
 		 * On MacOS the most ubiquitous sRGB format is B8G8R8A8_SRGB,
 		 * and it's the only sRGB (non-linear) format available.

@@ -592,7 +592,19 @@ struct mesh_params
 	uint32_t do_timewarp;
 	//! enum render_source_filter, a fragment specialization constant.
 	uint32_t source_filter;
+	//! Encode to sRGB in the fragment shader, a fragment specialization constant.
+	uint32_t encode_srgb;
 };
+
+/*!
+ * Packed 10-bit formats have no sRGB variant, so a display target using one
+ * needs the shader to do what an sRGB attachment does in hardware.
+ */
+static bool
+format_needs_shader_srgb(VkFormat format)
+{
+	return format == VK_FORMAT_A2R10G10B10_UNORM_PACK32 || format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+}
 
 XRT_CHECK_RESULT static VkResult
 create_mesh_pipeline(struct vk_bundle *vk,
@@ -721,6 +733,7 @@ create_mesh_pipeline(struct vk_bundle *vk,
 	};
 	VkSpecializationMapEntry frag_entries[] = {
 	    ENTRY(0, source_filter),
+	    ENTRY(1, encode_srgb),
 	};
 #undef ENTRY
 
@@ -817,6 +830,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	struct mesh_params simple_params = {
 	    .do_timewarp = false,
 	    .source_filter = (uint32_t)r->source_filter,
+	    .encode_srgb = format_needs_shader_srgb(format),
 	};
 
 	ret = create_mesh_pipeline(    //
@@ -837,6 +851,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	struct mesh_params timewarp_params = {
 	    .do_timewarp = true,
 	    .source_filter = (uint32_t)r->source_filter,
+	    .encode_srgb = format_needs_shader_srgb(format),
 	};
 
 	ret = create_mesh_pipeline(         //

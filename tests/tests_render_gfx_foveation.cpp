@@ -726,3 +726,58 @@ TEST_CASE("Graphics mesh distortion reprojects with depth", "[aux_render][gpu]")
 	// Sideways movement leaves the vertical coordinate alone.
 	CHECK(std::fabs(median_shift(shifted, plain, 1)) < 1e-3f);
 }
+
+TEST_CASE("Mesh encodes sRGB for packed 10-bit targets", "[aux_render][gpu]")
+{
+	const VkFormat format = GENERATE(VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+	GfxFixture f;
+	f.init();
+
+	VkFormatProperties properties{};
+	f.vk().vkGetPhysicalDeviceFormatProperties(f.vk().physical_device, format, &properties);
+	const VkFormatFeatureFlags needed = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+	if ((properties.optimalTilingFeatures & needed) != needed) {
+		SKIP("Packed 10-bit color attachments unavailable");
+	}
+
+	// Retarget the fixture. Its destructor owns both images.
+	render_gfx_target_resources_fini(&f.rtr);
+	render_gfx_render_pass_fini(&f.rgrp);
+	f.target_ready = false;
+	f.filtered = f.dst;
+	f.dst = {};
+	REQUIRE(vk_create_image_simple(&f.vk(), {kDstSize, kDstSize}, format,
+	                               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+	                               &f.dst.memory, &f.dst.image) == VK_SUCCESS);
+	REQUIRE(vk_create_view(&f.vk(), f.dst.image, VK_IMAGE_VIEW_TYPE_2D, format, kColorRange, &f.dst.view) ==
+	        VK_SUCCESS);
+	REQUIRE(render_gfx_render_pass_init(&f.rgrp, &f.r, format, VK_ATTACHMENT_LOAD_OP_CLEAR,
+	                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL));
+	REQUIRE(render_gfx_target_resources_init(&f.rtr, &f.r, &f.rgrp, f.dst.view, {kDstSize, kDstSize}));
+	f.target_ready = true;
+
+	// The source holds its own linear coordinates in red and green.
+	const bool timewarp = false;
+	(void)f.draw_quad(timewarp, nullptr);
+	const uint32_t *pixels = static_cast<const uint32_t *>(f.readback.mapped);
+	const uint32_t red_shift = format == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ? 20 : 0;
+	const uint32_t blue_shift = 20 - red_shift;
+	const auto encode = [](float v) {
+		return v < 0.0031308f ? 12.92f * v : 1.055f * std::pow(v, 1.f / 2.4f) - 0.055f;
+	};
+	uint32_t not_8bit = 0;
+	for (uint32_t y = 2; y < kDstSize - 2; ++y) {
+		for (uint32_t x = 2; x < kDstSize - 2; ++x) {
+			const uint32_t pixel = pixels[size_t(y) * kDstSize + x];
+			const float red = float((pixel >> red_shift) & 1023u);
+			const float green = float((pixel >> 10) & 1023u);
+			REQUIRE(std::fabs(red - encode((x + .5f) / kDstSize) * 1023.f) < 2.f);
+			REQUIRE(std::fabs(green - encode((y + .5f) / kDstSize) * 1023.f) < 2.f);
+			REQUIRE(((pixel >> blue_shift) & 1023u) == 0u);
+			const float as_8bit = red / 1023.f * 255.f;
+			not_8bit += std::fabs(as_8bit - std::round(as_8bit)) > 0.2f;
+		}
+	}
+	// More than half of all 10-bit codes lie between 8-bit ones.
+	CHECK(not_8bit > kDstSize * kDstSize / 4);
+}

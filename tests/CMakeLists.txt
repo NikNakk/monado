@@ -13,6 +13,7 @@ set(tests
     tests_macos_display_timing
     tests_macos_presenter
     tests_deque
+    tests_dead_reckoning
     tests_desktop_pose
     tests_floor_calibration
     tests_generic_callbacks
@@ -152,6 +153,7 @@ target_link_libraries(tests_foveation_angular PRIVATE aux_foveation)
 target_link_libraries(tests_glue_frameserver PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_glue_imu_sink PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_glue_traits PRIVATE xrt-interfaces aux_glue)
+target_link_libraries(tests_dead_reckoning PRIVATE aux_tracking aux_math)
 target_link_libraries(tests_history_buf PRIVATE aux_math)
 target_link_libraries(tests_lowpass_float PRIVATE aux_math)
 target_link_libraries(tests_lowpass_integer PRIVATE aux_math)

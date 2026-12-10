@@ -15,6 +15,9 @@ if [[ "$PLATFORM" == macos-arm64 ]]; then expected_arch=arm64; else expected_arc
 # DXMT's arm64 half cross-builds on an Intel runner while GitHub's arm64 macOS runners
 # rarely pick up jobs. Drop this exception with the runner change in forks.json.
 if [[ "$COMPONENT" == dxmt && "$PLATFORM" == macos-arm64 ]]; then expected_arch=x86_64; fi
+# KosmicKrisp's x86_64 driver cross-builds on arm64: Homebrew has no Intel bottles of the
+# LLVM it needs at build time, and the driver needs the macOS 26 SDK's Metal 4 headers.
+if [[ "$COMPONENT" == kosmickrisp && "$PLATFORM" == macos-x86_64 ]]; then expected_arch=arm64; fi
 [[ "$(uname -m)" == "$expected_arch" ]] || { echo "Wrong runner architecture" >&2; exit 1; }
 export MACOSX_DEPLOYMENT_TARGET=14.0
 if [[ "$(uname -s)" == Darwin ]]; then
@@ -196,10 +199,43 @@ kosmickrisp)
   "$work/venv/bin/pip" install mako pyyaml packaging
   export PKG_CONFIG_PATH="$(brew --prefix spirv-llvm-translator)/lib/pkgconfig:$(brew --prefix spirv-tools)/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
   export PATH="$(brew --prefix llvm)/bin:$work/venv/bin:$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
-  build_threshold_foveation
-  meson setup "$work/build" --prefix "$PREFIX" --buildtype release -Dplatforms=macos \
-    -Dvulkan-drivers=kosmickrisp -Dgallium-drivers= -Dopengl=false -Dzstd=disabled --prefer-static \
-    -Dthreshold-foveation-root="$tf"
+  kk_options=(--buildtype release -Dplatforms=macos -Dvulkan-drivers=kosmickrisp -Dgallium-drivers=
+    -Dopengl=false -Dzstd=disabled)
+  if [[ "$PLATFORM" == macos-x86_64 ]]; then
+    # Mesa's build-time compilers run natively; only the driver is built for x86_64, with
+    # Apple's clang so that it links the SDK's zlib rather than building its own.
+    meson setup "$work/host-tools" "${kk_options[@]}" -Dmesa-clc=enabled -Dprecomp-compiler=enabled
+    meson compile -C "$work/host-tools" mesa_clc vtn_bindgen2 kk_clc
+    export PATH="$work/host-tools/src/compiler/clc:$work/host-tools/src/compiler/spirv:$work/host-tools/src/kosmickrisp/clc:$PATH"
+    FOVEATION_ARCHITECTURES=x86_64 build_threshold_foveation
+    cat > "$work/cross-x86_64.ini" <<'CROSS'
+[binaries]
+c = ['/usr/bin/clang', '-arch', 'x86_64']
+cpp = ['/usr/bin/clang++', '-arch', 'x86_64']
+objc = ['/usr/bin/clang', '-arch', 'x86_64']
+objcpp = ['/usr/bin/clang++', '-arch', 'x86_64']
+ar = 'ar'
+strip = 'strip'
+pkg-config = 'pkg-config'
+
+[properties]
+pkg_config_libdir = ''
+needs_exe_wrapper = true
+
+[host_machine]
+system = 'darwin'
+subsystem = 'macos'
+kernel = 'xnu'
+cpu_family = 'x86_64'
+cpu = 'x86_64'
+endian = 'little'
+CROSS
+    meson setup "$work/build" --cross-file "$work/cross-x86_64.ini" --prefix "$PREFIX" "${kk_options[@]}" \
+      --prefer-static -Dllvm=disabled -Dmesa-clc=system -Dprecomp-compiler=system -Dthreshold-foveation-root="$tf"
+  else
+    build_threshold_foveation
+    meson setup "$work/build" --prefix "$PREFIX" "${kk_options[@]}" --prefer-static -Dthreshold-foveation-root="$tf"
+  fi
   meson compile -C "$work/build"
   meson install -C "$work/build"
   test -n "$(find "$PREFIX" -name '*kosmickrisp*.json' -print -quit)"
@@ -207,10 +243,25 @@ kosmickrisp)
   cp "$tf/lib/libthreshold_foveation.1.dylib" "$PREFIX/lib/"
   # The Khronos loader lets Wine load the driver without MoltenVK: NotProton's Vulkan
   # route for unmodified Wine puts it in a FEX runner's aarch64-unix.
-  cp "$(brew --prefix vulkan-loader)/lib/libvulkan.1.dylib" "$PREFIX/lib/"
   mkdir -p "$PREFIX/licenses/vulkan-loader"
-  cp "$(brew --prefix vulkan-loader)/LICENSE.txt" "$PREFIX/licenses/vulkan-loader/"
-  printf 'vulkan-loader %s\n' "$(brew list --versions vulkan-loader)" >> "$PREFIX/build-inputs.txt"
+  if [[ "$PLATFORM" == macos-x86_64 ]]; then
+    # Homebrew's loader is arm64 only: build the same SDK release for Wine under Rosetta.
+    loader_version="$(brew list --versions vulkan-headers | awk '{print $2}')"
+    clone_input https://github.com/KhronosGroup/Vulkan-Loader.git "vulkan-sdk-$loader_version" "$work/vulkan-loader"
+    cmake -S "$work/vulkan-loader" -B "$work/vulkan-loader-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_OSX_ARCHITECTURES=x86_64 -DVULKAN_HEADERS_INSTALL_DIR="$(brew --prefix vulkan-headers)" \
+      -DBUILD_TESTS=OFF -DCMAKE_INSTALL_PREFIX="$work/vulkan-loader-prefix"
+    cmake --build "$work/vulkan-loader-build" --parallel 3
+    cmake --install "$work/vulkan-loader-build"
+    cp "$work/vulkan-loader-prefix/lib/libvulkan.1.dylib" "$PREFIX/lib/"
+    cp "$work/vulkan-loader/LICENSE.txt" "$PREFIX/licenses/vulkan-loader/"
+  else
+    cp "$(brew --prefix vulkan-loader)/lib/libvulkan.1.dylib" "$PREFIX/lib/"
+    cp "$(brew --prefix vulkan-loader)/LICENSE.txt" "$PREFIX/licenses/vulkan-loader/"
+    printf 'vulkan-loader %s\n' "$(brew list --versions vulkan-loader)" >> "$PREFIX/build-inputs.txt"
+  fi
+  # The x86_64 driver serves Wine under Rosetta; only the arm64 half needs macOS Zink.
+  if [[ "$PLATFORM" == macos-arm64 ]]; then
   # The release branch carries Zink's Metal interop and surfaceless fixes, so Zink
   # builds from the same source as the driver.
   # Zink builds GL, whose GLSL preprocessor needs a newer bison than macOS ships.
@@ -224,6 +275,7 @@ kosmickrisp)
   cp "$work/zink-build/src/egl/libEGL.dylib" "$PREFIX/zink/src/egl/"
   cp "$work/zink-build/src/mesa/glapi/es2api/libGLESv2.dylib" "$PREFIX/zink/src/mesa/glapi/es2api/"
   cp "$work/zink-build/src/gallium/targets/dri/"libgallium*.dylib "$PREFIX/zink/src/gallium/targets/dri/"
+  fi
   fi
   ;;
 klepton)
