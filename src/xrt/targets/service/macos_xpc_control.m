@@ -279,6 +279,9 @@ make_launch_environment(bool capture_current_environment, NSDictionary *saved_en
 	set_default_environment_value(filtered, @"XRT_MACOS_EXIT_ON_DISPLAY_LOSS", @"1");
 	set_default_environment_value(filtered, @"XRT_MACOS_DISPLAY_LOSS_DELAY_MS", @"3000");
 	set_default_environment_value(filtered, @"XRT_MACOS_DISPLAY_LOSS_SHUTDOWN_WATCHDOG_MS", @"5000");
+	set_default_environment_value(filtered, @"XRT_MACOS_PREVENT_DISPLAY_SLEEP", @"1");
+	set_default_environment_value(filtered, @"PSSENSE_RECONNECT", @"1");
+	set_default_environment_value(filtered, @"XRT_PSSENSE_STAGE_RECENTER", @"1");
 
 	return filtered;
 }

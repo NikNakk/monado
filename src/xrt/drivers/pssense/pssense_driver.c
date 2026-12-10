@@ -110,7 +110,7 @@ DEBUG_GET_ONCE_NUM_OPTION(pssense_led_bootstrap_lost_lit_percent, "PSSENSE_LED_B
 DEBUG_GET_ONCE_BOOL_OPTION(pssense_led_bootstrap_full_scan_fallback, "PSSENSE_LED_BOOTSTRAP_FULL_SCAN_FALLBACK", false)
 DEBUG_GET_ONCE_BOOL_OPTION(pssense_led_bootstrap_quick_lock, "PSSENSE_LED_BOOTSTRAP_QUICK_LOCK", false)
 #ifdef XRT_OS_OSX
-DEBUG_GET_ONCE_BOOL_OPTION(pssense_reconnect, "PSSENSE_RECONNECT", false)
+DEBUG_GET_ONCE_BOOL_OPTION(pssense_reconnect, "PSSENSE_RECONNECT", true)
 #endif
 DEBUG_GET_ONCE_BOOL_OPTION(pssense_led_bootstrap_keep_lock, "PSSENSE_LED_BOOTSTRAP_KEEP_LOCK", false)
 DEBUG_GET_ONCE_NUM_OPTION(pssense_led_bootstrap_track_frames, "PSSENSE_LED_BOOTSTRAP_TRACK_FRAMES", 120)

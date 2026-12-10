@@ -28,7 +28,7 @@ DEBUG_GET_ONCE_FLOAT_OPTION(floor_eye_height, "XRT_FLOOR_EYE_HEIGHT_M", 0.0f)
 // Also centre the STAGE under the head and face it the head's way.
 DEBUG_GET_ONCE_BOOL_OPTION(floor_align, "XRT_FLOOR_ALIGN", true)
 // Opt-in until the controller gesture has been validated on hardware.
-DEBUG_GET_ONCE_BOOL_OPTION(stage_recenter, "XRT_PSSENSE_STAGE_RECENTER", false)
+DEBUG_GET_ONCE_BOOL_OPTION(stage_recenter, "XRT_PSSENSE_STAGE_RECENTER", true)
 DEBUG_GET_ONCE_NUM_OPTION(stage_recenter_hold_ms, "XRT_PSSENSE_STAGE_RECENTER_HOLD_MS", 1000)
 
 #define POLL_INTERVAL_NS (100 * U_TIME_1MS_IN_NS)

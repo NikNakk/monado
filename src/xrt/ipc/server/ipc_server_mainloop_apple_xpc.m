@@ -24,10 +24,10 @@
 #include <stdio.h>
 #include <unistd.h>
 
-DEBUG_GET_ONCE_BOOL_OPTION(macos_exit_on_display_loss, "XRT_MACOS_EXIT_ON_DISPLAY_LOSS", false)
+DEBUG_GET_ONCE_BOOL_OPTION(macos_exit_on_display_loss, "XRT_MACOS_EXIT_ON_DISPLAY_LOSS", true)
 DEBUG_GET_ONCE_NUM_OPTION(macos_display_loss_delay_ms, "XRT_MACOS_DISPLAY_LOSS_DELAY_MS", 3000)
 DEBUG_GET_ONCE_NUM_OPTION(macos_display_loss_shutdown_watchdog_ms, "XRT_MACOS_DISPLAY_LOSS_SHUTDOWN_WATCHDOG_MS", 5000)
-DEBUG_GET_ONCE_BOOL_OPTION(macos_prevent_display_sleep, "XRT_MACOS_PREVENT_DISPLAY_SLEEP", false)
+DEBUG_GET_ONCE_BOOL_OPTION(macos_prevent_display_sleep, "XRT_MACOS_PREVENT_DISPLAY_SLEEP", true)
 
 
 /*
