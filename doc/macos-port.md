@@ -75,12 +75,11 @@ and an installed compositor driver change remain outstanding (24 October 2026).
 
 WSI became the default presenter on 22 November 2026: an unset or invalid
 `XRT_MACOS_PRESENTER` now selects calibrated CV WSI. `native` remains the
-explicit fallback and is still needed for PS VR2 passthrough, which WSI
-reports as unsupported unless `XRT_MACOS_WSI_PASSTHROUGH=1`; WSI passthrough
-needs compute and still shimmers in motion. The selector is read once per
-process, so switching needs a service restart. Fixing WSI passthrough, then
-retiring the native presenter, is the plan. The user's installed service
-already ran WSI; fresh installs and CI now do too.
+explicit fallback for PS VR2 passthrough. WSI offers an
+[opt-in graphics passthrough path](macos-wsi-vulkan-passthrough.md#graphics-passthrough-candidate)
+with `XRT_MACOS_WSI_PASSTHROUGH=1`. Its headset motion and cadence still need
+validation. The presenter and passthrough opts are read once per process, so
+switching requires a service restart.
 
 Presenter selection now uses `XRT_MACOS_PRESENTER=wsi|wsi-adaptive|native`
 (default `native`). `wsi` selects calibrated CV WSI; the old WSI selection
@@ -836,7 +835,7 @@ still open.
      managed STAGE via `monado-ctl --floor-eye-height`
      ([floor calibration](macos-floor-calibration.md), PS VR2-validated);
    - recenter and persisted calibration;
-   - eventually a boundary/guardian-equivalent strategy.
+   - opt-in [WSI play-area editor and boundary overlay](macos-play-area.md), with physical headset validation pending.
 
 6. **Compositor/presentation robustness**
    - finish client-side compositing: hardware-validate handoff between hosted

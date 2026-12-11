@@ -29,6 +29,7 @@ target_link_libraries(
 	PUBLIC xrt-interfaces comp_includes
 	PRIVATE
 		aux_util
+		aux_util_room_scan
 		aux_os
 		aux_vk
 		comp_util

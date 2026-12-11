@@ -29,6 +29,7 @@ ipc_handle_compositor_hosted_attach(volatile struct ipc_client_state *ics, uint3
 	if (xret == XRT_SUCCESS) {
 		ics->hosted_client_id = client_id;
 		ics->hosted_attached = true;
+		u_macos_display_host_set_session_active(client_id, ics->client_state.session_active);
 	}
 	return xret;
 }
@@ -84,6 +85,9 @@ ipc_handle_compositor_hosted_session_active(volatile struct ipc_client_state *ic
 	 */
 	if (ics->xs == NULL) {
 		return XRT_ERROR_IPC_SESSION_NOT_CREATED;
+	}
+	if (ics->hosted_attached) {
+		u_macos_display_host_set_session_active(ics->hosted_client_id, active);
 	}
 	if (active) {
 		ipc_server_activate_session(ics);

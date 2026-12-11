@@ -113,6 +113,7 @@ endforeach()
 
 if(APPLE)
 	target_sources(tests_macos_presenter PRIVATE ../src/xrt/compositor/main/comp_macos_presenter.c)
+	target_link_libraries(tests_macos_presenter PRIVATE aux_util_room_scan)
 	foreach(mode native wsi wsi-adaptive invalid)
 		add_test(NAME tests_macos_presenter_${mode} COMMAND tests_macos_presenter "[presenter-runtime]")
 		set_tests_properties(tests_macos_presenter_${mode} PROPERTIES
@@ -252,6 +253,7 @@ if(XRT_HAVE_VULKAN)
 		tests_projection_quad.cpp
 		tests_layer_specialization.cpp
 		tests_render_gfx_foveation.cpp
+		tests_render_depth_mesh.cpp
 		${_distortion_bench_headers}
 		)
 	target_link_libraries(tests_render_compute PRIVATE aux_render aux_render_cache comp_util aux_vk aux_shaders xrt-external-catch2)

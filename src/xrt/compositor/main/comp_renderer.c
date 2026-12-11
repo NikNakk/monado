@@ -1739,6 +1739,7 @@ dispatch_graphics(struct comp_renderer *r,
 #endif
 
 	// Does everything.
+	frame_state->data.preserve_alpha = c->passthrough_active && c->target->passthrough_requires_graphics_alpha;
 	chl_frame_state_gfx_default_pipeline( //
 	    frame_state,                      //
 	    render,                           //

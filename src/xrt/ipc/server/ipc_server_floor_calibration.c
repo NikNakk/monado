@@ -16,6 +16,8 @@
 #include "util/u_floor_calibration.h"
 #include "util/u_logging.h"
 #include "util/u_misc.h"
+#include "util/u_play_area.h"
+#include "util/u_room_scan_live.h"
 #include "util/u_time.h"
 
 #include "server/ipc_server.h"
@@ -24,6 +26,9 @@
 #include <string.h>
 
 
+#ifdef XRT_OS_OSX
+DEBUG_GET_ONCE_BOOL_OPTION(macos_play_area, "XRT_MACOS_PLAY_AREA", false)
+#endif
 DEBUG_GET_ONCE_FLOAT_OPTION(floor_eye_height, "XRT_FLOOR_EYE_HEIGHT_M", 0.0f)
 // Also centre the STAGE under the head and face it the head's way.
 DEBUG_GET_ONCE_BOOL_OPTION(floor_align, "XRT_FLOOR_ALIGN", true)
@@ -46,6 +51,10 @@ struct ipc_server_floor_calibration
 	int64_t hold_ns;
 	bool calibrate;
 	bool recenter;
+	bool play_area;
+	bool play_area_buttons[4];
+	bool play_area_read_buttons;
+	bool play_area_published_bounds;
 	struct xrt_space_overseer *xso;
 	struct xrt_device *head;
 };
@@ -117,6 +126,50 @@ read_options_pressed(struct ipc_server_floor_calibration *fcal, int64_t *out_now
 	return pressed;
 }
 
+#ifdef XRT_OS_OSX
+static void
+read_play_area_buttons(struct ipc_server_floor_calibration *fcal)
+{
+	static const struct
+	{
+		enum xrt_input_name input;
+		enum u_play_area_action action;
+	} buttons[] = {
+	    {XRT_INPUT_PSSENSE_TRIGGER_VALUE, U_PLAY_AREA_ADD},
+	    {XRT_INPUT_PSSENSE_CIRCLE_CLICK, U_PLAY_AREA_UNDO},
+	    {XRT_INPUT_PSSENSE_CROSS_CLICK, U_PLAY_AREA_CONFIRM},
+	    {XRT_INPUT_PSSENSE_OPTIONS_CLICK, U_PLAY_AREA_CANCEL},
+	    {XRT_INPUT_PSSENSE_THUMBSTICK_CLICK, U_PLAY_AREA_SET_FLOOR_FROM_CONTROLLER},
+	};
+
+	struct xrt_device *right = fcal->right;
+	bool pressed[ARRAY_SIZE(buttons)] = {0};
+	if (right != NULL) {
+		os_mutex_lock(&fcal->server->input_lock);
+		xrt_result_t ret = xrt_device_update_inputs(right);
+		for (uint32_t i = 0; ret == XRT_SUCCESS && i < right->input_count; i++) {
+			const struct xrt_input *input = &right->inputs[i];
+			for (uint32_t j = 0; j < ARRAY_SIZE(buttons); j++) {
+				if (input->active && input->name == buttons[j].input) {
+					pressed[j] = j == 0 ? input->value.vec1.x > 0.5f : input->value.boolean;
+				}
+			}
+		}
+		os_mutex_unlock(&fcal->server->input_lock);
+	}
+	for (uint32_t i = 0; i < ARRAY_SIZE(buttons); i++) {
+		if (fcal->play_area_read_buttons && pressed[i] && !fcal->play_area_buttons[i]) {
+			xrt_result_t ret = ipc_server_play_area_edit(fcal->server, buttons[i].action);
+			if (ret != XRT_SUCCESS) {
+				U_LOG_W("Play area editor could not apply action %u (%d).", buttons[i].action, ret);
+			}
+		}
+		fcal->play_area_buttons[i] = pressed[i];
+	}
+	fcal->play_area_read_buttons = true;
+}
+#endif
+
 static void *
 run_floor_calibration(void *ptr)
 {
@@ -137,7 +190,44 @@ run_floor_calibration(void *ptr)
 			fcal->calibrate = !u_floor_calibration_poll(&fcal->fc, fcal->xso, fcal->head, now_ns);
 		}
 		bool pressed = false;
-		if (fcal->recenter) {
+		bool editing = false;
+#ifdef XRT_OS_OSX
+		if (fcal->play_area && u_play_area_enabled()) {
+			struct u_play_area_view view;
+			u_play_area_snapshot(&view);
+			editing = view.editing;
+			if (editing) {
+				if (view.live_scan) {
+					struct u_room_scan_live_mesh live_mesh;
+					const bool available = u_room_scan_live_snapshot_active(&live_mesh);
+					u_play_area_refresh_live_scan(
+					    available && live_mesh.has_floor_y, live_mesh.floor_y,
+					    available && live_mesh.candidate_ready ? &live_mesh.candidate_polygon
+					                                           : NULL);
+					u_play_area_snapshot(&view);
+				}
+				if (view.floor_ready) {
+					ipc_server_play_area_update_pointer(fcal->server, view.polygon.floor_y);
+				} else {
+					u_play_area_set_pointer(NULL);
+				}
+			}
+			const bool publish_bounds = view.confirmed && !view.editing;
+			if (publish_bounds != fcal->play_area_published_bounds) {
+				fcal->play_area_published_bounds = publish_bounds;
+				if (fcal->xso->notify_stage_bounds_changed != NULL) {
+					fcal->xso->notify_stage_bounds_changed(fcal->xso);
+				}
+			}
+		}
+		if (editing) {
+			update_right_controller(fcal);
+			read_play_area_buttons(fcal);
+		} else {
+			fcal->play_area_read_buttons = false;
+		}
+#endif
+		if (fcal->recenter && !editing) {
 			update_right_controller(fcal);
 			pressed = read_options_pressed(fcal, &now_ns);
 		}
@@ -167,10 +257,10 @@ run_floor_calibration(void *ptr)
 				U_LOG_W("STAGE recenter refused (%d); release Options before retrying.", ret);
 			}
 		}
-		if (!fcal->calibrate && !fcal->recenter) {
+		if (!fcal->calibrate && !fcal->recenter && !fcal->play_area) {
 			return NULL;
 		}
-		os_nanosleep(POLL_INTERVAL_NS);
+		os_nanosleep(editing ? 25 * U_TIME_1MS_IN_NS : POLL_INTERVAL_NS);
 
 		os_thread_helper_lock(&fcal->oth);
 	}
@@ -184,13 +274,18 @@ ipc_server_floor_calibration_start(struct ipc_server *s)
 {
 	float eye_height = debug_get_float_option_floor_eye_height();
 	bool recenter = debug_get_bool_option_stage_recenter();
-	if ((eye_height == 0.0f && !recenter) || s->floor_calibration != NULL || s->xso == NULL || s->xsysd == NULL) {
+	bool play_area = false;
+#ifdef XRT_OS_OSX
+	play_area = debug_get_bool_option_macos_play_area();
+#endif
+	if ((eye_height == 0.0f && !recenter && !play_area) || s->floor_calibration != NULL || s->xso == NULL ||
+	    s->xsysd == NULL) {
 		return;
 	}
 	if (eye_height != 0.0f && (!isfinite(eye_height) || eye_height < 0.5f || eye_height > 2.5f)) {
 		U_LOG_W("Floor calibration: XRT_FLOOR_EYE_HEIGHT_M must be between 0.5 and 2.5 metres; ignored.");
 		eye_height = 0.0f;
-		if (!recenter) {
+		if (!recenter && !play_area) {
 			return;
 		}
 	}
@@ -208,6 +303,7 @@ ipc_server_floor_calibration_start(struct ipc_server *s)
 	fcal->server = s;
 	fcal->calibrate = eye_height != 0.0f;
 	fcal->recenter = recenter;
+	fcal->play_area = play_area;
 	fcal->options_index = -1;
 	fcal->hold_ns = (int64_t)CLAMP(debug_get_num_option_stage_recenter_hold_ms(), 100, 10000) * U_TIME_1MS_IN_NS;
 	fcal->xso = s->xso;

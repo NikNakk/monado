@@ -18,4 +18,8 @@ comp_vulkan_passthrough_destroy(struct comp_vulkan_passthrough **pt);
 //! VK_SUCCESS means the presentation image was written; otherwise, while
 //! *present_ready stays true, the caller must write it another way.
 VkResult
-comp_vulkan_passthrough_compose(struct comp_vulkan_passthrough *pt, uint32_t index, bool has_app, bool *present_ready);
+comp_vulkan_passthrough_compose(
+    struct comp_vulkan_passthrough *pt, uint32_t index, bool has_app, bool require_fresh, bool *present_ready);
+
+VkResult
+comp_vulkan_passthrough_wait(struct comp_vulkan_passthrough *pt, uint32_t index, uint64_t timeout_ns);

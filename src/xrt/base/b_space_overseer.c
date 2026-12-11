@@ -1308,6 +1308,23 @@ unlock:
 	return xret;
 }
 
+static void
+notify_stage_bounds_changed(struct xrt_space_overseer *xso)
+{
+	struct b_space_overseer *uso = b_space_overseer(xso);
+	union xrt_session_event event = {
+	    .ref_change =
+	        {
+	            .event_type = XRT_SESSION_EVENT_REFERENCE_SPACE_CHANGE_PENDING,
+	            .ref_type = XRT_SPACE_REFERENCE_TYPE_STAGE,
+	            .pose_valid = true,
+	            .pose_in_previous_space = XRT_POSE_IDENTITY,
+	            .timestamp_ns = os_monotonic_get_ns(),
+	        },
+	};
+	(void)xrt_session_event_sink_push(uso->broadcast, &event);
+}
+
 static xrt_result_t
 set_reference_space_offset(struct xrt_space_overseer *xso,
                            enum xrt_reference_space_type type,
@@ -1584,6 +1601,7 @@ b_space_overseer_create(struct xrt_session_event_sink *broadcast)
 	uso->base.set_tracking_origin_offset = set_tracking_origin_offset;
 	uso->base.get_reference_space_offset = get_reference_space_offset;
 	uso->base.set_reference_space_offset = set_reference_space_offset;
+	uso->base.notify_stage_bounds_changed = notify_stage_bounds_changed;
 	uso->base.add_tracking_origin = add_tracking_origin;
 	uso->base.remove_tracking_origin = remove_tracking_origin;
 	uso->base.add_device = add_device;

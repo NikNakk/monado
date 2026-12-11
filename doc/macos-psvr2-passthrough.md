@@ -6,6 +6,28 @@ SPDX-License-Identifier: BSL-1.0
 
 # PS VR2 passthrough on macOS
 
+## System camera view on WSI
+
+Enable `PSVR2_CAMERA_STREAMS=1`, `XRT_MACOS_WSI_PASSTHROUGH=1` and
+`XRT_MACOS_SYSTEM_PASSTHROUGH=1` in the Monado service environment and reload
+the service. Double-press the PS VR2 function button within 450 ms to switch
+between the active app and the camera-only view. The app can be launched
+directly if it uses Monado, and it can keep submitting frames while hidden.
+The WSI display host switches to a service-rendered camera view once a fresh
+stereo pair is ready. If camera frames stall, the host restores the app view.
+The service's idle exit policy still applies.
+
+The driver supplies a count of activation gestures. Other camera-equipped
+headsets can implement the same hook with a device-appropriate control. For
+desktop testing with `SIMULATED_DESKTOP=1` and `QWERTY_ENABLE=1`, press P to
+toggle the simulated room.
+
+The 11 December 2026 MoltenVK simulation switched in both directions with a
+service-rendered client and with a hosted client whose process was suspended
+after its first visible frame. Both clients ran the ordinary diagnostic scene
+without submitting a passthrough layer. PS VR2 button timing and Game Mode
+handoff still need a headset run.
+
 The macOS PS VR2 port has an experimental camera-backed implementation of
 `XR_FB_passthrough`.
 

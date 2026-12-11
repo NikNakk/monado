@@ -1,0 +1,79 @@
+// Copyright 2026, Nick Kennedy
+// SPDX-License-Identifier: BSL-1.0
+#version 450
+
+// Farthest-depth 2x2 mip downsampler for O(1) background-only disocclusion fill.
+// Level 0 reads warped color (alpha > 0.5 = covered) + reversed-Z depth buffer.
+// Levels 1..5 read the previous RGBA16F pyramid level (alpha >= 0.0 = valid depth).
+// Each 2x2 reduction keeps ONLY the farthest valid depth group (smallest non-negative
+// reversed-Z) so foreground objects are never pulled into disoccluded holes.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) uniform sampler2D srcColorOrPyr;
+layout(set = 0, binding = 1) uniform sampler2D srcDepth;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D dstPyr;
+
+layout(push_constant) uniform FillDownPush
+{
+	ivec2 srcSize;
+	ivec2 dstSize;
+	int level;
+}
+u;
+
+void
+main()
+{
+	ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+	if (gid.x >= u.dstSize.x || gid.y >= u.dstSize.y) {
+		return;
+	}
+
+	ivec2 base = gid * 2;
+	vec3 colors[4];
+	float depths[4];
+	float farthest = 1e30;
+	int validCount = 0;
+
+	for (int k = 0; k < 4; ++k) {
+		ivec2 p = min(base + ivec2(k & 1, k >> 1), u.srcSize - ivec2(1));
+		vec4 c = texelFetch(srcColorOrPyr, p, 0);
+		float d = -1.0;
+		if (u.level == 0) {
+			if (c.a > 0.5) {
+				d = max(texelFetch(srcDepth, p, 0).r, 0.0);
+			}
+		} else {
+			if (c.a >= 0.0) {
+				d = c.a;
+			}
+		}
+		colors[k] = c.rgb;
+		depths[k] = d;
+		if (d >= 0.0) {
+			farthest = min(farthest, d);
+			validCount++;
+		}
+	}
+
+	if (validCount == 0) {
+		imageStore(dstPyr, gid, vec4(0.0, 0.0, 0.0, -1.0));
+		return;
+	}
+
+	// Keep only samples within 5% of the farthest reversed-Z depth in this 2x2 block.
+	float limit = farthest * 1.05 + 1e-4;
+	vec3 sum = vec3(0.0);
+	float dSum = 0.0;
+	float wSum = 0.0;
+	for (int k = 0; k < 4; ++k) {
+		if (depths[k] >= 0.0 && depths[k] <= limit) {
+			sum += colors[k];
+			dSum += depths[k];
+			wSum += 1.0;
+		}
+	}
+
+	imageStore(dstPyr, gid, vec4(sum / wSum, dSum / wSum));
+}

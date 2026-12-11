@@ -54,6 +54,12 @@ add_library(
 	u_file.c
 	u_file.cpp
 	u_file.h
+	u_play_area.c
+	u_play_area.h
+	u_room_scan_capture.c
+	u_room_scan_capture.h
+	u_sense_cal_control.c
+	u_sense_cal_control.h
 	u_floor_calibration.c
 	u_session_mark.c
 	u_session_mark.h
@@ -309,6 +315,13 @@ target_link_libraries(aux_util_scribble PUBLIC aux-includes aux_util)
 if(XRT_HAVE_OPENCV)
 	target_link_libraries(aux_util_scribble PUBLIC ${OpenCV_LIBRARIES})
 	target_include_directories(aux_util_scribble SYSTEM PRIVATE ${OpenCV_INCLUDE_DIRS})
+endif()
+
+add_library(aux_util_room_scan STATIC u_room_scan_live.cpp u_room_scan_live.h)
+target_link_libraries(aux_util_room_scan PUBLIC aux-includes aux_util)
+if(XRT_HAVE_OPENCV)
+	target_link_libraries(aux_util_room_scan PRIVATE ${OpenCV_LIBRARIES})
+	target_include_directories(aux_util_room_scan SYSTEM PRIVATE ${OpenCV_INCLUDE_DIRS})
 endif()
 
 if(APPLE)

@@ -1328,6 +1328,9 @@ client_connected(struct ipc_server *s, uint32_t client_id, void *data)
 void
 client_disconnected(struct ipc_server *s, uint32_t client_id, void *data)
 {
+#ifdef XRT_OS_OSX
+	ipc_server_play_area_client_disconnected(s, client_id);
+#endif
 	IPC_INFO(s, "Client %u disconnected", client_id);
 }
 

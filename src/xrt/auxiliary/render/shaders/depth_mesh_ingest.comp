@@ -1,0 +1,205 @@
+// Copyright 2026, Nick Kennedy
+// SPDX-License-Identifier: BSL-1.0
+#version 450
+
+// Fused perspective VR depth ingest (16x16 workgroup, 2-texel halo):
+// decodes OpenXR window depth (with optional decimation), computes connectivity
+// with affine planarity rescue, computes shared scalar grid corners and
+// extrapolated torn corners, and writes corners, sides, and inverse depth.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) uniform sampler2D rawDepth;
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D outInvDepth;
+layout(set = 0, binding = 2, rgba32f) uniform writeonly image2D outCorners;
+layout(set = 0, binding = 3, r8ui) uniform writeonly uimage2D outSides;
+
+layout(push_constant) uniform IngestParams
+{
+	vec4 depthRect;   // xy: offset, zw: scale (supports sub-rect and flip_y)
+	vec4 depthRange;  // x: invNear, y: invFar, z: minDepth, w: invDepthRange (1/(max-min))
+	vec4 thresholds;  // x: relTear (0.06), y: planarityTol (0.03), z: maxStep (0.50), w: unused
+	ivec4 dims;       // x: outW, y: outH, z: decimation, w: unused
+}
+u;
+
+const int TW = 16;
+const int TH = 16;
+const int HALO = 2;
+const int SPAN = TW + 2 * HALO; // 20
+
+shared float s_d[SPAN][SPAN];
+shared uint s_cx[TH + 2][TW + 2];
+shared uint s_cy[TH + 2][TW + 2];
+shared float s_grid[TH + 1][TW + 1];
+
+float
+tileDepth(int rx, int ry)
+{
+	return s_d[ry + HALO][rx + HALO];
+}
+
+bool
+tileCX(int rx, int ry)
+{
+	return s_cx[ry + 1][rx + 1] != 0u;
+}
+
+bool
+tileCY(int rx, int ry)
+{
+	return s_cy[ry + 1][rx + 1] != 0u;
+}
+
+float
+decodeTexel(int x, int y)
+{
+	if (x < 0 || y < 0 || x >= u.dims.x || y >= u.dims.y) {
+		return -1.0;
+	}
+	int f = max(u.dims.z, 1);
+	vec2 invRaw = 1.0 / vec2(u.dims.xy * f);
+	float best = -1.0;
+	for (int dy = 0; dy < f; ++dy) {
+		for (int dx = 0; dx < f; ++dx) {
+			vec2 uv = (vec2(x * f + dx, y * f + dy) + 0.5) * invRaw;
+			vec2 suv = u.depthRect.xy + uv * u.depthRect.zw;
+			float raw = textureLod(rawDepth, suv, 0.0).r;
+			if (isnan(raw) || isinf(raw)) {
+				continue;
+			}
+			float t = clamp((raw - u.depthRange.z) * u.depthRange.w, 0.0, 1.0);
+			float id = mix(u.depthRange.x, u.depthRange.y, t);
+			best = max(best, id);
+		}
+	}
+	return best;
+}
+
+bool
+surfacesConnected(float a, float b, float aPrev, float bNext)
+{
+	if (a < 0.0 || b < 0.0) {
+		return false;
+	}
+	float m = max(a, b);
+	if (m < 1e-6) {
+		return true;
+	}
+	float rel = abs(a - b) / m;
+	if (rel <= u.thresholds.x) {
+		return true;
+	}
+	if (rel > u.thresholds.z) {
+		return false;
+	}
+	if (aPrev < 0.0 || bNext < 0.0) {
+		return false;
+	}
+	float predB = 2.0 * a - aPrev;
+	float predA = 2.0 * b - bNext;
+	return abs(predB - b) <= u.thresholds.y * m && abs(predA - a) <= u.thresholds.y * m;
+}
+
+float
+extrapolatedCorner(int i, int j, int sx, int sy)
+{
+	float a = tileDepth(i, j);
+	bool cH = sx > 0 ? tileCX(i, j) : tileCX(i - 1, j);
+	bool cV = sy > 0 ? tileCY(i, j) : tileCY(i, j - 1);
+	float gx = 0.0;
+	float gy = 0.0;
+	if (cH) {
+		gx = tileDepth(i + sx, j) - a;
+	} else {
+		bool opp = sx > 0 ? tileCX(i - 1, j) : tileCX(i, j);
+		if (opp) {
+			gx = a - tileDepth(i - sx, j);
+		}
+	}
+	if (cV) {
+		gy = tileDepth(i, j + sy) - a;
+	} else {
+		bool opp = sy > 0 ? tileCY(i, j - 1) : tileCY(i, j);
+		if (opp) {
+			gy = a - tileDepth(i, j - sy);
+		}
+	}
+	return max(a + 0.5 * gx + 0.5 * gy, 0.0);
+}
+
+void
+main()
+{
+	int ox = int(gl_WorkGroupID.x) * TW;
+	int oy = int(gl_WorkGroupID.y) * TH;
+	uint li = gl_LocalInvocationIndex;
+
+	for (uint k = li; k < uint(SPAN * SPAN); k += uint(TW * TH)) {
+		int rx = int(k % uint(SPAN)) - HALO;
+		int ry = int(k / uint(SPAN)) - HALO;
+		s_d[ry + HALO][rx + HALO] = decodeTexel(ox + rx, oy + ry);
+	}
+	barrier();
+
+	for (uint k = li; k < uint((TW + 2) * (TH + 2)); k += uint(TW * TH)) {
+		int rx = int(k % uint(TW + 2)) - 1;
+		int ry = int(k / uint(TW + 2)) - 1;
+		int X = ox + rx;
+		int Y = oy + ry;
+		bool inside = X >= 0 && Y >= 0 && X < u.dims.x && Y < u.dims.y;
+		float a = tileDepth(rx, ry);
+		bool bx = inside && (X != u.dims.x - 1) &&
+		          surfacesConnected(a, tileDepth(rx + 1, ry), tileDepth(rx - 1, ry), tileDepth(rx + 2, ry));
+		bool by = inside && (Y < u.dims.y - 1) &&
+		          surfacesConnected(a, tileDepth(rx, ry + 1), tileDepth(rx, ry - 1), tileDepth(rx, ry + 2));
+		s_cx[ry + 1][rx + 1] = bx ? 1u : 0u;
+		s_cy[ry + 1][rx + 1] = by ? 1u : 0u;
+	}
+	barrier();
+
+	for (uint k = li; k < uint((TW + 1) * (TH + 1)); k += uint(TW * TH)) {
+		int x = int(k % uint(TW + 1));
+		int y = int(k / uint(TW + 1));
+		if (!tileCX(x - 1, y - 1) || !tileCX(x - 1, y) || !tileCY(x - 1, y - 1) || !tileCY(x, y - 1)) {
+			s_grid[y][x] = -1.0;
+		} else {
+			s_grid[y][x] =
+			    0.25 * (tileDepth(x - 1, y - 1) + tileDepth(x, y - 1) + tileDepth(x - 1, y) + tileDepth(x, y));
+		}
+	}
+	barrier();
+
+	int i = int(gl_LocalInvocationID.x);
+	int j = int(gl_LocalInvocationID.y);
+	int X = ox + i;
+	int Y = oy + j;
+	if (X >= u.dims.x || Y >= u.dims.y) {
+		return;
+	}
+
+	float a = tileDepth(i, j);
+	vec4 cd = vec4(-1.0);
+	uint sd = 0u;
+	if (a >= 0.0) {
+		cd = vec4(s_grid[j][i], s_grid[j][i + 1], s_grid[j + 1][i], s_grid[j + 1][i + 1]);
+		if (cd.x < 0.0) {
+			cd.x = extrapolatedCorner(i, j, -1, -1);
+		}
+		if (cd.y < 0.0) {
+			cd.y = extrapolatedCorner(i, j, 1, -1);
+		}
+		if (cd.z < 0.0) {
+			cd.z = extrapolatedCorner(i, j, -1, 1);
+		}
+		if (cd.w < 0.0) {
+			cd.w = extrapolatedCorner(i, j, 1, 1);
+		}
+		sd = (tileCX(i - 1, j) ? 1u : 0u) | (tileCX(i, j) ? 2u : 0u) | (tileCY(i, j - 1) ? 4u : 0u) |
+		     (tileCY(i, j) ? 8u : 0u);
+	}
+
+	imageStore(outInvDepth, ivec2(X, Y), vec4(a, 0.0, 0.0, 0.0));
+	imageStore(outCorners, ivec2(X, Y), cd);
+	imageStore(outSides, ivec2(X, Y), uvec4(sd, 0u, 0u, 0u));
+}

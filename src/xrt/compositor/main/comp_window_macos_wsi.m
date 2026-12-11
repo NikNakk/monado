@@ -29,6 +29,9 @@
 #include "main/comp_present_wait_delay.h"
 #include "util/u_debug.h"
 #include "util/u_misc.h"
+#include "util/u_play_area.h"
+#include "math/m_api.h"
+#include "math/m_vec3.h"
 #include "util/u_pacing.h"
 #include "util/u_timing_trace.h"
 #include "util/u_time.h"
@@ -40,6 +43,8 @@ DEBUG_GET_ONCE_NUM_OPTION(macos_generic_refresh, "XRT_MACOS_REFRESH_RATE_HZ", 0)
 DEBUG_GET_ONCE_NUM_OPTION(macos_wsi_image_count, "XRT_COMPOSITOR_PREFERRED_IMAGE_COUNT", 3)
 
 DEBUG_GET_ONCE_BOOL_OPTION(macos_wsi_passthrough, "XRT_MACOS_WSI_PASSTHROUGH", false)
+DEBUG_GET_ONCE_BOOL_OPTION(macos_system_passthrough, "XRT_MACOS_SYSTEM_PASSTHROUGH", false)
+DEBUG_GET_ONCE_BOOL_OPTION(macos_play_area, "XRT_MACOS_PLAY_AREA", false)
 
 /*
  * Opt-in: when frames keep reaching the display a refresh later than usual,
@@ -85,6 +90,17 @@ struct comp_window_macos_wsi
 	atomic_bool mode_dirty;
 	bool reconfig_cb_registered;
 	bool passthrough_warning;
+	bool system_view_session_active;
+	bool button_view_requested;
+	bool play_area_enabled;
+	bool play_area_had_tracking;
+	bool play_area_drawn;
+	int64_t play_area_last_tracking_ns;
+	int64_t play_area_last_draw_ns;
+	struct xrt_vec3 play_area_last_position;
+	bool system_view_requested;
+	bool system_view_visible;
+	uint64_t system_view_toggle_count;
 	float physical_rate_hz;
 	int64_t last_mode_poll_ns;
 	struct comp_macos_frontend_info frontend_info;
@@ -676,6 +692,11 @@ create_images(struct comp_target *ct, const struct comp_target_create_images_inf
 	struct comp_window_macos_wsi *w = from_target(ct);
 	struct comp_target_create_images_info fifo = *info;
 	ct->passthrough_unsupported = true;
+	ct->passthrough_requires_graphics_alpha = false;
+	if (w->system_view_requested) {
+		comp_macos_frontend_set_system_view(w->frontend, COMP_MACOS_SYSTEM_VIEW_PREPARING);
+		w->system_view_visible = false;
+	}
 	if (!comp_vulkan_passthrough_destroy(&w->passthrough)) {
 		w->display_lost = true;
 		return;
@@ -683,11 +704,11 @@ create_images(struct comp_target *ct, const struct comp_target_create_images_inf
 	if (!destroy_output(w)) {
 		return;
 	}
-	bool private_output = ct->c->settings.use_compute;
+	bool camera_enabled = debug_get_bool_option_macos_wsi_passthrough();
+	bool private_output = ct->c->settings.use_compute || camera_enabled;
 	if (private_output) {
-		// Compute shaders write private images, never Metal drawables. A
-		// full-screen fragment pass (plain or camera blend) then renders each
-		// drawable, which is only ever a render target, as with graphics.
+		// Keep shader writes and the camera's application texture off the
+		// Metal drawable. The final fragment pass writes the drawable.
 		fifo.image_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 	}
 	fifo.present_mode = VK_PRESENT_MODE_FIFO_KHR;
@@ -715,7 +736,7 @@ create_images(struct comp_target *ct, const struct comp_target_create_images_inf
 		struct comp_target_image *images = U_TYPED_ARRAY_CALLOC(struct comp_target_image, ct->image_count);
 		if (w->output == NULL || images == NULL) {
 			free(images);
-			COMP_ERROR(ct->c, "Could not create private WSI compute output");
+			COMP_ERROR(ct->c, "Could not create private WSI output");
 			w->display_lost = true;
 			return;
 		}
@@ -727,10 +748,12 @@ create_images(struct comp_target *ct, const struct comp_target_create_images_inf
 		for (uint32_t i = 0; i < ct->image_count; i++) {
 			images[i].handle = render_output_image(w->output, i);
 			images[i].view = render_output_view(w->output, i);
-			images[i].storage_view = images[i].view;
+			if (ct->c->settings.use_compute) {
+				images[i].storage_view = images[i].view;
+			}
 		}
-		COMP_INFO(ct->c, "WSI compute output: %u private images, fragment pass to presentation images",
-		          ct->image_count);
+		COMP_INFO(ct->c, "WSI %s output: %u private images, fragment pass to presentation images",
+		          ct->c->settings.use_compute ? "compute" : "graphics", ct->image_count);
 	}
 	if (w->display_link != NULL && !comp_macos_display_link_running(w->display_link)) {
 		if (!comp_macos_display_link_start(w->display_link)) {
@@ -738,24 +761,18 @@ create_images(struct comp_target *ct, const struct comp_target_create_images_inf
 			return;
 		}
 	}
-	ct->passthrough_unsupported = true;
-	if (debug_get_bool_option_macos_wsi_passthrough() && !ct->c->settings.use_compute) {
-		// Graphics writes opaque alpha, so the bridge cannot reveal the camera.
-		// Keep create_passthrough returning unsupported rather than hiding it behind the app.
-		COMP_WARN(ct->c,
-		          "WSI passthrough requires the compute compositor; passthrough is unsupported with "
-		          "XRT_COMPOSITOR_COMPUTE=0");
-	} else if (debug_get_bool_option_macos_wsi_passthrough()) {
+	if (camera_enabled) {
 		VkImageView destinations[XRT_MAX_SWAPCHAIN_IMAGES];
-		for (uint32_t i = 0; w->swapchain_images != NULL && i < ct->image_count; i++) {
+		for (uint32_t i = 0; i < ct->image_count; i++) {
 			destinations[i] = w->swapchain_images[i].view;
 		}
-		// The camera pass reads the private compute output and renders the drawable.
-		w->passthrough = w->swapchain_images == NULL
-		                     ? NULL
-		                     : comp_vulkan_passthrough_create(ct, queue, w->hosted_client == NULL, destinations,
-		                                                      VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+		w->passthrough = comp_vulkan_passthrough_create(ct, queue, w->hosted_client == NULL, destinations,
+		                                                VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 		ct->passthrough_unsupported = w->passthrough == NULL;
+		ct->passthrough_requires_graphics_alpha = w->passthrough != NULL && !ct->c->settings.use_compute;
+		if (w->play_area_enabled && w->passthrough != NULL) {
+			u_play_area_enable();
+		}
 		if (w->passthrough == NULL) {
 			COMP_ERROR(ct->c, "Could not initialize Vulkan camera composition");
 		}
@@ -799,6 +816,100 @@ create_images(struct comp_target *ct, const struct comp_target_create_images_inf
 	          [layer.contentsGravity UTF8String], layer.bounds.size.width, layer.bounds.size.height,
 	          layer.drawableSize.width, layer.drawableSize.height, layer.hidden, layer.opacity,
 	          (unsigned long)layer.sublayers.count, layer.superlayer != nil);
+}
+
+static bool
+poll_play_area(struct comp_window_macos_wsi *w)
+{
+	if (!w->play_area_enabled || !u_play_area_enabled()) {
+		return false;
+	}
+	struct u_play_area_view view;
+	u_play_area_snapshot(&view);
+	if (!view.editing && !view.confirmed && !view.scan_session_active) {
+		w->play_area_had_tracking = false;
+		goto hide;
+	}
+	struct xrt_device *head = w->base.base.c->xdev;
+	struct xrt_space_relation pose = XRT_SPACE_RELATION_ZERO;
+	struct xrt_pose eye_poses[2];
+	struct xrt_fov unused[2];
+	const struct xrt_vec3 eye_relation = {0.063f, 0, 0};
+	const enum xrt_space_relation_flags tracked =
+	    XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT |
+	    XRT_SPACE_RELATION_POSITION_TRACKED_BIT | XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT;
+	const int64_t now = os_monotonic_get_ns();
+	const bool valid = xrt_device_get_view_poses(head, &eye_relation, now, XRT_VIEW_TYPE_STEREO, 2, &pose, unused,
+	                                             eye_poses) == XRT_SUCCESS &&
+	                   (pose.relation_flags & tracked) == tracked;
+	const bool discontinuity = w->play_area_had_tracking &&
+	                           now - w->play_area_last_tracking_ns < 100 * U_TIME_1MS_IN_NS &&
+	                           m_vec3_len(m_vec3_sub(pose.pose.position, w->play_area_last_position)) > 0.75f;
+	if (!valid || discontinuity || w->display_lost) {
+		if (w->play_area_had_tracking || view.confirmed || w->display_lost) {
+			u_play_area_invalidate();
+			view.editing = false;
+		}
+		goto hide;
+	}
+	w->play_area_had_tracking = true;
+	w->play_area_last_tracking_ns = now;
+	w->play_area_last_position = pose.pose.position;
+	if ((!view.editing && !view.confirmed) || (view.editing && !w->system_view_visible) ||
+	    (!view.editing && u_play_area_distance(&view.polygon, (struct xrt_vec2){pose.pose.position.x,
+	                                                                            pose.pose.position.z}) > 0.5f)) {
+		goto hide;
+	}
+	// Core Animation handles the independent warning at the same rate for
+	// service and hosted apps. Don't put this work on every game frame.
+	if (w->play_area_drawn && now - w->play_area_last_draw_ns < 25 * U_TIME_1MS_IN_NS) {
+		return view.editing;
+	}
+	w->play_area_last_draw_ns = now;
+	for (uint32_t eye = 0; eye < 2; eye++) {
+		struct xrt_pose resolved;
+		math_pose_transform(&pose.pose, &eye_poses[eye], &resolved);
+		eye_poses[eye] = resolved;
+	}
+	comp_macos_frontend_draw_play_area(w->frontend, &view, eye_poses, head->hmd->distortion.fov);
+	w->play_area_drawn = true;
+	return view.editing;
+
+hide:
+	if (w->play_area_drawn) {
+		comp_macos_frontend_draw_play_area(w->frontend, NULL, NULL, NULL);
+		w->play_area_drawn = false;
+	}
+	return view.editing;
+}
+
+static bool
+poll_system_view(struct comp_target *ct, bool has_active_sessions)
+{
+	struct comp_window_macos_wsi *w = from_target(ct);
+	struct xrt_device *head = ct->c->xdev;
+	const bool active = w->passthrough != NULL && !w->display_lost &&
+	                    (has_active_sessions || comp_macos_frontend_has_active_host(w->frontend));
+	if (debug_get_bool_option_macos_system_passthrough() && head->get_system_passthrough_toggle_count != NULL) {
+		const uint64_t count = head->get_system_passthrough_toggle_count(head);
+		if (!active || !w->system_view_session_active) {
+			w->button_view_requested = false;
+		} else if ((count - w->system_view_toggle_count) % 2 != 0) {
+			w->button_view_requested = !w->button_view_requested;
+		}
+		w->system_view_toggle_count = count;
+	}
+	w->system_view_session_active = active;
+	const bool editing = poll_play_area(w);
+	const bool requested = w->passthrough != NULL && !w->display_lost && (w->button_view_requested || editing);
+
+	if (requested != w->system_view_requested) {
+		w->system_view_requested = requested;
+		w->system_view_visible = false;
+		comp_macos_frontend_set_system_view(w->frontend, requested ? COMP_MACOS_SYSTEM_VIEW_PREPARING
+		                                                           : COMP_MACOS_SYSTEM_VIEW_OFF);
+	}
+	return requested;
 }
 
 static VkResult
@@ -916,7 +1027,8 @@ present(struct comp_target *ct,
 	}
 	VkResult composed = VK_SUCCESS;
 	bool camera_presented = false;
-	if (ct->c->passthrough_active) {
+	const bool system_view = w->system_view_requested && w->passthrough != NULL;
+	if (system_view || ct->c->passthrough_active) {
 		bool present_ready = true;
 		if (w->passthrough == NULL) {
 			if (!w->passthrough_warning) {
@@ -927,18 +1039,27 @@ present(struct comp_target *ct,
 			}
 		} else {
 			composed = comp_vulkan_passthrough_compose(
-			    w->passthrough, index, ct->c->passthrough_has_application_layers, &present_ready);
+			    w->passthrough, index, !system_view && ct->c->passthrough_has_application_layers,
+			    system_view, &present_ready);
 			camera_presented = composed == VK_SUCCESS;
 		}
 		if (!present_ready) {
 			// Do not acquire more images with uncertain layout/semaphore state.
 			// Swapchain destruction on target teardown releases the acquired image.
 			w->display_lost = true;
+			if (system_view) {
+				comp_macos_frontend_set_system_view(w->frontend, COMP_MACOS_SYSTEM_VIEW_OFF);
+				w->system_view_visible = false;
+			}
 			return composed;
 		}
 	}
+	if (system_view && !camera_presented && w->system_view_visible) {
+		comp_macos_frontend_set_system_view(w->frontend, COMP_MACOS_SYSTEM_VIEW_PREPARING);
+		w->system_view_visible = false;
+	}
 	// The camera pass already rendered the drawable; otherwise (no passthrough,
-	// or no fresh camera frame) render the private compute output into it.
+	// or no fresh camera frame) render the private output into it.
 	if (w->output != NULL && !camera_presented) {
 		VkResult rendered = render_output_present(w->output, index, ct->semaphores.render_complete);
 		if (rendered != VK_SUCCESS) {
@@ -947,9 +1068,16 @@ present(struct comp_target *ct,
 			return rendered;
 		}
 	}
+	bool show_system_view =
+	    system_view && camera_presented && !w->system_view_visible &&
+	    comp_vulkan_passthrough_wait(w->passthrough, index, 16 * U_TIME_1MS_IN_NS) == VK_SUCCESS;
 	uint64_t begin = os_monotonic_get_ns();
 	VkResult ret = w->ops.present(ct, queue, index, value, desired, slop);
 	uint64_t end = os_monotonic_get_ns();
+	if (show_system_view && (ret == VK_SUCCESS || ret == VK_SUBOPTIMAL_KHR)) {
+		comp_macos_frontend_set_system_view(w->frontend, COMP_MACOS_SYSTEM_VIEW_VISIBLE);
+		w->system_view_visible = true;
+	}
 	if (ret == VK_SUCCESS && composed != VK_SUCCESS && composed != VK_NOT_READY) {
 		COMP_ERROR(ct->c, "WSI passthrough failed (%d); acquired image presented after restoration", composed);
 		ret = composed;
@@ -1046,6 +1174,12 @@ comp_window_macos_wsi_create_hosted(struct comp_compositor *c,
 	ct->get_current_refresh_rate = get_rate;
 	ct->request_refresh_rate = request_rate;
 	ct->passthrough_unsupported = true;
+	const bool owns_camera_view = w->hosted_client == NULL && debug_get_bool_option_macos_wsi_passthrough();
+	w->play_area_enabled = owns_camera_view && debug_get_bool_option_macos_play_area();
+	if (w->play_area_enabled || (owns_camera_view && debug_get_bool_option_macos_system_passthrough() &&
+	                             c->xdev->get_system_passthrough_toggle_count != NULL)) {
+		ct->poll_system_view = poll_system_view;
+	}
 	w->base.on_present_feedback = trace_feedback;
 	w->feedback = open_trace("wsi",
 	                         "event,frame_id,event_ns,desired_present_ns,actual_present_ns,begin_ns,end_ns,credit_"

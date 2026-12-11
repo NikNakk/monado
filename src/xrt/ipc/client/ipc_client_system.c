@@ -156,9 +156,17 @@ local_comp_destroyed(void *ctx)
 	ils->xcn = NULL;
 }
 
+static xrt_result_t
+local_comp_get_reference_bounds(void *ctx, enum xrt_reference_space_type type, struct xrt_vec2 *bounds)
+{
+	struct ipc_client_local_session *ils = ctx;
+	return ipc_call_compositor_get_reference_bounds_rect(ils->ipc_c, type, bounds);
+}
+
 static const struct comp_multi_lifecycle_callbacks local_lifecycle_callbacks = {
     .set_active = local_comp_set_active,
     .destroyed = local_comp_destroyed,
+    .get_reference_bounds = local_comp_get_reference_bounds,
 };
 
 //! Apply the service's decision on whether this application is visible and focused.

@@ -28,6 +28,17 @@
 #include "util/u_trace_marker.h"
 #include "util/u_timing_trace.h"
 
+#include "math/m_api.h"
+#include "util/u_play_area.h"
+#include "util/u_room_scan_live.h"
+#ifdef XRT_IPC_PSVR2_TRACKING_SHARE
+#include "../../drivers/psvr2/psvr2_eye_fit.h"
+#endif
+#ifdef XRT_OS_OSX
+#include <pthread.h>
+#endif
+#include "util/u_sense_cal_control.h"
+
 #include "server/ipc_server.h"
 #include "server/ipc_server_handle_helpers.h"
 #include "server/ipc_server_objects.h"
@@ -1727,6 +1738,359 @@ ipc_handle_compositor_set_thread_hint(volatile struct ipc_client_state *ics,
 	return xrt_comp_set_thread_hint(ics->xc, hint, thread_id);
 }
 
+#ifdef XRT_OS_OSX
+static bool
+play_area_tracked_pose(struct xrt_device *device, enum xrt_input_name input, struct xrt_pose *out)
+{
+	struct xrt_space_relation relation = XRT_SPACE_RELATION_ZERO;
+	const enum xrt_space_relation_flags required =
+	    XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT |
+	    XRT_SPACE_RELATION_POSITION_TRACKED_BIT | XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT;
+	if (device == NULL ||
+	    xrt_device_get_tracked_pose(device, input, os_monotonic_get_ns(), &relation) != XRT_SUCCESS ||
+	    (relation.relation_flags & required) != required) {
+		return false;
+	}
+	*out = relation.pose;
+	return true;
+}
+
+static bool
+play_area_controller_pose(struct ipc_server *s,
+                          struct xrt_device *head,
+                          enum xrt_input_name input,
+                          struct xrt_pose *out)
+{
+	struct xrt_system_roles roles = XRT_SYSTEM_ROLES_INIT;
+	if (xrt_system_devices_get_roles(s->xsysd, &roles) != XRT_SUCCESS || roles.right < 0 ||
+	    (uint32_t)roles.right >= s->xsysd->static_xdev_count) {
+		return false;
+	}
+	struct xrt_device *right = s->xsysd->static_xdevs[roles.right];
+	struct xrt_pose pose;
+	if (!play_area_tracked_pose(right, input, &pose) &&
+	    (input != XRT_INPUT_PSSENSE_AIM_POSE ||
+	     !play_area_tracked_pose(right, XRT_INPUT_GENERIC_AIM_POSE, &pose))) {
+		return false;
+	}
+	struct xrt_pose root_from_right, root_from_head, head_from_root, root_pose;
+	if (xrt_space_overseer_get_tracking_origin_offset(s->xso, right->tracking_origin, &root_from_right) !=
+	        XRT_SUCCESS ||
+	    xrt_space_overseer_get_tracking_origin_offset(s->xso, head->tracking_origin, &root_from_head) !=
+	        XRT_SUCCESS) {
+		return false;
+	}
+	math_pose_invert(&root_from_head, &head_from_root);
+	math_pose_transform(&root_from_right, &pose, &root_pose);
+	math_pose_transform(&head_from_root, &root_pose, out);
+	return true;
+}
+
+static bool
+play_area_point(struct ipc_server *s, struct xrt_device *head, bool use_head, float floor_y, struct xrt_vec3 *out)
+{
+	struct xrt_pose aim;
+	const bool tracked = use_head ? play_area_tracked_pose(head, XRT_INPUT_GENERIC_HEAD_POSE, &aim)
+	                              : play_area_controller_pose(s, head, XRT_INPUT_PSSENSE_AIM_POSE, &aim);
+	if (!tracked) {
+		return false;
+	}
+
+	const struct xrt_vec3 forward = {0, 0, -1};
+	struct xrt_vec3 direction;
+	math_quat_rotate_vec3(&aim.orientation, &forward, &direction);
+	const float t = direction.y < -0.1f ? (floor_y - aim.position.y) / direction.y : -1;
+	if (!(t > 0 && t < 8)) {
+		return false;
+	}
+	*out = (struct xrt_vec3){aim.position.x + t * direction.x, floor_y, aim.position.z + t * direction.z};
+	return true;
+}
+
+void
+ipc_server_play_area_update_pointer(struct ipc_server *s, float floor_y)
+{
+	struct xrt_device *head = s->xsysd->static_roles.head;
+	struct xrt_vec3 point;
+	const bool valid = head != NULL && play_area_point(s, head, false, floor_y, &point);
+	u_play_area_set_pointer(valid ? &point : NULL);
+}
+
+static void
+play_area_apply_floor_to_stage(struct ipc_server *s, struct xrt_device *head, float floor_y)
+{
+	if (s->xso == NULL || head == NULL || !isfinite(floor_y)) {
+		return;
+	}
+	struct xrt_pose root_from_head, head_from_root, stage;
+	if (xrt_space_overseer_get_reference_space_offset(s->xso, XRT_SPACE_REFERENCE_TYPE_STAGE, &stage) !=
+	        XRT_SUCCESS ||
+	    xrt_space_overseer_get_tracking_origin_offset(s->xso, head->tracking_origin, &root_from_head) !=
+	        XRT_SUCCESS) {
+		return;
+	}
+	math_pose_invert(&root_from_head, &head_from_root);
+	struct xrt_vec3 stage_in_head;
+	math_pose_transform_point(&head_from_root, &stage.position, &stage_in_head);
+	if (fabsf(stage_in_head.y - floor_y) <= 0.005f) {
+		return;
+	}
+	stage_in_head.y = floor_y;
+	math_pose_transform_point(&root_from_head, &stage_in_head, &stage.position);
+	(void)xrt_space_overseer_set_reference_space_offset(s->xso, XRT_SPACE_REFERENCE_TYPE_STAGE, &stage);
+}
+
+xrt_result_t
+ipc_server_play_area_edit(struct ipc_server *s, uint32_t action)
+{
+	if (!u_play_area_enabled() || s->xsysd == NULL || s->xsysd->static_roles.head == NULL) {
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+	}
+	struct xrt_device *head = s->xsysd->static_roles.head;
+	struct xrt_vec3 value = {0};
+	if (action == U_PLAY_AREA_BEGIN || action == U_PLAY_AREA_BEGIN_SCAN || action == U_PLAY_AREA_REVIEW ||
+	    action == U_PLAY_AREA_REVIEW_SCAN) {
+		struct xrt_pose tracked_head;
+		if (!play_area_tracked_pose(head, XRT_INPUT_GENERIC_HEAD_POSE, &tracked_head)) {
+			return XRT_TIMEOUT;
+		}
+		if (action == U_PLAY_AREA_BEGIN_SCAN) {
+			if (!u_room_scan_live_available()) {
+				return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+			}
+			value.y = tracked_head.position.y - 1.6f;
+		} else if (action == U_PLAY_AREA_BEGIN) {
+			bool have_calibrated_floor = false;
+			struct xrt_pose root_from_head, head_from_root, stage;
+			if (xrt_space_overseer_get_reference_space_offset(s->xso, XRT_SPACE_REFERENCE_TYPE_STAGE,
+			                                                  &stage) == XRT_SUCCESS &&
+			    xrt_space_overseer_get_tracking_origin_offset(s->xso, head->tracking_origin,
+			                                                  &root_from_head) == XRT_SUCCESS) {
+				math_pose_invert(&root_from_head, &head_from_root);
+				math_pose_transform_point(&head_from_root, &stage.position, &value);
+				const float eye_h = tracked_head.position.y - value.y;
+				have_calibrated_floor = (eye_h >= 0.4f && eye_h <= 2.6f);
+			}
+			// The user can measure the floor with the controller if STAGE is unavailable.
+			if (!have_calibrated_floor) {
+				action = U_PLAY_AREA_BEGIN_SCAN;
+				value.y = tracked_head.position.y - 1.6f;
+			}
+		}
+	} else if (action == U_PLAY_AREA_SET_FLOOR_FROM_CONTROLLER) {
+		struct xrt_pose grip, tracked_head;
+		if (!play_area_controller_pose(s, head, XRT_INPUT_PSSENSE_GRIP_POSE, &grip) ||
+		    !play_area_tracked_pose(head, XRT_INPUT_GENERIC_HEAD_POSE, &tracked_head)) {
+			return XRT_ERROR_INVALID_ARGUMENT;
+		}
+		value.y = grip.position.y - U_PLAY_AREA_CONTROLLER_GRIP_HEIGHT_M;
+		const float height = tracked_head.position.y - value.y;
+		if (!isfinite(height) || height < 0.4f || height > 2.6f) {
+			return XRT_ERROR_INVALID_ARGUMENT;
+		}
+	} else if (action == U_PLAY_AREA_ADD || action == U_PLAY_AREA_ADD_HEAD) {
+		struct u_play_area_view view;
+		u_play_area_snapshot(&view);
+		if (!view.editing ||
+		    !play_area_point(s, head, action == U_PLAY_AREA_ADD_HEAD, view.polygon.floor_y, &value)) {
+			return XRT_ERROR_INVALID_ARGUMENT;
+		}
+		action = U_PLAY_AREA_ADD;
+	} else if (action == U_PLAY_AREA_CONFIRM) {
+		struct xrt_pose head_pose;
+		if (!play_area_tracked_pose(head, XRT_INPUT_GENERIC_HEAD_POSE, &head_pose)) {
+			return XRT_ERROR_INVALID_ARGUMENT;
+		}
+	}
+	if (!u_play_area_update((enum u_play_area_action)action, value)) {
+		return XRT_ERROR_INVALID_ARGUMENT;
+	}
+	if (action == U_PLAY_AREA_CONFIRM) {
+		struct u_play_area_view view;
+		u_play_area_snapshot(&view);
+		if (view.confirmed) {
+			play_area_apply_floor_to_stage(s, head, view.polygon.floor_y);
+		}
+	}
+	return XRT_SUCCESS;
+}
+// Long-running setup commands own the editor and live worker until their IPC
+// connection closes. Scripted one-shot editor commands retain their existing API.
+static pthread_mutex_t play_area_client_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t play_area_client;
+static bool play_area_client_scanning;
+
+static void
+release_play_area_client(struct ipc_server *s)
+{
+	(void)ipc_server_play_area_edit(s, U_PLAY_AREA_CANCEL);
+	if (play_area_client_scanning) {
+		(void)u_room_scan_live_control_active(U_ROOM_SCAN_STOP, NULL, NULL);
+	}
+	play_area_client = 0;
+	play_area_client_scanning = false;
+}
+
+void
+ipc_server_play_area_client_disconnected(struct ipc_server *s, uint32_t client_id)
+{
+	pthread_mutex_lock(&play_area_client_lock);
+	if (client_id != 0 && play_area_client == client_id) {
+		release_play_area_client(s);
+	}
+	pthread_mutex_unlock(&play_area_client_lock);
+}
+
+static xrt_result_t
+interactive_play_area_edit(struct ipc_server *s, uint32_t client_id, uint32_t action, struct u_play_area_view *view)
+{
+	xrt_result_t ret = XRT_ERROR_INVALID_ARGUMENT;
+	pthread_mutex_lock(&play_area_client_lock);
+	if (action == U_PLAY_AREA_SETUP_STATUS || action == U_PLAY_AREA_SETUP_CANCEL) {
+		if (play_area_client == client_id) {
+			if (action == U_PLAY_AREA_SETUP_CANCEL) {
+				release_play_area_client(s);
+			}
+			ret = XRT_SUCCESS;
+		}
+	} else if (play_area_client == 0) {
+		const bool scan = action == U_PLAY_AREA_SETUP_ROOM_SCAN;
+		const uint32_t edit_action = scan                                      ? U_PLAY_AREA_BEGIN_SCAN
+		                             : action == U_PLAY_AREA_SETUP_REVIEW      ? U_PLAY_AREA_REVIEW
+		                             : action == U_PLAY_AREA_SETUP_REVIEW_SCAN ? U_PLAY_AREA_REVIEW_SCAN
+		                                                                       : U_PLAY_AREA_BEGIN;
+		ret = ipc_server_play_area_edit(s, edit_action);
+		if (ret == XRT_SUCCESS) {
+			play_area_client = client_id;
+			play_area_client_scanning = scan;
+			if (scan) {
+				(void)u_room_scan_live_control_active(U_ROOM_SCAN_STOP, NULL, NULL);
+				if (!u_room_scan_live_control_active(U_ROOM_SCAN_START, NULL, NULL)) {
+					release_play_area_client(s);
+					ret = XRT_ERROR_FEATURE_NOT_SUPPORTED;
+				}
+			}
+		}
+	}
+	u_play_area_snapshot(view);
+	pthread_mutex_unlock(&play_area_client_lock);
+	return ret;
+}
+
+#endif
+
+xrt_result_t
+ipc_handle_system_play_area_edit(
+    volatile struct ipc_client_state *ics, uint32_t action, uint32_t *points, bool *editing, bool *confirmed)
+{
+#ifdef XRT_OS_OSX
+	struct u_play_area_view view;
+	const bool interactive = action >= U_PLAY_AREA_SETUP_BEGIN && action <= U_PLAY_AREA_SETUP_CANCEL;
+	xrt_result_t ret;
+	if (interactive) {
+		ret = interactive_play_area_edit(ics->server, ics->client_state.id, action, &view);
+	} else {
+		pthread_mutex_lock(&play_area_client_lock);
+		const bool opens_editor = action == U_PLAY_AREA_BEGIN || action == U_PLAY_AREA_BEGIN_SCAN ||
+		                          action == U_PLAY_AREA_REVIEW || action == U_PLAY_AREA_REVIEW_SCAN;
+		ret = opens_editor && play_area_client != 0 ? XRT_ERROR_INVALID_ARGUMENT
+		                                            : ipc_server_play_area_edit(ics->server, action);
+		u_play_area_snapshot(&view);
+		pthread_mutex_unlock(&play_area_client_lock);
+	}
+	*points = view.polygon.count;
+	*editing = view.editing;
+	*confirmed = interactive ? view.edit_result == U_PLAY_AREA_EDIT_SAVED : view.confirmed;
+	if (action == U_PLAY_AREA_SETUP_STATUS && ret == XRT_SUCCESS &&
+	    view.edit_result == U_PLAY_AREA_EDIT_TRACKING_LOST) {
+		return XRT_ERROR_DEVICE_CREATION_FAILED;
+	}
+	return ret;
+#else
+	(void)ics;
+	(void)action;
+	(void)points;
+	(void)editing;
+	(void)confirmed;
+	return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+#endif
+}
+
+xrt_result_t
+ipc_handle_system_room_scan_control(volatile struct ipc_client_state *ics,
+                                    uint32_t action,
+                                    bool *active,
+                                    uint32_t *keyframes_fused,
+                                    uint32_t *triangle_count,
+                                    bool *has_floor_y,
+                                    float *floor_y,
+                                    bool *candidate_ready)
+{
+#ifdef XRT_OS_OSX
+	struct u_room_scan_live_status status = {0};
+	struct u_play_area_polygon candidate = {0};
+	pthread_mutex_lock(&play_area_client_lock);
+	const bool editor_status =
+	    action == U_ROOM_SCAN_SETUP_STATUS && play_area_client == ics->client_state.id && play_area_client_scanning;
+	const bool available = editor_status || action == U_ROOM_SCAN_STATUS ||
+	                       (play_area_client == 0 && action <= U_ROOM_SCAN_STAGE_CANDIDATE);
+	const uint32_t scan_action = editor_status ? U_ROOM_SCAN_STATUS : action;
+	bool ok =
+	    available && u_room_scan_live_control_active((enum u_room_scan_control_action)scan_action, &status,
+	                                                 action == U_ROOM_SCAN_STAGE_CANDIDATE ? &candidate : NULL);
+	if (ok && action == U_ROOM_SCAN_STAGE_CANDIDATE) {
+		ok = u_play_area_stage_polygon(&candidate);
+	}
+	if (ok && editor_status) {
+		struct u_play_area_view view;
+		u_play_area_snapshot(&view);
+		status.has_floor_y = view.floor_ready;
+		status.floor_y = view.floor_ready ? view.polygon.floor_y : 0.0f;
+		status.candidate_ready = view.live_candidate;
+	}
+	pthread_mutex_unlock(&play_area_client_lock);
+	*active = status.active;
+	*keyframes_fused = status.keyframes_fused;
+	*triangle_count = status.triangle_count;
+	*has_floor_y = status.has_floor_y;
+	*floor_y = status.floor_y;
+	*candidate_ready = status.candidate_ready;
+	return ok ? XRT_SUCCESS : XRT_ERROR_INVALID_ARGUMENT;
+#else
+	(void)ics;
+	(void)action;
+	(void)active;
+	(void)keyframes_fused;
+	(void)triangle_count;
+	(void)has_floor_y;
+	(void)floor_y;
+	(void)candidate_ready;
+	return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+#endif
+}
+
+xrt_result_t
+ipc_handle_system_sense_cal_control(volatile struct ipc_client_state *ics,
+                                    uint32_t action,
+                                    bool *active,
+                                    uint32_t *frames,
+                                    uint32_t *cam0_obs,
+                                    uint32_t *cam1_obs,
+                                    uint32_t *cam2_obs,
+                                    uint32_t *cam3_obs)
+{
+	(void)ics;
+	struct u_sense_cal_status status = {0};
+	bool ok = u_sense_cal_control((enum u_sense_cal_action)action, &status);
+	*active = status.active;
+	*frames = status.frames;
+	*cam0_obs = status.cam_obs[0];
+	*cam1_obs = status.cam_obs[1];
+	*cam2_obs = status.cam_obs[2];
+	*cam3_obs = status.cam_obs[3];
+	return ok ? XRT_SUCCESS : XRT_ERROR_INVALID_ARGUMENT;
+}
+
 xrt_result_t
 ipc_handle_compositor_get_reference_bounds_rect(volatile struct ipc_client_state *ics,
                                                 enum xrt_reference_space_type reference_space_type,
@@ -1734,6 +2098,35 @@ ipc_handle_compositor_get_reference_bounds_rect(volatile struct ipc_client_state
 {
 	IPC_TRACE_MARKER();
 
+#ifdef XRT_OS_OSX
+	if (reference_space_type == XRT_SPACE_REFERENCE_TYPE_STAGE && u_play_area_enabled()) {
+		struct ipc_server *s = ics->server;
+		struct u_play_area_view view;
+		u_play_area_snapshot(&view);
+		struct xrt_pose root_from_tracking, tracking_from_root, stage;
+		if (!view.confirmed || view.editing || s->xsysd == NULL || s->xsysd->static_roles.head == NULL ||
+		    xrt_space_overseer_get_reference_space_offset(s->xso, XRT_SPACE_REFERENCE_TYPE_STAGE, &stage) !=
+		        XRT_SUCCESS ||
+		    xrt_space_overseer_get_tracking_origin_offset(s->xso, s->xsysd->static_roles.head->tracking_origin,
+		                                                  &root_from_tracking) != XRT_SUCCESS) {
+			return XRT_SPACE_BOUNDS_UNAVAILABLE;
+		}
+		struct xrt_vec3 center;
+		math_pose_invert(&root_from_tracking, &tracking_from_root);
+		math_pose_transform_point(&tracking_from_root, &stage.position, &center);
+		const float radius = u_play_area_distance(&view.polygon, (struct xrt_vec2){center.x, center.z});
+		if (radius <= 0.05f || fabsf(center.y - view.polygon.floor_y) > 0.05f) {
+			return XRT_SPACE_BOUNDS_UNAVAILABLE;
+		}
+		// A square inscribed in this circle fits inside the polygon regardless of STAGE heading.
+		const float side = 1.41421356f * (radius - 0.05f);
+		*bounds = (struct xrt_vec2){side, side};
+		return XRT_SUCCESS;
+	}
+	if (ics->hosted_attached && ics->xs != NULL && ics->xc == NULL) {
+		return XRT_SPACE_BOUNDS_UNAVAILABLE;
+	}
+#endif
 	if (ics->xc == NULL) {
 		return XRT_ERROR_IPC_SESSION_NOT_CREATED;
 	}
@@ -2996,6 +3389,36 @@ xrt_result_t
 ipc_handle_system_devices_get_roles(volatile struct ipc_client_state *ics, struct xrt_system_roles *out_roles)
 {
 	return xrt_system_devices_get_roles(ics->server->xsysd, out_roles);
+}
+
+xrt_result_t
+ipc_handle_system_psvr2_eye_fit(volatile struct ipc_client_state *ics,
+                                uint32_t *valid_eyes,
+                                float *lens_spacing_mm,
+                                struct xrt_vec2 *left_offset_mm,
+                                struct xrt_vec2 *right_offset_mm)
+{
+#ifdef XRT_IPC_PSVR2_TRACKING_SHARE
+	if (!ics->device_feature_used[XRT_DEVICE_FEATURE_EYE_TRACKING] || ics->server->xsysd == NULL) {
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+	}
+	struct psvr2_eye_fit fit;
+	if (!psvr2_get_eye_fit(ics->server->xsysd->static_roles.head, &fit)) {
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+	}
+	*valid_eyes = fit.valid_eyes;
+	*lens_spacing_mm = fit.lens_spacing_mm;
+	*left_offset_mm = fit.offset_mm[0];
+	*right_offset_mm = fit.offset_mm[1];
+	return XRT_SUCCESS;
+#else
+	(void)ics;
+	(void)valid_eyes;
+	(void)lens_spacing_mm;
+	(void)left_offset_mm;
+	(void)right_offset_mm;
+	return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+#endif
 }
 
 xrt_result_t

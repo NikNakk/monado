@@ -23,6 +23,7 @@
 
 #include "foveation/u_foveation.h"
 #include "metal/m_metal_foveation.h"
+#include "util/u_file.h"
 
 #include <simd/simd.h>
 
@@ -44,6 +45,10 @@
 #include <vector>
 #include <time.h>
 #include "psvr2_controller_survey.h"
+#include "psvr2_eye_fit_client.h"
+#include "psvr2_lens_fit.h"
+#include <atomic>
+#include <thread>
 
 /*!
  * A zero-initialised OpenXR structure with its type set. The usual
@@ -441,6 +446,8 @@ glyph_5x7(char c)
 	case '7': return {0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08};
 	case '8': return {0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e};
 	case '9': return {0x0e, 0x11, 0x11, 0x0f, 0x01, 0x01, 0x0e};
+	case '+': return {0, 0, 0x04, 0x0e, 0x04, 0, 0};
+	case '.': return {0, 0, 0, 0, 0, 0, 0x04};
 	case '/': return {0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10};
 	case '-': return {0, 0, 0, 0x1f, 0, 0, 0};
 	case 'A': return {0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11};
@@ -961,6 +968,143 @@ static const std::array<gaze_calibration_target, 9> k_gaze_calibration_targets =
     {0.0f, -15.0f},
 }};
 
+enum class eye_setup_mode
+{
+	none,
+	lens,
+	calibrate,
+	verify,
+};
+
+enum class eye_setup_phase
+{
+	ready,
+	sampling,
+	review,
+	retry,
+};
+
+struct gaze_correction
+{
+	float yaw_gain = 1.0f;
+	float yaw_offset = 0.0f;
+	float pitch_gain = 1.0f;
+	float pitch_offset = 0.0f;
+	float yaw_rms = 0.0f;
+	float pitch_rms = 0.0f;
+};
+
+class eye_fit_monitor
+{
+public:
+	~eye_fit_monitor()
+	{
+		stop();
+	}
+
+	void
+	start()
+	{
+		if (worker.joinable()) {
+			return;
+		}
+		worker = std::thread([this] {
+			eye_fit_client *client = eye_fit_client_open();
+			if (client == nullptr) {
+				return;
+			}
+			eye_fit_reading previous{};
+			while (!stopping.load()) {
+				eye_fit_reading next{};
+				if (!eye_fit_client_read(client, &next)) {
+					publish({});
+					break;
+				}
+				for (unsigned i = 0; i < 2; ++i) {
+					if ((previous.valid_eyes & next.valid_eyes & (1u << i)) != 0) {
+						next.x_mm[i] =
+						    previous.x_mm[i] + 0.4f * (next.x_mm[i] - previous.x_mm[i]);
+						next.y_mm[i] =
+						    previous.y_mm[i] + 0.4f * (next.y_mm[i] - previous.y_mm[i]);
+					}
+				}
+				publish(next);
+				previous = next;
+				std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			}
+			eye_fit_client_close(client);
+		});
+	}
+
+	void
+	stop()
+	{
+		stopping.store(true);
+		if (worker.joinable()) {
+			worker.join();
+		}
+	}
+
+	eye_fit_reading
+	snapshot()
+	{
+		std::lock_guard lock(mutex);
+		auto sample = reading;
+		if (std::chrono::steady_clock::now() - updated > std::chrono::milliseconds(150)) {
+			sample.valid_eyes = 0;
+			sample.lens_spacing_mm = 0.0f;
+		}
+		return sample;
+	}
+
+private:
+	void
+	publish(const eye_fit_reading &value)
+	{
+		std::lock_guard lock(mutex);
+		reading = value;
+		updated = std::chrono::steady_clock::now();
+	}
+
+	std::atomic<bool> stopping{false};
+	std::mutex mutex;
+	eye_fit_reading reading{};
+	std::chrono::steady_clock::time_point updated{};
+	std::thread worker;
+};
+
+struct eye_setup_state
+{
+	eye_setup_mode mode = eye_setup_mode::none;
+	eye_setup_phase phase = eye_setup_phase::ready;
+	gaze_correction fit{};
+	eye_fit_monitor fit_monitor;
+	eye_fit_reading fit_reading{};
+	bool compensate_lens_gaze = false;
+	bool lens_capture_retry = false;
+	std::optional<eye_fit_reading> held_lens_fit;
+	std::optional<lens_fit_compensation> lens_compensation;
+	std::array<lens_fit_sample, k_lens_fit_targets.size()> lens_targets{};
+	size_t lens_target = 0;
+	XrTime lens_target_started = 0;
+	XrTime lens_last_sample = 0;
+	XrTime lens_live_gaze_at = 0;
+	float lens_live_yaw = 0.0f;
+	float lens_live_pitch = 0.0f;
+	std::vector<lens_fit_sample> lens_samples;
+	XrTime first_frame = 0;
+	XrTime last_sample = 0;
+	XrTime last_report = 0;
+	unsigned retries = 0;
+	bool controls_released = false;
+	bool primary_down = false;
+	bool secondary_down = false;
+	bool saved = false;
+	bool done = false;
+	bool cancelled = false;
+	std::array<std::pair<size_t, size_t>, 2> clarity_targets{};
+};
+
 struct application
 {
 	loader_handle loader;
@@ -975,6 +1119,7 @@ struct application
 	bool session_running = false;
 	bool exit_requested = false;
 	bool submit_depth_layer = false;
+	float target_fps = 0.0f;
 	bool submit_passthrough = false;
 	bool passthrough_only = false;
 	bool test_gaze = false;
@@ -982,6 +1127,9 @@ struct application
 	//! --lens-images: one still image per eye, filling its field of view, instead of the scene.
 	std::array<std::string, 2> lens_image_paths;
 	std::vector<id<MTLTexture>> lens_textures;
+	bool freeze_updates = false;
+	bool have_frozen_views = false;
+	std::vector<XrView> frozen_views;
 	//! --bit-depth-image: a photo and shallow ramps, switching between an 8-bit and an FP16 source.
 	std::string bit_depth_path;
 	std::array<std::vector<id<MTLTexture>>, 2> bit_depth_textures; // [0]: 8-bit source, [1]: FP16
@@ -1020,6 +1168,7 @@ struct application
 	float last_foveation_yaw_deg = 0.0f;
 	float last_foveation_pitch_deg = 0.0f;
 	gaze_calibration_state gaze_calibration;
+	eye_setup_state eye_setup;
 	XrActionSet gaze_action_set = XR_NULL_HANDLE;
 	XrAction gaze_action = XR_NULL_HANDLE;
 	XrSpace gaze_space = XR_NULL_HANDLE;
@@ -1269,6 +1418,9 @@ create_system_and_session(application &app)
 	}
 	check_xr(app.xr.get_system_properties(app.instance, app.system_id, &properties), "xrGetSystemProperties");
 	fprintf(stderr, "psvr2-openxr-test: system %s\n", properties.systemName);
+	if (app.eye_setup.mode != eye_setup_mode::none && strstr(properties.systemName, "PS VR2") == nullptr) {
+		fatal("Eye setup requires the PS VR2 to be the active OpenXR headset.");
+	}
 	if (app.submit_passthrough && passthrough_properties.supportsPassthrough != XR_TRUE) {
 		fatal(
 		    "runtime system has no passthrough camera support; check the selected HMD and enable the PS VR2 "
@@ -1395,7 +1547,7 @@ create_gaze_resources(application &app)
 		}
 		fprintf(stderr,
 		        "psvr2-openxr-test: calibration assumes PSVR2_GAZE_* environment overrides are unset\n");
-	} else {
+	} else if (app.eye_setup.mode == eye_setup_mode::none) {
 		fprintf(stderr,
 		        "psvr2-openxr-test: gaze action ready; marker is bright yellow at 2 m along the reported gaze "
 		        "ray\n");
@@ -1599,6 +1751,12 @@ poll_generic_controller(application &app)
 		get_info.action = app.controller_primary_action;
 		check_xr(app.xr.get_action_state_boolean(app.session, &get_info, &primary),
 		         "xrGetActionStateBoolean(primary)");
+		if (app.controller_survey.directory.empty() && primary.isActive && primary.currentState &&
+		    primary.changedSinceLastSync) {
+			app.freeze_updates = !app.freeze_updates;
+			fprintf(stderr, "psvr2-openxr-test: client updates %s (%s controller primary)\n",
+			        app.freeze_updates ? "FROZEN (resubmitting last frame)" : "RESUMED", hand_name);
+		}
 
 		XrActionStateBoolean secondary = xr_struct<XrActionStateBoolean>(XR_TYPE_ACTION_STATE_BOOLEAN);
 		get_info.action = app.controller_secondary_action;
@@ -1907,12 +2065,11 @@ head_pose_for_frame(application &app, XrTime predicted_display_time)
 static bool
 read_existing_gaze_calibration(gaze_calibration_state &state)
 {
-	const char *home = getenv("HOME");
-	if (home == nullptr) {
+	char path[4096];
+	const int length = u_file_get_path_in_config_dir("psvr2/gaze_user_calibration.txt", path, sizeof(path));
+	if (length <= 0 || length >= (int)sizeof(path)) {
 		return false;
 	}
-	char path[1024];
-	snprintf(path, sizeof(path), "%s/Library/Application Support/monado/psvr2/gaze_user_calibration.txt", home);
 	FILE *file = fopen(path, "r");
 	if (file == nullptr) {
 		return false;
@@ -1925,7 +2082,10 @@ read_existing_gaze_calibration(gaze_calibration_state &state)
 	float pitch_offset = 0.0f;
 	int fields = fscanf(file, "%63s %f %f %f %f", magic, &yaw_gain, &yaw_offset, &pitch_gain, &pitch_offset);
 	fclose(file);
-	if (fields != 5 || strcmp(magic, "PSVR2_GAZE_USER_CALIBRATION_V1") != 0) {
+	if (fields != 5 || strcmp(magic, "PSVR2_GAZE_USER_CALIBRATION_V1") != 0 || !std::isfinite(yaw_gain) ||
+	    yaw_gain < 0.5f || yaw_gain > 1.5f || !std::isfinite(pitch_gain) || pitch_gain < 0.5f ||
+	    pitch_gain > 1.5f || !std::isfinite(yaw_offset) || !std::isfinite(pitch_offset) ||
+	    std::abs(yaw_offset) > 20.0f || std::abs(pitch_offset) > 20.0f) {
 		return false;
 	}
 
@@ -1996,8 +2156,15 @@ fit_linear_calibration(
 static bool
 write_gaze_calibration(float yaw_gain, float yaw_offset, float pitch_gain, float pitch_offset)
 {
-	NSString *directory =
-	    [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/monado/psvr2"];
+	char directory_path[4096], path[4096];
+	const int dir_length = u_file_get_path_in_config_dir("psvr2", directory_path, sizeof(directory_path));
+	const int length = u_file_get_path_in_config_dir("psvr2/gaze_user_calibration.txt", path, sizeof(path));
+	if (dir_length <= 0 || dir_length >= (int)sizeof(directory_path) || length <= 0 ||
+	    length >= (int)sizeof(path)) {
+		return false;
+	}
+	NSString *directory = [[NSFileManager defaultManager] stringWithFileSystemRepresentation:directory_path
+	                                                                                  length:dir_length];
 	NSError *error = nil;
 	if (![[NSFileManager defaultManager] createDirectoryAtPath:directory
 	                               withIntermediateDirectories:YES
@@ -2007,27 +2174,29 @@ write_gaze_calibration(float yaw_gain, float yaw_offset, float pitch_gain, float
 		        [[error localizedDescription] UTF8String]);
 		return false;
 	}
-
-	NSString *path = [directory stringByAppendingPathComponent:@"gaze_user_calibration.txt"];
-	NSString *contents = [NSString stringWithFormat:@"PSVR2_GAZE_USER_CALIBRATION_V1 %.9g %.9g %.9g %.9g\n",
-	                                                yaw_gain, yaw_offset, pitch_gain, pitch_offset];
-	if (![contents writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&error]) {
-		fprintf(stderr, "psvr2-openxr-test: could not write gaze calibration: %s\n",
-		        [[error localizedDescription] UTF8String]);
+	char contents[128];
+	const int size = snprintf(contents, sizeof(contents), "PSVR2_GAZE_USER_CALIBRATION_V1 %.9g %.9g %.9g %.9g\n",
+	                          yaw_gain, yaw_offset, pitch_gain, pitch_offset);
+	if (size <= 0 || size >= (int)sizeof(contents) || u_file_write_private_atomic(path, contents, size) != 0) {
+		fprintf(stderr, "psvr2-openxr-test: could not write gaze calibration.\n");
 		return false;
 	}
-	fprintf(stderr, "psvr2-openxr-test: saved gaze calibration to %s\n", [path fileSystemRepresentation]);
+	fprintf(stderr, "psvr2-openxr-test: saved gaze calibration to %s\n", path);
 	return true;
 }
 
 static bool
-locate_gaze_relative_to_view(application &app, XrTime predicted_display_time, float *out_yaw_deg, float *out_pitch_deg)
+locate_gaze_relative_to_view(application &app,
+                             XrTime predicted_display_time,
+                             float *out_yaw_deg,
+                             float *out_pitch_deg,
+                             bool already_synced = false)
 {
 	XrActiveActionSet active_set{app.gaze_action_set, XR_NULL_PATH};
 	XrActionsSyncInfo sync_info = xr_struct<XrActionsSyncInfo>(XR_TYPE_ACTIONS_SYNC_INFO);
 	sync_info.countActiveActionSets = 1;
 	sync_info.activeActionSets = &active_set;
-	if (XR_FAILED(app.xr.sync_actions(app.session, &sync_info))) {
+	if (!already_synced && app.xr.sync_actions(app.session, &sync_info) != XR_SUCCESS) {
 		return false;
 	}
 
@@ -2045,7 +2214,8 @@ locate_gaze_relative_to_view(application &app, XrTime predicted_display_time, fl
 		return false;
 	}
 	const XrSpaceLocationFlags required =
-	    XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+	    XR_SPACE_LOCATION_ORIENTATION_VALID_BIT |
+	    (already_synced ? XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT : XR_SPACE_LOCATION_POSITION_VALID_BIT);
 	if ((location.locationFlags & required) != required) {
 		return false;
 	}
@@ -2057,56 +2227,38 @@ locate_gaze_relative_to_view(application &app, XrTime predicted_display_time, fl
 	return true;
 }
 
+static bool
+solve_gaze_calibration(const gaze_calibration_state &state, gaze_correction &fit)
+{
+	float yaw_gain, yaw_offset, pitch_gain, pitch_offset;
+	if (!fit_linear_calibration(state.measured_yaw, true, &yaw_gain, &yaw_offset, &fit.yaw_rms) ||
+	    !fit_linear_calibration(state.measured_pitch, false, &pitch_gain, &pitch_offset, &fit.pitch_rms)) {
+		return false;
+	}
+	// Compose the residual with the active correction. Saved driver yaw is
+	// left-positive; OpenXR view yaw in the fit above is right-positive.
+	fit.yaw_gain = yaw_gain * state.prior_yaw_gain;
+	fit.yaw_offset = yaw_gain * state.prior_yaw_offset_deg - yaw_offset;
+	fit.pitch_gain = pitch_gain * state.prior_pitch_gain;
+	fit.pitch_offset = pitch_gain * state.prior_pitch_offset_deg + pitch_offset;
+	return isfinite(fit.yaw_gain) && fit.yaw_gain >= 0.5f && fit.yaw_gain <= 1.5f && isfinite(fit.pitch_gain) &&
+	       fit.pitch_gain >= 0.5f && fit.pitch_gain <= 1.5f && isfinite(fit.yaw_offset) &&
+	       fabsf(fit.yaw_offset) <= 20.0f && isfinite(fit.pitch_offset) && fabsf(fit.pitch_offset) <= 20.0f;
+}
+
 static void
 finish_gaze_calibration(application &app)
 {
-	gaze_calibration_state &state = app.gaze_calibration;
-	float residual_yaw_gain = 1.0f;
-	float residual_yaw_offset = 0.0f;
-	float yaw_rms = 0.0f;
-	float residual_pitch_gain = 1.0f;
-	float residual_pitch_offset = 0.0f;
-	float pitch_rms = 0.0f;
-
-	if (!fit_linear_calibration(state.measured_yaw, true, &residual_yaw_gain, &residual_yaw_offset, &yaw_rms) ||
-	    !fit_linear_calibration(state.measured_pitch, false, &residual_pitch_gain, &residual_pitch_offset,
-	                            &pitch_rms)) {
-		fatal("could not solve gaze calibration");
+	gaze_correction fit;
+	if (!solve_gaze_calibration(app.gaze_calibration, fit)) {
+		fatal("gaze calibration could not produce a correction within bounds");
 	}
-
-	/*
-	 * The OpenXR samples already include any calibration currently loaded by
-	 * the service. Compose the fitted residual correction with that prior
-	 * transform so rerunning calibration refines rather than double-applies it.
-	 * OpenXR view yaw here is positive toward +X. A positive driver rotation
-	 * about +Y turns the forward (-Z) ray toward -X, so negate the yaw residual
-	 * offset when composing in the driver's convention. Pitch uses the same
-	 * sign in both conventions.
-	 */
-	const float yaw_gain = residual_yaw_gain * state.prior_yaw_gain;
-	const float yaw_offset = residual_yaw_gain * state.prior_yaw_offset_deg - residual_yaw_offset;
-	const float pitch_gain = residual_pitch_gain * state.prior_pitch_gain;
-	const float pitch_offset = residual_pitch_gain * state.prior_pitch_offset_deg + residual_pitch_offset;
-
-	fprintf(stderr,
-	        "\npsvr2-openxr-test: gaze calibration complete\n"
-	        "  residual fit: yaw %.5fx %+0.3f deg (RMS %.3f deg), "
-	        "pitch %.5fx %+0.3f deg (RMS %.3f deg)\n"
-	        "  saved absolute calibration: yaw %.5fx %+0.3f deg, pitch %.5fx %+0.3f deg\n",
-	        residual_yaw_gain, residual_yaw_offset, yaw_rms, residual_pitch_gain, residual_pitch_offset, pitch_rms,
-	        yaw_gain, yaw_offset, pitch_gain, pitch_offset);
-
-	if (!isfinite(yaw_gain) || yaw_gain < 0.5f || yaw_gain > 1.5f || !isfinite(pitch_gain) || pitch_gain < 0.5f ||
-	    pitch_gain > 1.5f || fabsf(yaw_offset) > 20.0f || fabsf(pitch_offset) > 20.0f) {
-		fatal("calibration solution is outside safety bounds; not saving");
-	}
-	if (!write_gaze_calibration(yaw_gain, yaw_offset, pitch_gain, pitch_offset)) {
+	if (!write_gaze_calibration(fit.yaw_gain, fit.yaw_offset, fit.pitch_gain, fit.pitch_offset)) {
 		fatal("failed to save gaze calibration");
 	}
-
-	fprintf(stderr,
-	        "psvr2-openxr-test: restart monado-service to load the new calibration, then verify with --gaze\n");
-	state.finished = true;
+	fprintf(stderr, "psvr2-openxr-test: gaze calibration saved (yaw RMS %.2f, pitch RMS %.2f degrees)\n",
+	        fit.yaw_rms, fit.pitch_rms);
+	app.gaze_calibration.finished = true;
 	app.exit_requested = true;
 }
 
@@ -2983,6 +3135,8 @@ append_animated_objects(application &app, XrTime predicted_display_time)
 	     make_float4(1.0f, 1.0f, 1.0f, 1.0f)});
 }
 
+#include "psvr2_eye_setup.h"
+
 static void
 render_views(application &app, XrTime predicted_display_time)
 {
@@ -2990,7 +3144,10 @@ render_views(application &app, XrTime predicted_display_time)
 	if (!app.scene.initialized) {
 		initialize_scene(app.scene, head_pose);
 	}
-	if (!app.controller_survey.directory.empty()) {
+	if (app.eye_setup.mode != eye_setup_mode::none) {
+		app.frame_instances.clear();
+		render_eye_setup(app, predicted_display_time, head_pose);
+	} else if (!app.controller_survey.directory.empty()) {
 		app.frame_instances.clear();
 		append_controller_markers(app, predicted_display_time);
 		append_controller_survey(app, predicted_display_time, head_pose);
@@ -3149,10 +3306,21 @@ render_views(application &app, XrTime predicted_display_time)
 			const matrix_float4x4 view = view_matrix(app.views[i].pose);
 			const matrix_float4x4 view_projection = simd_mul(projection, view);
 			[encoder setVertexBytes:&view_projection length:sizeof(view_projection) atIndex:2];
+			const size_t vertices = sizeof(k_cube_vertices) / sizeof(k_cube_vertices[0]);
+			auto [target_start, target_count] = app.eye_setup.clarity_targets[i < 2 ? i : 0];
+			const size_t shared_count =
+			    target_count == 0 ? app.frame_instances.size() : app.eye_setup.clarity_targets[0].first;
 			[encoder drawPrimitives:MTLPrimitiveTypeTriangle
 			            vertexStart:0
-			            vertexCount:sizeof(k_cube_vertices) / sizeof(k_cube_vertices[0])
-			          instanceCount:std::min(app.frame_instances.size(), instance_limit)];
+			            vertexCount:vertices
+			          instanceCount:std::min(shared_count, instance_limit)];
+			if (target_count != 0) {
+				[encoder setVertexBufferOffset:target_start * sizeof(instance_data) atIndex:1];
+				[encoder drawPrimitives:MTLPrimitiveTypeTriangle
+				                vertexStart:0
+				                vertexCount:vertices
+				              instanceCount:target_count];
+			}
 			[encoder endEncoding];
 		}
 
@@ -3479,9 +3647,16 @@ render_frame(application &app)
 		const XrViewStateFlags required =
 		    XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT;
 		if (view_count == app.views.size() && (view_state.viewStateFlags & required) == required) {
+			const bool frozen_resubmit = app.freeze_updates && app.have_frozen_views &&
+			                             app.frozen_views.size() == app.views.size();
 			const bool sparse_frame =
-			    app.fb_sparse_check && app.fb_sparse_have_image && (app.fb_sparse_frame++ % 2) == 1;
-			if (sparse_frame) {
+			    !frozen_resubmit && app.fb_sparse_check && app.fb_sparse_have_image &&
+			    (app.fb_sparse_frame++ % 2) == 1;
+			if (frozen_resubmit) {
+				// Resubmit the last rendered swapchain + depth image with its original pose
+				// without acquiring or rendering a new frame. Keeping xrWaitFrame/xrBeginFrame/
+				// xrEndFrame active prevents Monado/macOS from treating the client as hung.
+			} else if (sparse_frame) {
 				apply_fb_sparse_alternate(app);
 			} else {
 				if (app.fb_sparse_check && !app.standard_eye_foveation) {
@@ -3496,12 +3671,15 @@ render_frame(application &app)
 					}
 				}
 				app.fb_sparse_have_image = true;
+				app.frozen_views = app.views;
+				app.have_frozen_views = true;
 			}
+			const std::vector<XrView> &submitted_views = frozen_resubmit ? app.frozen_views : app.views;
 			for (size_t i = 0; i < app.projection_views.size(); ++i) {
 				XrCompositionLayerProjectionView &projection_view = app.projection_views[i];
 				xr_reset(projection_view, XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW);
-				projection_view.pose = app.views[i].pose;
-				projection_view.fov = app.views[i].fov;
+				projection_view.pose = submitted_views[i].pose;
+				projection_view.fov = submitted_views[i].fov;
 				projection_view.subImage.swapchain = app.swapchains[i].handle;
 				projection_view.subImage.imageRect.offset = {0, 0};
 				projection_view.subImage.imageRect.extent = {(int32_t)app.swapchains[i].width,
@@ -3548,6 +3726,13 @@ render_frame(application &app)
 		layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader *>(&layer);
 	}
 
+	if (app.eye_setup.mode == eye_setup_mode::lens && !submit_projection &&
+	    frame_state.predictedDisplayTime - app.eye_setup.last_report >= 250000000) {
+		app.eye_setup.fit_reading = {};
+		report_eye_setup(app, "waiting");
+		app.eye_setup.last_report = frame_state.predictedDisplayTime;
+	}
+
 	XrFrameEndInfo end_info = xr_struct<XrFrameEndInfo>(XR_TYPE_FRAME_END_INFO);
 	end_info.displayTime = frame_state.predictedDisplayTime;
 	end_info.environmentBlendMode = app.blend_mode;
@@ -3583,8 +3768,8 @@ render_frame(application &app)
 		}
 		return;
 	}
-	if (!app.controller_survey.directory.empty())
-		return; // Keep survey refresh/load stable.
+	if (!app.controller_survey.directory.empty() || app.target_fps > 0.0f || app.freeze_updates)
+		return; // Keep survey, throttled-FPS and frozen refresh/load stable.
 	if (app.xr.request_refresh != nullptr && (stress_frame == 90 || stress_frame == 270 || stress_frame == 450)) {
 		float requested = stress_frame == 270 ? 90.0f : 120.0f;
 		check_xr(app.xr.request_refresh(app.session, requested), "xrRequestDisplayRefreshRateFB");
@@ -3638,7 +3823,7 @@ set_foveation_profile(application &app, int index)
 static void
 initialize_terminal_controls(application &app)
 {
-	if ((!app.gaze_foveation && !app.test_generic_controller && app.bit_depth_path.empty()) || !isatty(STDIN_FILENO)) {
+	if (!isatty(STDIN_FILENO)) {
 		return;
 	}
 	app.terminal_input.old_flags = fcntl(STDIN_FILENO, F_GETFL, 0);
@@ -3662,6 +3847,10 @@ initialize_terminal_controls(application &app)
 	}
 	if (!app.bit_depth_path.empty()) {
 		fprintf(stderr, "psvr2-openxr-test: Return toggles, 8 or 1 selects 8-bit or 10-bit, q quits\n");
+	}
+	if (app.submit_depth_layer || app.target_fps > 0.0f) {
+		fprintf(stderr, "psvr2-openxr-test: press f or Space to freeze/resume client updates%s, q quits\n",
+		        app.test_generic_controller ? " (or controller primary button)" : "");
 	}
 	if (app.test_generic_controller) {
 		fprintf(stderr, "psvr2-openxr-test: p cycles the input panel size (100%%, 50%%, 30%%, hidden)\n");
@@ -3714,6 +3903,16 @@ poll_terminal_controls(application &app)
 					fprintf(stderr, "psvr2-openxr-test: showing the %s source\n",
 					        app.bit_depth_fine ? "FP16 (10-bit)" : "8-bit");
 				}
+				continue;
+			}
+			if (key == 'f' || key == 'F' || key == ' ') {
+				app.freeze_updates = !app.freeze_updates;
+				fprintf(stderr, "psvr2-openxr-test: client updates %s\n",
+				        app.freeze_updates ? "FROZEN (resubmitting last frame)" : "RESUMED");
+				continue;
+			}
+			if (key == 'q' || key == 'Q') {
+				app.exit_requested = true;
 				continue;
 			}
 			if (!app.gaze_foveation) {
@@ -3835,6 +4034,7 @@ run(int argc, char **argv)
 	const char *survey_hands = "both";
 	XrEnvironmentBlendMode blend_mode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
 	bool submit_depth_layer = false;
+	float target_fps = 0.0f;
 	bool submit_passthrough = false;
 	bool passthrough_only = false;
 	bool test_gaze = false;
@@ -3851,6 +4051,8 @@ run(int argc, char **argv)
 	std::string bit_depth_path;
 	std::array<std::string, 2> lens_image_paths;
 	uint32_t frame_limit = 0;
+	eye_setup_mode eye_mode = eye_setup_mode::none;
+	bool compensate_lens_gaze = false;
 	for (int i = 1; i < argc; ++i) {
 		if (strcmp(argv[i], "--loader") == 0 && i + 1 < argc) {
 			loader_path = argv[++i];
@@ -3868,6 +4070,11 @@ run(int argc, char **argv)
 			}
 		} else if (strcmp(argv[i], "--depth-layer") == 0) {
 			submit_depth_layer = true;
+		} else if (strcmp(argv[i], "--target-fps") == 0) {
+			char *end = nullptr;
+			if (i + 1 >= argc || (target_fps = strtof(argv[++i], &end), *end != '\0') ||
+			    !(target_fps >= 0.5f) || target_fps > 120.0f)
+				fatal("--target-fps requires a rate from 0.5 to 120 Hz");
 		} else if (strcmp(argv[i], "--passthrough") == 0) {
 			submit_passthrough = true;
 		} else if (strcmp(argv[i], "--passthrough-only") == 0) {
@@ -3903,6 +4110,19 @@ run(int argc, char **argv)
 			bit_depth_path = argv[++i];
 		} else if (strcmp(argv[i], "--animate") == 0) {
 			animate = true;
+		} else if (strcmp(argv[i], "--eye-setup") == 0) {
+			if (i + 1 >= argc || eye_mode != eye_setup_mode::none)
+				fatal("--eye-setup requires one of ipd, ipd-live, calibrate, verify");
+			const std::string mode = argv[++i];
+			if (mode == "ipd" || mode == "ipd-live") {
+				eye_mode = eye_setup_mode::lens;
+				compensate_lens_gaze = mode == "ipd-live";
+			} else if (mode == "calibrate")
+				eye_mode = eye_setup_mode::calibrate;
+			else if (mode == "verify")
+				eye_mode = eye_setup_mode::verify;
+			else
+				fatal("--eye-setup requires one of ipd, ipd-live, calibrate, verify");
 		} else if (strcmp(argv[i], "--gaze") == 0) {
 			test_gaze = true;
 		} else if (strcmp(argv[i], "--gaze-calibrate") == 0) {
@@ -3941,7 +4161,7 @@ run(int argc, char **argv)
 			fprintf(
 			    stderr,
 			    "Usage: %s [--loader /path/to/libopenxr_loader.1.dylib] [--blendmode Opaque|AlphaBlend] "
-			    "[--depth-layer] [--unity-rate-map] [--frames N] "
+			    "[--depth-layer] [--target-fps HZ] [--unity-rate-map] [--frames N] "
 			    "[--passthrough|--passthrough-only] [--generic-controller [--panel-scale S]] "
 			    "[--controller-survey "
 			    "NEW-DIRECTORY] [--animate] "
@@ -3952,6 +4172,8 @@ run(int argc, char **argv)
 			    "AlphaBlend clears the background transparent and submits source alpha.\n"
 			    "  --depth-layer submits the rendered Depth32Float attachment through "
 			    "XR_KHR_composition_layer_depth.\n"
+			    "  --target-fps HZ artificially throttles client submissions to HZ (0.5..120) "
+			    "so the compositor reprojects reused frames.\n"
 			    "  --passthrough submits XR_FB_passthrough behind the diagnostic scene.\n"
 			    "  --passthrough-only submits only XR_FB_passthrough.\n"
 			    "  --generic-controller validates XR_KHR_generic_controller on both hands and logs action "
@@ -3969,6 +4191,9 @@ run(int argc, char **argv)
 			    "  --animate adds orbiting boxes and a swinging white box, positioned for each frame's "
 			    "predicted display time, to show repeated or mistimed frames.\n"
 			    "  --gaze enables XR_EXT_eye_gaze_interaction and draws a yellow gaze marker.\n"
+			    "  --eye-setup ipd|ipd-live|calibrate|verify opens guided PS VR2 eye setup and streams "
+			    "JSON "
+			    "status.\n"
 			    "  --gaze-calibrate runs a 9-point head-relative calibration and saves it for the driver.\n"
 			    "  --gaze-foveation renders through gaze-driven Metal VRR plus an application resolve "
 			    "pass.\n"
@@ -4002,11 +4227,23 @@ run(int argc, char **argv)
 	}
 	if (!survey_output && strcmp(survey_hands, "both"))
 		fatal("--controller-survey-hand requires --controller-survey");
+	if (eye_mode != eye_setup_mode::none &&
+	    (survey_output || test_generic_controller || test_gaze || animate || submit_passthrough ||
+	     submit_depth_layer || standard_foveation || unity_rate_map || !lens_image_paths[0].empty() ||
+	     !bit_depth_path.empty() || frame_limit)) {
+		fatal("--eye-setup is a dedicated headset scene");
+	}
 	application app;
+	app.eye_setup.mode = eye_mode;
+	app.eye_setup.compensate_lens_gaze = compensate_lens_gaze;
 	if (survey_output)
 		app.controller_survey.open(survey_output, survey_hands, submit_passthrough);
 	app.blend_mode = blend_mode;
 	app.submit_depth_layer = submit_depth_layer;
+	app.target_fps = target_fps;
+	if (target_fps > 0.0f) {
+		fprintf(stderr, "psvr2-openxr-test: throttling client submissions to %.2f Hz\n", target_fps);
+	}
 	app.submit_passthrough = submit_passthrough;
 	app.passthrough_only = passthrough_only;
 	if (unity_rate_map && (gaze_foveation || standard_foveation || passthrough_only || survey_output)) {
@@ -4035,7 +4272,8 @@ run(int argc, char **argv)
 	     gaze_foveation || unity_rate_map || passthrough_only || test_generic_controller))
 		fatal("--bit-depth-image cannot be combined with other scene modes");
 	app.lens_image_paths = lens_image_paths;
-	app.test_gaze = test_gaze;
+	app.test_gaze = test_gaze || compensate_lens_gaze || eye_mode == eye_setup_mode::calibrate ||
+	                eye_mode == eye_setup_mode::verify;
 	app.test_generic_controller = test_generic_controller;
 	app.controller_panel_scale = panel_scale;
 	app.animate = animate;
@@ -4064,6 +4302,9 @@ run(int argc, char **argv)
 	create_system_and_session(app);
 	create_gaze_resources(app);
 	create_generic_controller_resources(app);
+	if (eye_mode != eye_setup_mode::none) {
+		create_eye_setup_controls(app);
+	}
 	attach_action_sets(app);
 	create_passthrough_resources(app);
 	create_swapchains(app);
@@ -4073,14 +4314,40 @@ run(int argc, char **argv)
 	initialize_terminal_controls(app);
 
 	uint32_t frame_count = 0;
+	const auto startup_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+	int64_t next_frame_ns = 0;
+	const int64_t target_period_ns =
+	    app.target_fps > 0.0f ? (int64_t)(1000000000.0 / (double)app.target_fps) : 0;
 	while (!g_stop_requested && !app.exit_requested) {
 		if (!poll_events(app)) {
 			break;
 		}
 		poll_terminal_controls(app);
+		if (eye_mode != eye_setup_mode::none && app.eye_setup.first_frame == 0 &&
+		    std::chrono::steady_clock::now() >= startup_deadline) {
+			fatal("Timed out waiting for the PS VR2 view. Put on the headset and close other XR apps.");
+		}
 		if (!app.session_running) {
 			usleep(10000);
+			next_frame_ns = 0;
 			continue;
+		}
+		if (target_period_ns > 0 && !app.freeze_updates) {
+			struct timespec ts = {};
+			clock_gettime(CLOCK_UPTIME_RAW, &ts);
+			int64_t now_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+			if (next_frame_ns == 0) {
+				next_frame_ns = now_ns + target_period_ns;
+			} else if (now_ns < next_frame_ns) {
+				int64_t rem_us = (next_frame_ns - now_ns) / 1000;
+				usleep((useconds_t)(rem_us > 5000 ? 5000 : rem_us));
+				continue;
+			} else {
+				next_frame_ns += target_period_ns;
+				if (next_frame_ns <= now_ns) {
+					next_frame_ns = now_ns + target_period_ns;
+				}
+			}
 		}
 		poll_generic_controller(app);
 		render_frame(app);
@@ -4098,7 +4365,19 @@ run(int argc, char **argv)
 		if (!app.controller_survey.close())
 			throw std::runtime_error("controller survey output write failed");
 	}
+	app.eye_setup.fit_monitor.stop();
 	cleanup(app);
+	if (eye_mode != eye_setup_mode::none) {
+		if (app.eye_setup.saved || app.eye_setup.done) {
+			report_eye_setup(app, app.eye_setup.saved ? "saved" : "done");
+		} else if (app.eye_setup.cancelled || g_stop_requested || app.exit_requested) {
+			report_eye_setup(app, "cancelled");
+			return 130;
+		} else {
+			fprintf(stderr, "The OpenXR session ended before eye setup finished.\n");
+			return EXIT_FAILURE;
+		}
+	}
 	return EXIT_SUCCESS;
 }
 

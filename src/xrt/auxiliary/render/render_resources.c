@@ -17,6 +17,7 @@
 
 #include "vk/vk_mini_helpers.h"
 
+#include "render/render_depth_mesh.h"
 #include "render/render_interface.h"
 #include "util/u_debug.h"
 #include "util/u_logging.h"
@@ -1387,6 +1388,8 @@ render_resources_fini(struct render_resources *r)
 
 	render_buffer_fini(vk, &r->apple_target_debug.buffer);
 #endif
+
+	render_depth_mesh_fini(r);
 
 	D(Sampler, r->samplers.mock);
 	D(Sampler, r->samplers.repeat);

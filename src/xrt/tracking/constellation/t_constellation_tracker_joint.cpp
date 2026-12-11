@@ -14,6 +14,7 @@
 #include "oriented_bootstrap.hpp"
 
 #include "util/u_time.h"
+#include "util/u_sense_cal_control.h"
 #include "os/os_time.h"
 
 #include <algorithm>
@@ -21,7 +22,13 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
+#include "xrt/xrt_config_os.h"
+#ifdef XRT_OS_UNIX
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 using namespace xrt::tracking::constellation;
 
@@ -96,6 +103,65 @@ cameras_in_view(const std::vector<JointSolveCamera> &cameras, const xrt_vec3 &p_
 	}
 	*out_margin_px = best;
 	return count;
+}
+
+//! Opt-in privacy-safe dump of matched multi-camera LED centroids (no images) for self-calibration.
+struct SenseCalDumper
+{
+	uint32_t frames = 0;
+	int64_t last_ns = 0;
+	static constexpr int64_t kMinIntervalNs = 150 * U_TIME_1MS_IN_NS;
+
+	void
+	maybe_record(int64_t timestamp_ns,
+	             t_constellation_device_id_t device_id,
+	             const t_constellation_tracker_led_model &model,
+	             const std::vector<JointSolveCamera> &cameras,
+	             const std::vector<Camera *> &camera_of,
+	             const JointSolveResult &result)
+	{
+		if (!u_sense_cal_is_active() || result.cameras_used < 2 || result.correspondences.size() < 5) {
+			return;
+		}
+		if (last_ns != 0 && timestamp_ns - last_ns < kMinIntervalNs) {
+			return;
+		}
+		std::string line;
+		line.reserve(1024);
+		char buf[256];
+		snprintf(buf, sizeof(buf),
+		         "{\"frame\":%u,\"timestamp_ns\":%" PRId64 ",\"device_id\":%u,\"cameras_used\":%u,"
+		         "\"rms_px\":%.4f,\"observations\":[",
+		         frames, timestamp_ns, (unsigned)device_id, (unsigned)result.cameras_used, result.rms_px);
+		line += buf;
+		uint32_t cam_delta[4] = {0, 0, 0, 0};
+		for (size_t i = 0; i < result.correspondences.size(); ++i) {
+			const JointSolveMatch &m = result.correspondences[i];
+			const t_blob &b = cameras[m.camera].blobs[m.blob];
+			const t_constellation_tracker_led &led = model.leds[m.led];
+			const uint32_t cam_idx = static_cast<uint32_t>(camera_of[m.camera]->index);
+			if (cam_idx < 4) {
+				cam_delta[cam_idx]++;
+			}
+			snprintf(buf, sizeof(buf),
+			         "%s{\"camera\":%u,\"led_id\":%u,\"u\":%.3f,\"v\":%.3f,"
+			         "\"led_pos\":[%.6f,%.6f,%.6f]}",
+			         i == 0 ? "" : ",", (unsigned)cam_idx, (unsigned)led.id, b.center.x, b.center.y,
+			         led.position.x, led.position.y, led.position.z);
+			line += buf;
+		}
+		line += "]}\n";
+		u_sense_cal_write_line(line.data(), line.size(), cam_delta);
+		frames++;
+		last_ns = timestamp_ns;
+	}
+};
+
+SenseCalDumper &
+sense_cal_dumper()
+{
+	static SenseCalDumper dumper;
+	return dumper;
 }
 
 } // namespace
@@ -295,6 +361,8 @@ JointProcessor::process(JointExposure &exposure)
 			this->unconfirmed_dropped++;
 			return;
 		}
+		sense_cal_dumper().maybe_record(exposure.timestamp_ns, device->id, device->params.led_model, cameras,
+		                                camera_of, result);
 
 		xrt_pose Txr_world_device;
 		math_pose_convert_from_opencv(&result.Tcv_world_device, &Txr_world_device);

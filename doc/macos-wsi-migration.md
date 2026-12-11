@@ -21,9 +21,8 @@ pointing at the native fallback. Passthrough sessions therefore run the service
 with `XRT_MACOS_PRESENTER=native`; the selector is process-wide, so this
 needs a restart.
 
-Next: make WSI passthrough acceptable (the 18 October fragment output pass is
-untested on hardware, and passthrough currently forces compute, the shimmer
-trigger), then decide whether to retire the native presenter.
+The [December graphics passthrough candidate](macos-wsi-vulkan-passthrough.md#graphics-passthrough-candidate)
+uses the graphics compositor with WSI and needs a PS VR2 motion and cadence check.
 
 Validation: ARM64 build and 99/99 CTests pass, including a new unset-selector
 runtime case. No headset run, Linux CI or installed-runtime change was made.
