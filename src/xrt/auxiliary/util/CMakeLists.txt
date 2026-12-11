@@ -54,6 +54,8 @@ add_library(
 	u_file.c
 	u_file.cpp
 	u_file.h
+	u_play_area.c
+	u_play_area.h
 	u_floor_calibration.c
 	u_session_mark.c
 	u_session_mark.h

@@ -100,6 +100,14 @@
 
 #define WINDOW_TITLE "Monado"
 
+static bool
+compositor_poll_system_view(struct xrt_compositor_native *xcn, bool has_active_sessions)
+{
+	struct comp_compositor *c = comp_compositor(&xcn->base);
+	return c->target != NULL && c->target->poll_system_view != NULL &&
+	       c->target->poll_system_view(c->target, has_active_sessions);
+}
+
 DEBUG_GET_ONCE_BOOL_OPTION(disable_deferred, "XRT_COMPOSITOR_DISABLE_DEFERRED", false)
 // Quad views (context plus inset) in one compute distortion pass, without the layer squasher.
 DEBUG_GET_ONCE_BOOL_OPTION(quad_view_fast_path, "XRT_COMPOSITOR_QUAD_VIEW_FAST_PATH", false)
@@ -1743,6 +1751,9 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
 		}
 	}
 
+	if (c->target != NULL && c->target->poll_system_view != NULL) {
+		c->base.base.poll_system_view = compositor_poll_system_view;
+	}
 	xret = comp_multi_create_system_compositor(&c->base.base, upaf, compositor_get_view_config, sys_info,
 	                                           !c->deferred_surface, out_xsysc);
 	if (xret == XRT_SUCCESS) {

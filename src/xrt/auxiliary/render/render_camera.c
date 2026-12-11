@@ -357,6 +357,16 @@ done:
 	return ret;
 }
 
+VkResult
+render_camera_wait(struct render_camera *rc, uint32_t index, uint64_t timeout_ns)
+{
+	if (index >= rc->count || !rc->slots[index].pending) {
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
+	struct vk_bundle *vk = rc->vk;
+	return vk->vkWaitForFences(vk->device, 1, &rc->slots[index].fence, VK_TRUE, timeout_ns);
+}
+
 static void
 free_image(struct vk_bundle *vk, struct camera_image *image)
 {

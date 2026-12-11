@@ -151,6 +151,9 @@ struct comp_target
 	//! The target blends a camera background with premultiplied graphics output.
 	bool passthrough_requires_graphics_alpha;
 
+	//! Optional display-owner hook for the system camera view.
+	bool (*poll_system_view)(struct comp_target *ct, bool has_active_sessions);
+
 	//! Name of the backing system.
 	const char *name;
 

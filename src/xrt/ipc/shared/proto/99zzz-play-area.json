@@ -1,0 +1,14 @@
+{
+	"$schema": "../proto.schema.json",
+
+	"system_play_area_edit": {
+		"in": [
+			{"name": "action", "type": "uint32_t"}
+		],
+		"out": [
+			{"name": "points", "type": "uint32_t"},
+			{"name": "editing", "type": "bool"},
+			{"name": "confirmed", "type": "bool"}
+		]
+	}
+}

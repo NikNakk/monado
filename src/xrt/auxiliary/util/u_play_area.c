@@ -1,0 +1,280 @@
+// Copyright 2026, Nick Kennedy
+// SPDX-License-Identifier: BSL-1.0
+
+#include "util/u_play_area.h"
+#include "util/u_misc.h"
+
+#include <math.h>
+
+static float
+cross(struct xrt_vec2 a, struct xrt_vec2 b, struct xrt_vec2 c)
+{
+	return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+}
+
+static bool
+on_segment(struct xrt_vec2 a, struct xrt_vec2 b, struct xrt_vec2 p)
+{
+	return fabsf(cross(a, b, p)) < 1e-6f && p.x >= fminf(a.x, b.x) && p.x <= fmaxf(a.x, b.x) &&
+	       p.y >= fminf(a.y, b.y) && p.y <= fmaxf(a.y, b.y);
+}
+
+static bool
+intersects(struct xrt_vec2 a, struct xrt_vec2 b, struct xrt_vec2 c, struct xrt_vec2 d)
+{
+	return (cross(a, b, c) * cross(a, b, d) < 0 && cross(c, d, a) * cross(c, d, b) < 0) || on_segment(a, b, c) ||
+	       on_segment(a, b, d) || on_segment(c, d, a) || on_segment(c, d, b);
+}
+
+bool
+u_play_area_valid(const struct u_play_area_polygon *polygon)
+{
+	const uint32_t count = polygon->count;
+	if (count < 3 || count > U_PLAY_AREA_MAX_POINTS || !isfinite(polygon->floor_y)) {
+		return false;
+	}
+
+	double twice_area = 0;
+	for (uint32_t i = 0; i < count; i++) {
+		const struct xrt_vec2 a = polygon->points[i];
+		const struct xrt_vec2 b = polygon->points[(i + 1) % count];
+		if (!isfinite(a.x) || !isfinite(a.y) || hypotf(a.x - b.x, a.y - b.y) < 0.05f) {
+			return false;
+		}
+		twice_area += (double)a.x * b.y - (double)b.x * a.y;
+		for (uint32_t j = i + 2; j < count; j++) {
+			if (i == 0 && j == count - 1) {
+				continue; // First and last edges are neighbours.
+			}
+			if (intersects(a, b, polygon->points[j], polygon->points[(j + 1) % count])) {
+				return false;
+			}
+		}
+	}
+	return fabs(twice_area) >= 0.2;
+}
+
+float
+u_play_area_distance(const struct u_play_area_polygon *polygon, struct xrt_vec2 point)
+{
+	if (polygon->count < 3 || polygon->count > U_PLAY_AREA_MAX_POINTS) {
+		return -INFINITY;
+	}
+
+	bool inside = false;
+	float distance = INFINITY;
+	for (uint32_t i = 0; i < polygon->count; i++) {
+		const struct xrt_vec2 a = polygon->points[i];
+		const struct xrt_vec2 b = polygon->points[(i + 1) % polygon->count];
+		const float dx = b.x - a.x;
+		const float dz = b.y - a.y;
+		const float length_sq = dx * dx + dz * dz;
+		if (length_sq == 0) {
+			continue;
+		}
+		const float t = fminf(1, fmaxf(0, ((point.x - a.x) * dx + (point.y - a.y) * dz) / length_sq));
+		distance = fminf(distance, hypotf(point.x - a.x - t * dx, point.y - a.y - t * dz));
+		if ((a.y > point.y) != (b.y > point.y) && point.x < a.x + dx * (point.y - a.y) / dz) {
+			inside = !inside;
+		}
+	}
+	return inside ? distance : -distance;
+}
+
+#ifdef XRT_OS_OSX
+#include "util/u_file.h"
+
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <errno.h>
+
+static pthread_mutex_t play_area_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool enabled;
+static bool editing;
+static bool confirmed;
+static bool has_pointer;
+static struct xrt_vec3 pointer;
+static struct u_play_area_polygon saved;
+static struct u_play_area_polygon draft;
+
+static bool
+play_area_path(char path[4096])
+{
+	const char *override = getenv("XRT_MACOS_PLAY_AREA_FILE");
+	int size = override != NULL ? snprintf(path, 4096, "%s", override)
+	                            : u_file_get_path_in_config_dir("play-area-v1.txt", path, 4096);
+	return size > 0 && size < 4096;
+}
+
+static bool
+load_polygon(struct u_play_area_polygon *polygon)
+{
+	char path[4096];
+	FILE *file = play_area_path(path) ? fopen(path, "r") : NULL;
+	if (file == NULL) {
+		return false;
+	}
+	struct u_play_area_polygon result = {0};
+	unsigned count = 0;
+	bool ok = fscanf(file, "%u %f", &count, &result.floor_y) == 2 && count <= U_PLAY_AREA_MAX_POINTS;
+	for (unsigned i = 0; ok && i < count; i++) {
+		ok = fscanf(file, "%f %f", &result.points[i].x, &result.points[i].y) == 2;
+	}
+	char extra;
+	ok = ok && fscanf(file, " %c", &extra) == EOF;
+	fclose(file);
+	result.count = count;
+	if (!ok || !u_play_area_valid(&result)) {
+		return false;
+	}
+	*polygon = result;
+	return true;
+}
+
+static bool
+save_polygon(const struct u_play_area_polygon *polygon)
+{
+	char path[4096], buffer[2048];
+	if (!play_area_path(path)) {
+		return false;
+	}
+	if (getenv("XRT_MACOS_PLAY_AREA_FILE") == NULL) {
+		char directory[4096];
+		int size = u_file_get_config_dir(directory, sizeof(directory));
+		if (size <= 0 || (size_t)size >= sizeof(directory) ||
+		    (mkdir(directory, 0700) != 0 && errno != EEXIST)) {
+			return false;
+		}
+	}
+	int used = snprintf(buffer, sizeof(buffer), "%u %.9g\n", polygon->count, polygon->floor_y);
+	if (used < 0 || (size_t)used >= sizeof(buffer)) {
+		return false;
+	}
+	for (uint32_t i = 0; i < polygon->count; i++) {
+		const struct xrt_vec2 point = polygon->points[i];
+		int size = snprintf(buffer + used, sizeof(buffer) - used, "%.9g %.9g\n", point.x, point.y);
+		if (size < 0 || (size_t)size >= sizeof(buffer) - used) {
+			return false;
+		}
+		used += size;
+	}
+	return u_file_write_private_atomic(path, buffer, used) == 0;
+}
+
+void
+u_play_area_enable(void)
+{
+	pthread_mutex_lock(&play_area_lock);
+	if (!enabled) {
+		// Saved coordinates need a preview and a new confirmation after restart.
+		load_polygon(&saved);
+		enabled = true;
+	}
+	pthread_mutex_unlock(&play_area_lock);
+}
+
+bool
+u_play_area_enabled(void)
+{
+	pthread_mutex_lock(&play_area_lock);
+	bool result = enabled;
+	pthread_mutex_unlock(&play_area_lock);
+	return result;
+}
+
+void
+u_play_area_snapshot(struct u_play_area_view *out)
+{
+	pthread_mutex_lock(&play_area_lock);
+	*out = (struct u_play_area_view){
+	    .polygon = editing ? draft : saved,
+	    .editing = editing,
+	    .confirmed = confirmed,
+	    .has_pointer = editing && has_pointer,
+	    .pointer = pointer,
+	};
+	pthread_mutex_unlock(&play_area_lock);
+}
+
+bool
+u_play_area_update(enum u_play_area_action action, struct xrt_vec3 value)
+{
+	pthread_mutex_lock(&play_area_lock);
+	bool ok = enabled;
+	if (!ok) {
+		pthread_mutex_unlock(&play_area_lock);
+		return false;
+	}
+
+	switch (action) {
+	case U_PLAY_AREA_BEGIN:
+		ok = !editing && isfinite(value.y);
+		if (ok) {
+			has_pointer = false;
+			draft = (struct u_play_area_polygon){.floor_y = value.y};
+			editing = true;
+		}
+		break;
+	case U_PLAY_AREA_REVIEW:
+		ok = !editing && saved.count > 0;
+		if (ok) {
+			has_pointer = false;
+			draft = saved;
+			editing = true;
+		}
+		break;
+	case U_PLAY_AREA_ADD:
+		ok = editing && draft.count < U_PLAY_AREA_MAX_POINTS && isfinite(value.x) && isfinite(value.z);
+		if (ok) {
+			draft.points[draft.count++] = (struct xrt_vec2){value.x, value.z};
+		}
+		break;
+	case U_PLAY_AREA_UNDO:
+		ok = editing && draft.count > 0;
+		if (ok) {
+			draft.count--;
+		}
+		break;
+	case U_PLAY_AREA_CONFIRM:
+		ok = editing && u_play_area_valid(&draft) && save_polygon(&draft);
+		if (ok) {
+			saved = draft;
+			confirmed = true;
+			editing = false;
+		}
+		break;
+	case U_PLAY_AREA_CANCEL:
+		editing = false;
+		has_pointer = false;
+		break;
+	case U_PLAY_AREA_STATUS: break;
+	default: ok = false; break;
+	}
+	pthread_mutex_unlock(&play_area_lock);
+	return ok;
+}
+
+void
+u_play_area_set_pointer(const struct xrt_vec3 *point)
+{
+	pthread_mutex_lock(&play_area_lock);
+	has_pointer = editing && point != NULL;
+	if (has_pointer) {
+		pointer = *point;
+	}
+	pthread_mutex_unlock(&play_area_lock);
+}
+
+void
+u_play_area_invalidate(void)
+{
+	pthread_mutex_lock(&play_area_lock);
+	confirmed = false;
+	editing = false;
+	has_pointer = false;
+	pthread_mutex_unlock(&play_area_lock);
+}
+#endif

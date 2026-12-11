@@ -838,6 +838,9 @@ struct xrt_device
 	                                      struct xrt_frame_sink *left,
 	                                      struct xrt_frame_sink *right);
 
+	//! Optional monotonic count of headset-specific system passthrough gestures.
+	uint64_t (*get_system_passthrough_toggle_count)(struct xrt_device *xdev);
+
 	/*!
 	 * Destroy device.
 	 */

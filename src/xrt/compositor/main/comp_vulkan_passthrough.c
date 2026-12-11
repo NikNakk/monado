@@ -8,6 +8,7 @@
 #include "main/comp_compositor.h"
 #include "render/render_camera.h"
 #include "util/u_timing_trace.h"
+#include "util/u_time.h"
 #include "os/os_time.h"
 #include <inttypes.h>
 #include <stdio.h>
@@ -92,7 +93,8 @@ fail:
 }
 
 VkResult
-comp_vulkan_passthrough_compose(struct comp_vulkan_passthrough *pt, uint32_t index, bool has_app, bool *present_ready)
+comp_vulkan_passthrough_compose(
+    struct comp_vulkan_passthrough *pt, uint32_t index, bool has_app, bool require_fresh, bool *present_ready)
 {
 	*present_ready = true; // Before submission the renderer's semaphore is untouched.
 	if (index >= pt->ct->image_count)
@@ -108,6 +110,18 @@ comp_vulkan_passthrough_compose(struct comp_vulkan_passthrough *pt, uint32_t ind
 	               has_app, &sample)) {
 		return VK_NOT_READY;
 	}
+	if (require_fresh && pt->room == NULL) {
+		int64_t now = os_monotonic_get_ns();
+		for (uint32_t eye = 0; eye < 2; eye++) {
+			const struct xrt_frame *frame = sample.frames[eye];
+			// Arrival timestamps are also suitable for rejecting stalled streams.
+			if (frame->timestamp <= 0 || frame->timestamp > now ||
+			    now - frame->timestamp >= 250 * U_TIME_1MS_IN_NS) {
+				comp_psvr2_passthrough_sample_release(&sample);
+				return VK_NOT_READY;
+			}
+		}
+	}
 	uint64_t snapshot = pt->timing ? os_monotonic_get_ns() : 0;
 	bool submitted = false;
 	VkResult ret = render_camera_submit(pt->renderer, index, pt->ct->semaphores.render_complete, sample.frames,
@@ -121,6 +135,12 @@ comp_vulkan_passthrough_compose(struct comp_vulkan_passthrough *pt, uint32_t ind
 		        (unsigned long long)os_monotonic_get_ns(), ret);
 	}
 	return ret;
+}
+
+VkResult
+comp_vulkan_passthrough_wait(struct comp_vulkan_passthrough *pt, uint32_t index, uint64_t timeout_ns)
+{
+	return render_camera_wait(pt->renderer, index, timeout_ns);
 }
 
 bool

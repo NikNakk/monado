@@ -11,6 +11,7 @@
 #include "util/u_file.h"
 #include "util/u_misc.h"
 #include "util/u_time.h"
+#include "util/u_play_area.h"
 #include "os/os_time.h"
 #include "math/m_api.h"
 
@@ -25,6 +26,7 @@
 #include <getopt.h>
 #include <ctype.h>
 #include <math.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -42,6 +44,7 @@ typedef enum op_mode
 	MODE_GET_BRIGHTNESS,
 	MODE_SET_BRIGHTNESS,
 	MODE_CALIBRATE_FLOOR,
+	MODE_PLAY_AREA,
 } op_mode_t;
 
 
@@ -496,10 +499,85 @@ enum LongOptions
 	OPTION_DEVICE = 1,
 	OPTION_GET_BRIGHTNESS,
 	OPTION_SET_BRIGHTNESS,
+	OPTION_PLAY_AREA,
 	OPTION_FLOOR_EYE_HEIGHT,
 	OPTION_FLOOR_DEVICE,
 	OPTION_FLOOR_DEVICE_HEIGHT,
 };
+
+static volatile sig_atomic_t play_area_interrupted;
+
+static void
+on_play_area_signal(int sig)
+{
+	(void)sig;
+	play_area_interrupted = 1;
+}
+
+static int
+edit_play_area(struct ipc_connection *ipc, const char *command)
+{
+	const bool setup = strcmp(command, "setup") == 0 || strcmp(command, "review-live") == 0;
+	if (setup) {
+		uint32_t points;
+		bool editing, confirmed;
+		const uint32_t action = strcmp(command, "setup") == 0 ? U_PLAY_AREA_BEGIN : U_PLAY_AREA_REVIEW;
+		if (ipc_call_system_play_area_edit(ipc, action, &points, &editing, &confirmed) != XRT_SUCCESS) {
+			PE("Cannot open the play-area editor. Check the floor calibration and WSI passthrough "
+			   "settings.\n");
+			return 1;
+		}
+		play_area_interrupted = 0;
+		signal(SIGINT, on_play_area_signal);
+		signal(SIGTERM, on_play_area_signal);
+		P("Right Sense: aim at the floor and pull Trigger to add a corner. Circle undoes, Cross confirms, "
+		  "Options cancels.\n");
+		while (editing && !play_area_interrupted) {
+			os_nanosleep(100 * U_TIME_1MS_IN_NS);
+			if (play_area_interrupted) {
+				break;
+			}
+			if (ipc_call_system_play_area_edit(ipc, U_PLAY_AREA_STATUS, &points, &editing, &confirmed) !=
+			    XRT_SUCCESS) {
+				return 1;
+			}
+		}
+		if (play_area_interrupted) {
+			(void)ipc_call_system_play_area_edit(ipc, U_PLAY_AREA_CANCEL, &points, &editing, &confirmed);
+			PE("Play area setup cancelled.\n");
+			return 130;
+		}
+		P("Play area: %u points, %s\n", points, confirmed ? "confirmed" : "unconfirmed");
+		return confirmed ? 0 : 1;
+	}
+
+	static const char *commands[] = {"begin", "review", "mark", "undo", "confirm", "cancel", "status", "mark-head"};
+	for (uint32_t action = 0; action < ARRAY_SIZE(commands); action++) {
+		if (strcmp(command, commands[action]) != 0) {
+			continue;
+		}
+		uint32_t points = 0;
+		bool editing = false, confirmed = false;
+		xrt_result_t ret = ipc_call_system_play_area_edit(ipc, action, &points, &editing, &confirmed);
+		if (ret != XRT_SUCCESS) {
+			PE("Play area command failed (%d). Enable WSI play-area support and check tracking and floor "
+			   "setup.\n",
+			   ret);
+			return 1;
+		}
+		P("Play area: %u points, %s\n", points, editing ? "editing" : confirmed ? "confirmed" : "unconfirmed");
+		if (action == U_PLAY_AREA_STATUS && confirmed && !editing) {
+			struct xrt_vec2 bounds;
+			if (ipc_call_compositor_get_reference_bounds_rect(ipc, XRT_SPACE_REFERENCE_TYPE_STAGE,
+			                                                  &bounds) == XRT_SUCCESS) {
+				P("STAGE bounds: %.2f by %.2f m\n", bounds.x, bounds.y);
+			}
+		}
+		return 0;
+	}
+	PE("Play area commands: begin, review, mark, mark-head, undo, confirm, cancel, status.\n");
+	return 1;
+}
 
 int
 main(int argc, char *argv[])
@@ -512,6 +590,7 @@ main(int argc, char *argv[])
 	int device_val = -1;
 	char *brightness;
 	float floor_eye_height = 0;
+	const char *play_area_action = NULL;
 	const char *floor_device = NULL;
 	float floor_device_height = FLOOR_DEFAULT_DEVICE_HEIGHT_M;
 
@@ -519,6 +598,7 @@ main(int argc, char *argv[])
 	    {"device", required_argument, NULL, OPTION_DEVICE},
 	    {"get-brightness", no_argument, NULL, OPTION_GET_BRIGHTNESS},
 	    {"set-brightness", required_argument, NULL, OPTION_SET_BRIGHTNESS},
+	    {"play-area", required_argument, NULL, OPTION_PLAY_AREA},
 	    {"floor-eye-height", required_argument, NULL, OPTION_FLOOR_EYE_HEIGHT},
 	    {"floor-device", required_argument, NULL, OPTION_FLOOR_DEVICE},
 	    {"floor-device-height", required_argument, NULL, OPTION_FLOOR_DEVICE_HEIGHT},
@@ -555,6 +635,10 @@ main(int argc, char *argv[])
 			op_mode = MODE_SET_BRIGHTNESS;
 			break;
 		}
+		case OPTION_PLAY_AREA:
+			play_area_action = optarg;
+			op_mode = MODE_PLAY_AREA;
+			break;
 		case OPTION_FLOOR_EYE_HEIGHT: {
 			floor_eye_height = strtof(optarg, NULL);
 			if (!(floor_eye_height >= 0.5f && floor_eye_height <= 2.5f)) {
@@ -590,6 +674,8 @@ main(int argc, char *argv[])
 				   "primary device\n");
 				PE("    --get-brightness: Get current display brightness in percent\n");
 				PE("    --set-brightness <[+-]brightness[%%]>: Set display brightness\n");
+				PE("    --play-area "
+				   "<setup|review-live|begin|review|mark|mark-head|undo|confirm|cancel|status>\n");
 				PE("    --floor-eye-height <m>: Set the STAGE floor this far below the head; stand "
 				   "upright\n");
 				PE("    --floor-device <left|right|id>: Set the STAGE floor from a controller resting "
@@ -641,6 +727,7 @@ main(int argc, char *argv[])
 	case MODE_RECENTER: exit(recenter_local_spaces(&ipc_c)); break;
 	case MODE_GET_BRIGHTNESS: exit(get_brightness(&ipc_c, device_val)); break;
 	case MODE_SET_BRIGHTNESS: exit(set_brightness(&ipc_c, device_val, brightness)); break;
+	case MODE_PLAY_AREA: exit(edit_play_area(&ipc_c, play_area_action)); break;
 	case MODE_CALIBRATE_FLOOR:
 		if ((floor_eye_height > 0) == (floor_device != NULL)) {
 			PE("Use either --floor-eye-height or --floor-device.\n");

@@ -770,6 +770,16 @@ psvr2_hmd_update_inputs(struct xrt_device *xdev)
 }
 
 #ifdef XRT_OS_OSX
+static uint64_t
+psvr2_get_system_passthrough_toggle_count(struct xrt_device *xdev)
+{
+	struct psvr2_hmd *hmd = psvr2_hmd(xdev);
+	os_mutex_lock(&hmd->data_lock);
+	uint64_t count = hmd->function_button_gesture.toggle_count;
+	os_mutex_unlock(&hmd->data_lock);
+	return count;
+}
+
 /* Caller holds data_lock. One publication per USB batch or SLAM record. */
 static void
 psvr2_publish_tracking_locked(struct psvr2_hmd *hmd)
@@ -1208,6 +1218,11 @@ process_status_report(struct psvr2_hmd *hmd, uint8_t *buf, int bytes_read, timep
 
 	hmd->dprx_status = hdr->dprx_status;
 	hmd->proximity_sensor = hdr->prox_sensor_flag;
+#ifdef XRT_OS_OSX
+	if (hdr->function_button && !hmd->function_button) {
+		psvr2_function_button_press(&hmd->function_button_gesture, received_ns);
+	}
+#endif
 	hmd->function_button = hdr->function_button;
 
 	hmd->ipd_updated |= (hmd->ipd_mm != hdr->ipd_dial_mm);
@@ -2904,6 +2919,9 @@ psvr2_hmd_create(struct xrt_prober_device *xpdev)
 	hmd->base.set_output = psvr2_hmd_set_output;
 	hmd->base.get_compositor_info = psvr2_hmd_get_compositor_info;
 	hmd->base.set_passthrough_sinks = psvr2_set_passthrough_sinks;
+#ifdef XRT_OS_OSX
+	hmd->base.get_system_passthrough_toggle_count = psvr2_get_system_passthrough_toggle_count;
+#endif
 	if (hmd->gaze_streams_enabled) {
 		hmd->base.begin_feature = psvr2_begin_feature;
 		hmd->base.end_feature = psvr2_end_feature;

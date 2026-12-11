@@ -835,7 +835,7 @@ still open.
      managed STAGE via `monado-ctl --floor-eye-height`
      ([floor calibration](macos-floor-calibration.md), PS VR2-validated);
    - recenter and persisted calibration;
-   - eventually a boundary/guardian-equivalent strategy.
+   - opt-in [WSI play-area editor and boundary overlay](macos-play-area.md), with physical headset validation pending.
 
 6. **Compositor/presentation robustness**
    - finish client-side compositing: hardware-validate handoff between hosted

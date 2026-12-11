@@ -2486,6 +2486,9 @@ struct xrt_compositor_native
 
 	//! The compositor implementation is a proxy to another process.
 	bool is_remote;
+
+	//! Optional poll for a system-owned view that needs the compositor to run.
+	bool (*poll_system_view)(struct xrt_compositor_native *xcn, bool has_active_sessions);
 };
 
 /*!

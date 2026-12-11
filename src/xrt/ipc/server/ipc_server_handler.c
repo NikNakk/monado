@@ -28,6 +28,9 @@
 #include "util/u_trace_marker.h"
 #include "util/u_timing_trace.h"
 
+#include "math/m_api.h"
+#include "util/u_play_area.h"
+
 #include "server/ipc_server.h"
 #include "server/ipc_server_handle_helpers.h"
 #include "server/ipc_server_objects.h"
@@ -1727,6 +1730,137 @@ ipc_handle_compositor_set_thread_hint(volatile struct ipc_client_state *ics,
 	return xrt_comp_set_thread_hint(ics->xc, hint, thread_id);
 }
 
+#ifdef XRT_OS_OSX
+static bool
+play_area_tracked_pose(struct xrt_device *device, enum xrt_input_name input, struct xrt_pose *out)
+{
+	struct xrt_space_relation relation = XRT_SPACE_RELATION_ZERO;
+	const enum xrt_space_relation_flags required =
+	    XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT |
+	    XRT_SPACE_RELATION_POSITION_TRACKED_BIT | XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT;
+	if (device == NULL ||
+	    xrt_device_get_tracked_pose(device, input, os_monotonic_get_ns(), &relation) != XRT_SUCCESS ||
+	    (relation.relation_flags & required) != required) {
+		return false;
+	}
+	*out = relation.pose;
+	return true;
+}
+
+static bool
+play_area_point(struct ipc_server *s, struct xrt_device *head, bool use_head, float floor_y, struct xrt_vec3 *out)
+{
+	struct xrt_pose aim;
+	if (use_head) {
+		if (!play_area_tracked_pose(head, XRT_INPUT_GENERIC_HEAD_POSE, &aim)) {
+			return false;
+		}
+	} else {
+		struct xrt_system_roles roles = XRT_SYSTEM_ROLES_INIT;
+		if (xrt_system_devices_get_roles(s->xsysd, &roles) != XRT_SUCCESS || roles.right < 0 ||
+		    (uint32_t)roles.right >= s->xsysd->static_xdev_count) {
+			return false;
+		}
+		struct xrt_device *right = s->xsysd->static_xdevs[roles.right];
+		if (!play_area_tracked_pose(right, XRT_INPUT_PSSENSE_AIM_POSE, &aim) &&
+		    !play_area_tracked_pose(right, XRT_INPUT_GENERIC_AIM_POSE, &aim)) {
+			return false;
+		}
+		struct xrt_pose root_from_right, root_from_head, head_from_root, root_aim;
+		if (xrt_space_overseer_get_tracking_origin_offset(s->xso, right->tracking_origin, &root_from_right) !=
+		        XRT_SUCCESS ||
+		    xrt_space_overseer_get_tracking_origin_offset(s->xso, head->tracking_origin, &root_from_head) !=
+		        XRT_SUCCESS) {
+			return false;
+		}
+		math_pose_invert(&root_from_head, &head_from_root);
+		math_pose_transform(&root_from_right, &aim, &root_aim);
+		math_pose_transform(&head_from_root, &root_aim, &aim);
+	}
+
+	const struct xrt_vec3 forward = {0, 0, -1};
+	struct xrt_vec3 direction;
+	math_quat_rotate_vec3(&aim.orientation, &forward, &direction);
+	const float t = direction.y < -0.1f ? (floor_y - aim.position.y) / direction.y : -1;
+	if (!(t > 0 && t < 8)) {
+		return false;
+	}
+	*out = (struct xrt_vec3){aim.position.x + t * direction.x, floor_y, aim.position.z + t * direction.z};
+	return true;
+}
+
+void
+ipc_server_play_area_update_pointer(struct ipc_server *s, float floor_y)
+{
+	struct xrt_device *head = s->xsysd->static_roles.head;
+	struct xrt_vec3 point;
+	const bool valid = head != NULL && play_area_point(s, head, false, floor_y, &point);
+	u_play_area_set_pointer(valid ? &point : NULL);
+}
+
+xrt_result_t
+ipc_server_play_area_edit(struct ipc_server *s, uint32_t action)
+{
+	if (!u_play_area_enabled() || s->xsysd == NULL || s->xsysd->static_roles.head == NULL) {
+		return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+	}
+	struct xrt_device *head = s->xsysd->static_roles.head;
+	struct xrt_vec3 value = {0};
+	if (action == U_PLAY_AREA_BEGIN) {
+		struct xrt_pose root_from_head, head_from_root, stage;
+		if (xrt_space_overseer_get_reference_space_offset(s->xso, XRT_SPACE_REFERENCE_TYPE_STAGE, &stage) !=
+		        XRT_SUCCESS ||
+		    xrt_space_overseer_get_tracking_origin_offset(s->xso, head->tracking_origin, &root_from_head) !=
+		        XRT_SUCCESS) {
+			return XRT_ERROR_INVALID_ARGUMENT;
+		}
+		math_pose_invert(&root_from_head, &head_from_root);
+		math_pose_transform_point(&head_from_root, &stage.position, &value);
+		struct xrt_pose tracked_head;
+		if (!play_area_tracked_pose(head, XRT_INPUT_GENERIC_HEAD_POSE, &tracked_head) ||
+		    !(tracked_head.position.y - value.y >= 0.4f && tracked_head.position.y - value.y <= 2.6f)) {
+			return XRT_ERROR_INVALID_ARGUMENT;
+		}
+	} else if (action == U_PLAY_AREA_ADD || action == U_PLAY_AREA_ADD_HEAD) {
+		struct u_play_area_view view;
+		u_play_area_snapshot(&view);
+		if (!view.editing ||
+		    !play_area_point(s, head, action == U_PLAY_AREA_ADD_HEAD, view.polygon.floor_y, &value)) {
+			return XRT_ERROR_INVALID_ARGUMENT;
+		}
+		action = U_PLAY_AREA_ADD;
+	} else if (action == U_PLAY_AREA_CONFIRM) {
+		struct xrt_pose head_pose;
+		if (!play_area_tracked_pose(head, XRT_INPUT_GENERIC_HEAD_POSE, &head_pose)) {
+			return XRT_ERROR_INVALID_ARGUMENT;
+		}
+	}
+	return u_play_area_update((enum u_play_area_action)action, value) ? XRT_SUCCESS : XRT_ERROR_INVALID_ARGUMENT;
+}
+#endif
+
+xrt_result_t
+ipc_handle_system_play_area_edit(
+    volatile struct ipc_client_state *ics, uint32_t action, uint32_t *points, bool *editing, bool *confirmed)
+{
+#ifdef XRT_OS_OSX
+	xrt_result_t ret = ipc_server_play_area_edit(ics->server, action);
+	struct u_play_area_view view;
+	u_play_area_snapshot(&view);
+	*points = view.polygon.count;
+	*editing = view.editing;
+	*confirmed = view.confirmed;
+	return ret;
+#else
+	(void)ics;
+	(void)action;
+	(void)points;
+	(void)editing;
+	(void)confirmed;
+	return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+#endif
+}
+
 xrt_result_t
 ipc_handle_compositor_get_reference_bounds_rect(volatile struct ipc_client_state *ics,
                                                 enum xrt_reference_space_type reference_space_type,
@@ -1734,6 +1868,35 @@ ipc_handle_compositor_get_reference_bounds_rect(volatile struct ipc_client_state
 {
 	IPC_TRACE_MARKER();
 
+#ifdef XRT_OS_OSX
+	if (reference_space_type == XRT_SPACE_REFERENCE_TYPE_STAGE && u_play_area_enabled()) {
+		struct ipc_server *s = ics->server;
+		struct u_play_area_view view;
+		u_play_area_snapshot(&view);
+		struct xrt_pose root_from_tracking, tracking_from_root, stage;
+		if (!view.confirmed || view.editing || s->xsysd == NULL || s->xsysd->static_roles.head == NULL ||
+		    xrt_space_overseer_get_reference_space_offset(s->xso, XRT_SPACE_REFERENCE_TYPE_STAGE, &stage) !=
+		        XRT_SUCCESS ||
+		    xrt_space_overseer_get_tracking_origin_offset(s->xso, s->xsysd->static_roles.head->tracking_origin,
+		                                                  &root_from_tracking) != XRT_SUCCESS) {
+			return XRT_SPACE_BOUNDS_UNAVAILABLE;
+		}
+		struct xrt_vec3 center;
+		math_pose_invert(&root_from_tracking, &tracking_from_root);
+		math_pose_transform_point(&tracking_from_root, &stage.position, &center);
+		const float radius = u_play_area_distance(&view.polygon, (struct xrt_vec2){center.x, center.z});
+		if (radius <= 0.05f || fabsf(center.y - view.polygon.floor_y) > 0.05f) {
+			return XRT_SPACE_BOUNDS_UNAVAILABLE;
+		}
+		// A square inscribed in this circle fits inside the polygon regardless of STAGE heading.
+		const float side = 1.41421356f * (radius - 0.05f);
+		*bounds = (struct xrt_vec2){side, side};
+		return XRT_SUCCESS;
+	}
+	if (ics->hosted_attached && ics->xs != NULL && ics->xc == NULL) {
+		return XRT_SPACE_BOUNDS_UNAVAILABLE;
+	}
+#endif
 	if (ics->xc == NULL) {
 		return XRT_ERROR_IPC_SESSION_NOT_CREATED;
 	}

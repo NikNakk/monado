@@ -378,6 +378,9 @@ struct multi_system_compositor
 
 		//! Number of active sessions, protected by oth.
 		uint64_t active_count;
+
+		//! The display is running for a system view even without service-rendered clients.
+		bool system_view_active;
 	} sessions;
 
 	/*!

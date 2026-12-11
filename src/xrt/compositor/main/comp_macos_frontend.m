@@ -9,6 +9,8 @@
 #include "util/u_macos_display_host.h"
 #include "util/u_macos_hosted_client.h"
 #include "util/u_misc.h"
+#include "util/u_play_area.h"
+#include "math/m_api.h"
 
 #import <QuartzCore/QuartzCore.h>
 #import <Metal/Metal.h>
@@ -25,6 +27,7 @@ struct macos_hosted_layer
 	uint32_t client_id;
 	CALayerHost *host;
 	enum u_macos_display_host_visibility visibility;
+	bool session_active;
 };
 
 struct comp_macos_frontend
@@ -34,10 +37,12 @@ struct comp_macos_frontend
 	NSWindow *window;
 	/* Window front-end: root of the window's layer tree; metal_layer is a sublayer. */
 	CALayer *root_layer;
+	CAShapeLayer *play_area_layer;
 	/* Window front-end: layers hosted from client processes, above metal_layer. */
 	pthread_mutex_t host_mutex;
 	struct macos_hosted_layer hosted[MACOS_MAX_HOSTED_LAYERS];
 	bool host_registered;
+	enum comp_macos_system_view system_view;
 	/* Hosted front-end: container around metal_layer, shown by the service. */
 	CALayer *hosted_container;
 	CAContext *hosted_context;
@@ -627,17 +632,236 @@ macos_window_frontend_create(struct comp_macos_frontend *cwm)
  *
  */
 
-//! Hide the presenter's own layer while any client is exclusive.
+//! Apply the host's override without changing any client's requested visibility.
 static void
 macos_host_update_service_layer_locked(struct comp_macos_frontend *cwm)
 {
 	bool exclusive = false;
 	for (uint32_t i = 0; i < MACOS_MAX_HOSTED_LAYERS; i++) {
-		if (cwm->hosted[i].host != nil && cwm->hosted[i].visibility == U_MACOS_DISPLAY_HOST_EXCLUSIVE) {
-			exclusive = true;
+		struct macos_hosted_layer *entry = &cwm->hosted[i];
+		exclusive |= entry->host != nil && entry->visibility == U_MACOS_DISPLAY_HOST_EXCLUSIVE;
+		entry->host.hidden = cwm->system_view == COMP_MACOS_SYSTEM_VIEW_VISIBLE ||
+		                     entry->visibility == U_MACOS_DISPLAY_HOST_HIDDEN;
+	}
+	[cwm->metal_layer setHidden:exclusive && cwm->system_view == COMP_MACOS_SYSTEM_VIEW_OFF];
+}
+
+bool
+comp_macos_frontend_has_active_host(struct comp_macos_frontend *cwm)
+{
+	bool active = false;
+	pthread_mutex_lock(&cwm->host_mutex);
+	for (uint32_t i = 0; i < MACOS_MAX_HOSTED_LAYERS; i++) {
+		active |= cwm->hosted[i].session_active;
+	}
+	pthread_mutex_unlock(&cwm->host_mutex);
+	return active;
+}
+
+void
+comp_macos_frontend_set_system_view(struct comp_macos_frontend *cwm, enum comp_macos_system_view view)
+{
+	@autoreleasepool {
+		pthread_mutex_lock(&cwm->host_mutex);
+		if (cwm->system_view != view) {
+			cwm->system_view = view;
+			[CATransaction begin];
+			[CATransaction setDisableActions:YES];
+			macos_host_update_service_layer_locked(cwm);
+			[CATransaction commit];
+			[CATransaction flush];
+			COMP_INFO(cwm->c, "System passthrough visibility %d", (int)view);
+		}
+		pthread_mutex_unlock(&cwm->host_mutex);
+	}
+}
+
+// The PS VR2 mesh maps panel UV to undistorted UV. Invert its green channel so
+// the world-space grid is prewarped to the headset's display like an XR layer.
+static bool
+play_area_project(struct xrt_device *head,
+                  uint32_t eye,
+                  const struct xrt_pose *eye_from_world,
+                  const struct xrt_fov *fov,
+                  struct xrt_vec3 world,
+                  CGSize size,
+                  CGPoint *out)
+{
+	if (head == NULL || head->compute_distortion == NULL) {
+		return false;
+	}
+	struct xrt_vec3 p;
+	math_pose_transform_point(eye_from_world, &world, &p);
+	if (p.z >= -0.05f) {
+		return false;
+	}
+	const float left = tanf(fov->angle_left), right = tanf(fov->angle_right);
+	const float up = tanf(fov->angle_up), down = tanf(fov->angle_down);
+	const float u = (p.x / -p.z - left) / (right - left);
+	const float v = (up - p.y / -p.z) / (up - down);
+	if (!(u >= 0 && u <= 1 && v >= 0 && v <= 1)) {
+		return false;
+	}
+
+	float x = u, y = v;
+	const float step = 0.002f;
+	for (unsigned i = 0; i < 7; i++) {
+		struct xrt_uv_triplet uv, dx, dy;
+		if (head->compute_distortion(head, eye, x, y, &uv) != XRT_SUCCESS) {
+			return false;
+		}
+		const float ex = u - uv.g.x, ey = v - uv.g.y;
+		if (fabsf(ex) + fabsf(ey) < 0.001f) {
+			*out = CGPointMake((eye + x) * size.width * 0.5, y * size.height);
+			return true;
+		}
+		if (head->compute_distortion(head, eye, x + step, y, &dx) != XRT_SUCCESS ||
+		    head->compute_distortion(head, eye, x, y + step, &dy) != XRT_SUCCESS) {
+			return false;
+		}
+		const float a = dx.g.x - uv.g.x, b = dy.g.x - uv.g.x;
+		const float c = dx.g.y - uv.g.y, d = dy.g.y - uv.g.y;
+		const float determinant = a * d - b * c;
+		if (fabsf(determinant) < 1e-8f) {
+			return false;
+		}
+		x += step * (d * ex - b * ey) / determinant;
+		y += step * (a * ey - c * ex) / determinant;
+		if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1)) {
+			return false;
 		}
 	}
-	[cwm->metal_layer setHidden:exclusive];
+	return false;
+}
+
+static void
+play_area_line(CGMutablePathRef path,
+               struct xrt_device *head,
+               uint32_t eye,
+               const struct xrt_pose *eye_from_world,
+               const struct xrt_fov *fov,
+               CGSize size,
+               struct xrt_vec3 a,
+               struct xrt_vec3 b)
+{
+	bool pen_down = false;
+	for (unsigned i = 0; i <= 24; i++) {
+		const float t = (float)i / 24;
+		const struct xrt_vec3 point = {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t};
+		CGPoint screen_point;
+		const bool visible = play_area_project(head, eye, eye_from_world, fov, point, size, &screen_point);
+		if (visible && pen_down) {
+			CGPathAddLineToPoint(path, NULL, screen_point.x, screen_point.y);
+		} else if (visible) {
+			CGPathMoveToPoint(path, NULL, screen_point.x, screen_point.y);
+		}
+		pen_down = visible;
+	}
+}
+
+void
+comp_macos_frontend_draw_play_area(struct comp_macos_frontend *cwm,
+                                   const struct u_play_area_view *view,
+                                   const struct xrt_pose *eye_poses,
+                                   const struct xrt_fov *fovs)
+{
+	@autoreleasepool {
+		pthread_mutex_lock(&cwm->host_mutex);
+		if (cwm->play_area_layer == nil && view == NULL) {
+			pthread_mutex_unlock(&cwm->host_mutex);
+			return;
+		}
+		[CATransaction begin];
+		[CATransaction setDisableActions:YES];
+		if (view == NULL) {
+			cwm->play_area_layer.hidden = YES;
+		} else {
+			if (cwm->play_area_layer == nil) {
+				cwm->play_area_layer = [CAShapeLayer layer];
+				cwm->play_area_layer.zPosition = 100;
+				cwm->play_area_layer.fillColor = nil;
+				cwm->play_area_layer.lineWidth = 2.0;
+				[cwm->root_layer addSublayer:cwm->play_area_layer];
+				COMP_INFO(cwm->c, "Play area overlay created in headset display host");
+			}
+			const CGSize size = cwm->root_layer.bounds.size;
+			cwm->play_area_layer.frame = cwm->root_layer.bounds;
+			cwm->play_area_layer.geometryFlipped = YES;
+			struct xrt_device *head = cwm->c->xdev;
+			const struct u_play_area_polygon *polygon = &view->polygon;
+			CGMutablePathRef path = CGPathCreateMutable();
+			for (uint32_t eye = 0; eye < 2; eye++) {
+				struct xrt_pose eye_from_world;
+				math_pose_invert(&eye_poses[eye], &eye_from_world);
+				const struct xrt_fov *fov = &fovs[eye];
+				const float y = polygon->floor_y;
+				if (view->editing) {
+					const float x = floorf(eye_poses[eye].position.x * 2) * 0.5f;
+					const float z = floorf(eye_poses[eye].position.z * 2) * 0.5f;
+					for (int i = -3; i <= 3; i++) {
+						const float offset = i * 0.5f;
+						play_area_line(path, head, eye, &eye_from_world, fov, size,
+						               (struct xrt_vec3){x + offset, y, z - 1.5f},
+						               (struct xrt_vec3){x + offset, y, z + 1.5f});
+						play_area_line(path, head, eye, &eye_from_world, fov, size,
+						               (struct xrt_vec3){x - 1.5f, y, z + offset},
+						               (struct xrt_vec3){x + 1.5f, y, z + offset});
+					}
+				}
+				if (view->has_pointer) {
+					const struct xrt_vec3 a = view->pointer;
+					play_area_line(path, head, eye, &eye_from_world, fov, size,
+					               (struct xrt_vec3){a.x - 0.09f, y, a.z},
+					               (struct xrt_vec3){a.x + 0.09f, y, a.z});
+					play_area_line(path, head, eye, &eye_from_world, fov, size,
+					               (struct xrt_vec3){a.x, y, a.z - 0.09f},
+					               (struct xrt_vec3){a.x, y, a.z + 0.09f});
+				}
+				for (uint32_t i = 0; i < polygon->count; i++) {
+					const struct xrt_vec2 a = polygon->points[i];
+					if (view->editing) {
+						play_area_line(path, head, eye, &eye_from_world, fov, size,
+						               (struct xrt_vec3){a.x - 0.06f, y, a.y},
+						               (struct xrt_vec3){a.x + 0.06f, y, a.y});
+						play_area_line(path, head, eye, &eye_from_world, fov, size,
+						               (struct xrt_vec3){a.x, y, a.y - 0.06f},
+						               (struct xrt_vec3){a.x, y, a.y + 0.06f});
+					}
+					if (i + 1 == polygon->count && polygon->count < 3) {
+						break;
+					}
+					const struct xrt_vec2 b = polygon->points[(i + 1) % polygon->count];
+					play_area_line(path, head, eye, &eye_from_world, fov, size,
+					               (struct xrt_vec3){a.x, y, a.y}, (struct xrt_vec3){b.x, y, b.y});
+					if (!view->editing) {
+						play_area_line(path, head, eye, &eye_from_world, fov, size,
+						               (struct xrt_vec3){a.x, y + 1, a.y},
+						               (struct xrt_vec3){b.x, y + 1, b.y});
+						play_area_line(path, head, eye, &eye_from_world, fov, size,
+						               (struct xrt_vec3){a.x, y, a.y},
+						               (struct xrt_vec3){a.x, y + 1, a.y});
+					}
+				}
+			}
+			if (!view->editing && CGPathIsEmpty(path)) {
+				// Keep a visible warning when the boundary is wholly outside the field of view.
+				for (unsigned eye = 0; eye < 2; eye++) {
+					const CGFloat center = (0.25 + eye * 0.5) * size.width;
+					CGPathAddRect(path, NULL, CGRectMake(center - 12, size.height * 0.39, 24, 10));
+				}
+			}
+			cwm->play_area_layer.path = path;
+			CGPathRelease(path);
+			cwm->play_area_layer.strokeColor =
+			    (view->editing ? [NSColor colorWithRed:0.35 green:0.85 blue:1 alpha:0.9]
+			                   : [NSColor colorWithRed:1 green:0.45 blue:0.12 alpha:0.95])
+			        .CGColor;
+			cwm->play_area_layer.hidden = NO;
+		}
+		[CATransaction commit];
+		[CATransaction flush];
+		pthread_mutex_unlock(&cwm->host_mutex);
+	}
 }
 
 static struct macos_hosted_layer *
@@ -664,6 +888,7 @@ macos_host_remove_locked(struct macos_hosted_layer *entry)
 	entry->host = nil;
 	entry->client_id = 0;
 	entry->visibility = U_MACOS_DISPLAY_HOST_HIDDEN;
+	entry->session_active = false;
 }
 
 static xrt_result_t
@@ -734,7 +959,6 @@ macos_host_set_visibility(void *ctx, uint32_t client_id, enum u_macos_display_ho
 				COMP_INFO(cwm->c, "Hosted client %u visibility %d -> %d", client_id,
 				          (int)entry->visibility, (int)visibility);
 			}
-			entry->host.hidden = visibility == U_MACOS_DISPLAY_HOST_HIDDEN;
 			entry->visibility = visibility;
 			macos_host_update_service_layer_locked(cwm);
 			[CATransaction commit];
@@ -743,6 +967,18 @@ macos_host_set_visibility(void *ctx, uint32_t client_id, enum u_macos_display_ho
 		pthread_mutex_unlock(&cwm->host_mutex);
 	}
 	return xret;
+}
+
+static void
+macos_host_set_session_active(void *ctx, uint32_t client_id, bool active)
+{
+	struct comp_macos_frontend *cwm = (struct comp_macos_frontend *)ctx;
+	pthread_mutex_lock(&cwm->host_mutex);
+	struct macos_hosted_layer *entry = macos_host_find_locked(cwm, client_id, false);
+	if (entry != NULL) {
+		entry->session_active = active;
+	}
+	pthread_mutex_unlock(&cwm->host_mutex);
 }
 
 static void
@@ -768,6 +1004,7 @@ macos_host_detach(void *ctx, uint32_t client_id)
 static const struct u_macos_display_host_ops macos_display_host_ops = {
     .attach = macos_host_attach,
     .set_visibility = macos_host_set_visibility,
+    .set_session_active = macos_host_set_session_active,
     .detach = macos_host_detach,
 };
 

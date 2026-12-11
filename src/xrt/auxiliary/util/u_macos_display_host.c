@@ -67,6 +67,16 @@ u_macos_display_host_set_visibility(uint32_t client_id, enum u_macos_display_hos
 }
 
 void
+u_macos_display_host_set_session_active(uint32_t client_id, bool active)
+{
+	pthread_mutex_lock(&g_host_mutex);
+	if (g_host_ops != NULL && g_host_ops->set_session_active != NULL) {
+		g_host_ops->set_session_active(g_host_ctx, client_id, active);
+	}
+	pthread_mutex_unlock(&g_host_mutex);
+}
+
+void
 u_macos_display_host_detach(uint32_t client_id)
 {
 	pthread_mutex_lock(&g_host_mutex);

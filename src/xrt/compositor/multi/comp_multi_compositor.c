@@ -1361,6 +1361,19 @@ multi_compositor_set_thread_hint(struct xrt_compositor *xc, enum xrt_thread_hint
 }
 
 static xrt_result_t
+multi_compositor_get_reference_bounds(struct xrt_compositor *xc,
+                                      enum xrt_reference_space_type type,
+                                      struct xrt_vec2 *bounds)
+{
+	struct multi_compositor *mc = multi_compositor(xc);
+	const struct comp_multi_lifecycle_callbacks *callbacks = mc->lifecycle_callbacks;
+	if (callbacks != NULL && callbacks->get_reference_bounds != NULL) {
+		return callbacks->get_reference_bounds(mc->lifecycle_ctx, type, bounds);
+	}
+	return xrt_comp_get_reference_bounds_rect(&mc->msc->xcn->base, type, bounds);
+}
+
+static xrt_result_t
 multi_compositor_get_display_refresh_rate(struct xrt_compositor *xc, float *out_display_refresh_rate_hz)
 {
 	COMP_TRACE_MARKER();
@@ -1577,6 +1590,7 @@ multi_compositor_create(struct multi_system_compositor *msc,
 	mc->base.base.layer_commit_with_semaphore = multi_compositor_layer_commit_with_semaphore;
 	mc->base.base.destroy = multi_compositor_destroy;
 	mc->base.base.set_thread_hint = multi_compositor_set_thread_hint;
+	mc->base.base.get_reference_bounds_rect = multi_compositor_get_reference_bounds;
 	mc->base.base.get_display_refresh_rate = multi_compositor_get_display_refresh_rate;
 	mc->base.base.request_display_refresh_rate = multi_compositor_request_display_refresh_rate;
 	mc->msc = msc;
