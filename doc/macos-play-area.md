@@ -132,5 +132,14 @@ triangulated surface mesh.
 * `scripts/psvr2_sense_self_calibrate.py` refines a 4-camera mode-4 Sense
   calibration (`head_from_cam1..3` extrinsics and `cx/cy`, holding `k1..k4`
   fixed to the nominal Sony lens profile) from multi-camera IF8 LED ring
-  observations starting from a nominal PS VR2 calibration. Verify without a
-  second headset using `.venv/bin/python scripts/psvr2_sense_self_calibrate.py --self-test`.
+  observations starting from a nominal PS VR2 calibration. Record observations
+  with `PSVR2_SENSE_CAL_DUMP=/path/to/sense-cal.jsonl` while waving the Sense
+  controllers across all 4 cameras (the file stores numeric 2D LED centroids
+  only, with zero camera images). Verify without a second headset using
+  `.venv/bin/python scripts/psvr2_sense_self_calibrate.py --self-test`.
+* Before sharing any capture, inspect every frame with
+  `.venv/bin/python scripts/psvr2_scan_preview.py <scan-dir-or-jsonl> --open`.
+  For room scans, this generates a local HTML gallery of contrast-enhanced
+  stereo pairs and supports `--drop <indices> --export-redacted <dir>` to
+  remove sensitive frames before sharing. For Sense calibration dumps, it
+  renders a 4-camera LED dot-coverage plot confirming zero images are present.
