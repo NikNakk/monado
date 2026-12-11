@@ -1041,9 +1041,21 @@ psvr2_hmd_get_tracked_pose(struct xrt_device *xdev,
 	// Push the eye pose before the head pose if required, so that we're returning the gaze relative to the head
 	if (name == XRT_INPUT_GENERIC_EYE_GAZE_POSE) {
 		if (hmd->et_data.gaze_relation_history == NULL) {
+			os_mutex_unlock(&hmd->data_lock);
 			*out_relation = (struct xrt_space_relation)XRT_SPACE_RELATION_ZERO;
 			return XRT_SUCCESS;
 		}
+#ifdef XRT_OS_OSX
+		struct xrt_space_relation newest_gaze = XRT_SPACE_RELATION_ZERO;
+		int64_t newest_gaze_ns = 0;
+		const int64_t stale_after_ns = 150 * U_TIME_1MS_IN_NS;
+		if (!m_relation_history_get_latest(hmd->et_data.gaze_relation_history, &newest_gaze_ns, &newest_gaze) ||
+		    prediction_ns_hw - newest_gaze_ns > stale_after_ns) {
+			os_mutex_unlock(&hmd->data_lock);
+			*out_relation = (struct xrt_space_relation)XRT_SPACE_RELATION_ZERO;
+			return XRT_SUCCESS;
+		}
+#endif
 		m_relation_history_get(hmd->et_data.gaze_relation_history, prediction_ns_hw,
 		                       m_relation_chain_reserve(&chain));
 	}

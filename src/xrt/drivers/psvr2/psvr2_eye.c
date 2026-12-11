@@ -9,6 +9,7 @@
  */
 
 #include "math/m_space.h"
+#include "math/m_vec3.h"
 
 #include "util/u_trace_marker.h"
 #include "util/u_file.h"
@@ -46,55 +47,116 @@ psvr2_gaze_offset(float value)
 static void
 psvr2_load_user_gaze_calibration(struct psvr2_hmd *hmd)
 {
-	struct psvr2_et_data *et = &hmd->et_data;
-	et->user_yaw_gain = 1.0f;
-	et->user_pitch_gain = 1.0f;
-	et->user_yaw_offset_deg = 0.0f;
-	et->user_pitch_offset_deg = 0.0f;
-
-	FILE *file = u_file_open_file_in_config_dir_subpath("psvr2", "gaze_user_calibration.txt", "r");
+	float yaw_gain = 1.0f, pitch_gain = 1.0f, yaw_offset = 0.0f, pitch_offset = 0.0f;
+	bool loaded = false;
+	char path[4096];
+	const int length = u_file_get_path_in_config_dir("psvr2/gaze_user_calibration.txt", path, sizeof(path));
+	FILE *file = length > 0 && length < (int)sizeof(path) ? fopen(path, "r") : NULL;
 	if (file != NULL) {
 		char magic[64] = {0};
-		float yaw_gain = 1.0f;
-		float yaw_offset = 0.0f;
-		float pitch_gain = 1.0f;
-		float pitch_offset = 0.0f;
-		int fields =
+		const int fields =
 		    fscanf(file, "%63s %f %f %f %f", magic, &yaw_gain, &yaw_offset, &pitch_gain, &pitch_offset);
 		fclose(file);
-
-		if (fields == 5 && strcmp(magic, "PSVR2_GAZE_USER_CALIBRATION_V1") == 0) {
-			et->user_yaw_gain = psvr2_gaze_gain(yaw_gain);
-			et->user_yaw_offset_deg = psvr2_gaze_offset(yaw_offset);
-			et->user_pitch_gain = psvr2_gaze_gain(pitch_gain);
-			et->user_pitch_offset_deg = psvr2_gaze_offset(pitch_offset);
-			et->user_calibration_loaded = true;
-			PSVR2_DEBUG(hmd, "Loaded user gaze calibration: yaw %.5fx %+0.3f deg, pitch %.5fx %+0.3f deg",
-			            et->user_yaw_gain, et->user_yaw_offset_deg, et->user_pitch_gain,
-			            et->user_pitch_offset_deg);
-		} else {
-			PSVR2_WARN(hmd, "Ignoring invalid gaze_user_calibration.txt");
+		loaded = fields == 5 && strcmp(magic, "PSVR2_GAZE_USER_CALIBRATION_V1") == 0 &&
+		         isfinite(yaw_gain) && yaw_gain >= 0.5f && yaw_gain <= 1.5f &&
+		         isfinite(pitch_gain) && pitch_gain >= 0.5f && pitch_gain <= 1.5f &&
+		         isfinite(yaw_offset) && fabsf(yaw_offset) <= 20.0f &&
+		         isfinite(pitch_offset) && fabsf(pitch_offset) <= 20.0f;
+		if (!loaded) {
+			yaw_gain = pitch_gain = 1.0f;
+			yaw_offset = pitch_offset = 0.0f;
 		}
 	}
 
-	/*
-	 * Environment variables are useful for temporary experimentation and take
-	 * precedence over the persisted calibration.
-	 */
-	if (!isnan(debug_get_float_option_psvr2_gaze_yaw_gain())) {
-		et->user_yaw_gain = psvr2_gaze_gain(debug_get_float_option_psvr2_gaze_yaw_gain());
-	}
-	if (!isnan(debug_get_float_option_psvr2_gaze_yaw_offset_deg())) {
-		et->user_yaw_offset_deg = psvr2_gaze_offset(debug_get_float_option_psvr2_gaze_yaw_offset_deg());
-	}
-	if (!isnan(debug_get_float_option_psvr2_gaze_pitch_gain())) {
-		et->user_pitch_gain = psvr2_gaze_gain(debug_get_float_option_psvr2_gaze_pitch_gain());
-	}
-	if (!isnan(debug_get_float_option_psvr2_gaze_pitch_offset_deg())) {
-		et->user_pitch_offset_deg = psvr2_gaze_offset(debug_get_float_option_psvr2_gaze_pitch_offset_deg());
+	const float override_yaw_gain = debug_get_float_option_psvr2_gaze_yaw_gain();
+	const float override_pitch_gain = debug_get_float_option_psvr2_gaze_pitch_gain();
+	const float override_yaw_offset = debug_get_float_option_psvr2_gaze_yaw_offset_deg();
+	const float override_pitch_offset = debug_get_float_option_psvr2_gaze_pitch_offset_deg();
+	yaw_gain = psvr2_gaze_gain(isnan(override_yaw_gain) ? yaw_gain : override_yaw_gain);
+	pitch_gain = psvr2_gaze_gain(isnan(override_pitch_gain) ? pitch_gain : override_pitch_gain);
+	yaw_offset = psvr2_gaze_offset(isnan(override_yaw_offset) ? yaw_offset : override_yaw_offset);
+	pitch_offset = psvr2_gaze_offset(isnan(override_pitch_offset) ? pitch_offset : override_pitch_offset);
+
+	struct psvr2_et_data *et = &hmd->et_data;
+	os_mutex_lock(&et->data_mutex);
+	const bool changed = et->user_yaw_gain != yaw_gain || et->user_pitch_gain != pitch_gain ||
+	                     et->user_yaw_offset_deg != yaw_offset || et->user_pitch_offset_deg != pitch_offset ||
+	                     et->user_calibration_loaded != loaded;
+	et->user_yaw_gain = yaw_gain;
+	et->user_pitch_gain = pitch_gain;
+	et->user_yaw_offset_deg = yaw_offset;
+	et->user_pitch_offset_deg = pitch_offset;
+	et->user_calibration_loaded = loaded;
+	os_mutex_unlock(&et->data_mutex);
+	if (changed) {
+		PSVR2_DEBUG(hmd, "Updated user gaze correction: yaw %.5fx %+0.3f deg, pitch %.5fx %+0.3f deg", yaw_gain,
+		            yaw_offset, pitch_gain, pitch_offset);
 	}
 }
 
+
+// The GS prefix contains two lens centres before the wearable eye records.
+struct psvr2_eye_fit_prefix
+{
+	uint8_t header[0x24];
+	struct __levec3 lens_centre_mm[2];
+};
+
+_Static_assert(offsetof(struct pkt_gaze_state, packet_data.left) == 0x5c, "GS left eye offset");
+_Static_assert(offsetof(struct pkt_gaze_state, packet_data.right) == 0xa4, "GS right eye offset");
+
+static struct psvr2_eye_fit
+decode_eye_fit(const struct pkt_gaze_state *packet)
+{
+	struct psvr2_eye_fit_prefix prefix;
+	memcpy(&prefix, packet, sizeof(prefix));
+	const struct xrt_vec3 lens[2] = {__levec3_to_cpu(prefix.lens_centre_mm[0]),
+	                                 __levec3_to_cpu(prefix.lens_centre_mm[1])};
+	const struct xrt_vec3 separation = m_vec3_sub(lens[1], lens[0]);
+	const float spacing = m_vec3_len(separation);
+	struct psvr2_eye_fit fit = {0};
+	// The dial covers 59–72 mm; allow for a small difference in quantisation.
+	if (!isfinite(spacing) || spacing < 57.0f || spacing > 74.0f || fabsf(separation.y) > 3.0f ||
+	    fabsf(separation.z) > 3.0f) {
+		return fit;
+	}
+	fit.lens_spacing_mm = spacing;
+	const struct pkt_eye_gaze *eyes[] = {&packet->packet_data.left, &packet->packet_data.right};
+	for (uint32_t i = 0; i < ARRAY_SIZE(eyes); ++i) {
+		const struct pkt_eye_gaze *eye = eyes[i];
+		if (eye->gaze_point_mm_valid != 1 || (eye->blink_valid == 1 && eye->blink == 1)) {
+			continue;
+		}
+		// These are the gaze origins in the same head coordinates as the lenses.
+		const struct xrt_vec3 origin = __levec3_to_cpu(eye->gaze_point_mm);
+		const float x = lens[i].x - origin.x;
+		const float y = origin.y - lens[i].y;
+		if (isfinite(x) && isfinite(y) && fabsf(x) <= 35.0f && fabsf(y) <= 35.0f) {
+			fit.offset_mm[i] = (struct xrt_vec2){x, y};
+			fit.valid_eyes |= 1u << i;
+		}
+	}
+	return fit;
+}
+
+bool
+psvr2_get_eye_fit(struct xrt_device *xdev, struct psvr2_eye_fit *out)
+{
+	*out = (struct psvr2_eye_fit){0};
+	if (xdev == NULL || xdev->name != XRT_DEVICE_PSVR2) {
+		return false;
+	}
+	struct psvr2_et_data *et = &psvr2_hmd(xdev)->et_data;
+	if (!et->data_mutex_created) {
+		return false;
+	}
+	os_mutex_lock(&et->data_mutex);
+	if (et->eye_fit_updated_ns != 0 && os_monotonic_get_ns() - et->eye_fit_updated_ns <= 200 * U_TIME_1MS_IN_NS) {
+		*out = et->eye_fit;
+	}
+	os_mutex_unlock(&et->data_mutex);
+	return true;
+}
 
 static void
 process_gaze_packet(struct psvr2_hmd *hmd, uint8_t *buf, size_t bytes_read)
@@ -130,6 +192,10 @@ process_gaze_packet(struct psvr2_hmd *hmd, uint8_t *buf, size_t bytes_read)
 	hmd->et_data.last_remote_report_sample_time_ns = timestamp_ns;
 
 	os_mutex_lock(&hmd->et_data.data_mutex);
+	if (remote_sample_timestamp_delta_us != 0) {
+		hmd->et_data.eye_fit = decode_eye_fit(&gaze_state);
+		hmd->et_data.eye_fit_updated_ns = os_monotonic_get_ns();
+	}
 
 	for (int i = 0; i < 2; i++) {
 		struct pkt_eye_gaze *eye_gaze_data =
@@ -309,6 +375,12 @@ psvr2_eye_tracking_control_thread(void *usrptr)
 		os_thread_helper_unlock(&hmd->et_data.eye_tracking_thread);
 
 		bool enable = hmd->et_data.want_enabled || hmd->et_data.force_enable;
+#ifdef XRT_OS_OSX
+		if (enable) {
+			// Apply a newly saved correction on the existing control-thread cadence.
+			psvr2_load_user_gaze_calibration(hmd);
+		}
+#endif
 
 		enum psvr2_gaze_stream_subcommand subcmd =
 		    enable ? PSVR2_GAZE_STREAM_SUBCMD_ENABLE : PSVR2_GAZE_STREAM_SUBCMD_DISABLE;
@@ -388,6 +460,7 @@ psvr2_start_gaze_tracking(struct psvr2_hmd *hmd)
 		return ret;
 	}
 	hmd->et_data.data_mutex_created = true;
+	psvr2_load_user_gaze_calibration(hmd);
 
 	// Gaze endpoint
 	hmd->gaze_xfer = libusb_alloc_transfer(0);
@@ -421,8 +494,6 @@ psvr2_start_gaze_tracking(struct psvr2_hmd *hmd)
 		PSVR2_ERROR(hmd, "Could not create thread for eye tracking keepalive");
 		return -1;
 	}
-
-	psvr2_load_user_gaze_calibration(hmd);
 
 	FILE *eye_calib_file = u_file_open_file_in_config_dir_subpath("psvr2", "eye_calibration.bin", "r");
 

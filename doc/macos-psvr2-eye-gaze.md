@@ -23,6 +23,57 @@ The Sony calibration blob, when available, is read from:
 ~/Library/Application Support/monado/psvr2/eye_calibration.bin
 ```
 
+## Guided eye setup in Threshold XR
+
+Open **Headset → Eyes & Lens Fit** with a PS VR2 and right Sense controller.
+**Check Lens Fit** shows live lens spacing and, when the headset supplies
+valid eye origins and lens geometry, a dot for each eye relative to its own
+lens centre. Look at the central cross while making adjustments. The square
+marks a provisional target of ±2 mm on each axis. A missing dot means that
+eye has no valid sample. The PS VR2 fit scene holds a temporary eye-tracking
+reference and sends the offsets to TXR over the existing local Monado IPC
+connection.
+
+For a centre reading, look at the cross and pull the right trigger. Once the
+reading is held, look around freely to review it. Pull the trigger again after
+adjusting the fit. The held lens spacing and offsets belong to the same capture.
+
+**Live Gaze Fit** uses a separate five-target sequence to learn how the reported
+eye offsets change with head-relative gaze. Keep the headset and dial steady
+and follow the cross with your eyes. The live view subtracts the estimated gaze
+effect within the measured range. Outside that range, or after a large dial
+change, it shows the centre reading until you look back or measure again.
+The correction is session-local and depends on having usable OpenXR gaze and
+two valid eye readings.
+
+To verify the readings, select **Set Reference** in TXR with both eyes
+visible, then try two small adjustments while looking at the cross:
+
+1. Turn the lens dial slightly. Lens spacing should change and the two
+   horizontal offsets should move in opposite directions.
+2. Return the dial to its reference spacing, then gently shift the headset
+   sideways or up and down. Both offsets should move together along that
+   axis while lens spacing stays steady.
+
+Restore the fit afterward. If one eye remains missing, check fit and try again.
+The optional Sony calibration blob can affect which geometry the headset
+reports. A saved Monado gaze correction adjusts direction and does not supply
+missing eye origins or lens geometry.
+
+**Calibrate Eyes** guides you through nine targets and repeats a target if the
+gaze samples are unstable or incomplete. Right Trigger starts the sequence and
+saves the correction from the review screen. Options closes setup at any time.
+**Check Gaze** shows a marker for the current combined gaze direction so you can
+verify where it lands on the reference marks. The macOS driver reloads the
+saved correction while eye tracking is active. Only the fitted correction is
+persisted.
+
+For command-line use, run the installed `psvr2-openxr-test` with the matching
+Monado runtime manifest and `--eye-setup ipd`, `--eye-setup ipd-live`, `--eye-setup calibrate`, or
+`--eye-setup verify`. The helper opens the same headset scene and reports progress
+on stdout. It uses a locally installed OpenXR loader or the path in
+`PSVR2_OPENXR_LOADER`.
+
 ## Visual gaze test
 
 ```sh
@@ -69,9 +120,9 @@ Format:
 PSVR2_GAZE_USER_CALIBRATION_V1 <yaw_gain> <yaw_offset_deg> <pitch_gain> <pitch_offset_deg>
 ```
 
-Close other XR clients and let the on-demand service exit after calibration, or
-restart `monado-service`. The next client then uses the new file. Verify with
-`--gaze` and let the service reload the file before any further calibration run.
+On macOS the driver rereads the correction on its gaze-control cadence.
+If you are running an older Monado build, let the service exit or restart it
+before running `--gaze` or calibrating again.
 
 If a calibration file already exists, the calibration app fits the residual
 error in the currently reported OpenXR gaze and composes that residual transform

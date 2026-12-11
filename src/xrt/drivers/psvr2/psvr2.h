@@ -235,6 +235,8 @@ struct psvr2_et_combined_data
 	struct xrt_vec3 unk_float_18;
 };
 
+#include "psvr2_eye_fit.h"
+
 struct psvr2_et_data
 {
 	struct os_thread_helper eye_tracking_thread;
@@ -250,6 +252,9 @@ struct psvr2_et_data
 
 	struct os_mutex data_mutex;
 	bool data_mutex_created;
+
+	struct psvr2_eye_fit eye_fit;
+	int64_t eye_fit_updated_ns;
 
 	struct psvr2_et_eye_data eyes[2];
 	struct psvr2_et_combined_data combined;
