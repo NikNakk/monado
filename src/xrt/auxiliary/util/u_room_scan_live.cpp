@@ -1,0 +1,640 @@
+// Copyright 2026, Nick Kennedy
+// SPDX-License-Identifier: BSL-1.0
+
+#include "util/u_room_scan_live.h"
+#include "xrt/xrt_config_have.h"
+#include "xrt/xrt_config_os.h"
+#include "util/u_logging.h"
+#include "util/u_time.h"
+#include "math/m_api.h"
+#include "math/m_vec3.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <vector>
+
+#ifdef XRT_HAVE_OPENCV
+#include <condition_variable>
+#include <thread>
+#include <opencv2/calib3d.hpp>
+#include <opencv2/imgproc.hpp>
+#endif
+
+static std::mutex g_active_mutex;
+static struct u_room_scan_live *g_active_live = nullptr;
+
+void
+u_room_scan_live_set_active(struct u_room_scan_live *live)
+{
+	std::lock_guard<std::mutex> lock(g_active_mutex);
+	g_active_live = live;
+}
+
+bool
+u_room_scan_live_snapshot_active(struct u_room_scan_live_mesh *out)
+{
+	if (out == nullptr) {
+		return false;
+	}
+	std::lock_guard<std::mutex> lock(g_active_mutex);
+	if (g_active_live == nullptr) {
+		std::memset(out, 0, sizeof(*out));
+		return false;
+	}
+	u_room_scan_live_snapshot(g_active_live, out);
+	return true;
+}
+
+#ifndef XRT_HAVE_OPENCV
+
+struct u_room_scan_live *
+u_room_scan_live_create(const struct u_passthrough_calibration *cal, uint32_t width, uint32_t height)
+{
+	(void)cal;
+	(void)width;
+	(void)height;
+	return nullptr;
+}
+
+void
+u_room_scan_live_destroy(struct u_room_scan_live **ptr)
+{
+	if (ptr != nullptr) {
+		*ptr = nullptr;
+	}
+}
+
+bool
+u_room_scan_live_enqueue(struct u_room_scan_live *live,
+                         struct xrt_frame *left,
+                         struct xrt_frame *right,
+                         const struct xrt_space_relation *head_relation)
+{
+	(void)live;
+	(void)left;
+	(void)right;
+	(void)head_relation;
+	return false;
+}
+
+void
+u_room_scan_live_snapshot(struct u_room_scan_live *live, struct u_room_scan_live_mesh *out)
+{
+	(void)live;
+	if (out != nullptr) {
+		std::memset(out, 0, sizeof(*out));
+	}
+}
+
+#else // XRT_HAVE_OPENCV
+
+namespace {
+
+constexpr int kGridX = 50; // 50 * 0.15m = 7.5m
+constexpr int kGridY = 28; // 28 * 0.15m = 4.2m
+constexpr int kGridZ = 50;
+constexpr float kVoxelM = 0.15f;
+constexpr int64_t kMinIntervalNs = 180 * U_TIME_1MS_IN_NS;
+constexpr int64_t kMaxPairSkewNs = 5 * U_TIME_1MS_IN_NS;
+constexpr float kMinTransM = 0.10f;
+constexpr float kMinRotRad = 0.12f; // ~7 deg
+constexpr float kMaxAngularSpeed = 1.4f;
+
+inline cv::Matx33d
+quat_to_mat(const struct xrt_quat &q)
+{
+	const double x = q.x, y = q.y, z = q.z, w = q.w;
+	return cv::Matx33d(1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w),
+	                   2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w),
+	                   2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y));
+}
+
+inline float
+quat_angle(const struct xrt_quat &a, const struct xrt_quat &b)
+{
+	float dot = std::fabs(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w);
+	if (dot > 1.0f) {
+		dot = 1.0f;
+	}
+	return 2.0f * std::acos(dot);
+}
+
+void
+decode_bc4_to_mat(const uint8_t *src, size_t size, int w, int h, cv::Mat &dst)
+{
+	dst.create(h, w, CV_8UC1);
+	const int bx = w / 4;
+	const int by = h / 4;
+	if (size < static_cast<size_t>(bx) * static_cast<size_t>(by) * 8) {
+		dst.setTo(0);
+		return;
+	}
+	for (int gy = 0; gy < by; ++gy) {
+		for (int gx = 0; gx < bx; ++gx) {
+			const uint8_t *blk = src + (static_cast<size_t>(gy) * bx + gx) * 8;
+			const int r0 = blk[0];
+			const int r1 = blk[1];
+			uint8_t pal[8];
+			pal[0] = static_cast<uint8_t>(r0);
+			pal[1] = static_cast<uint8_t>(r1);
+			if (r0 > r1) {
+				for (int i = 1; i <= 6; ++i) {
+					pal[i + 1] = static_cast<uint8_t>(((7 - i) * r0 + i * r1 + 3) / 7);
+				}
+			} else {
+				for (int i = 1; i <= 4; ++i) {
+					pal[i + 1] = static_cast<uint8_t>(((5 - i) * r0 + i * r1 + 2) / 5);
+				}
+				pal[6] = 0;
+				pal[7] = 255;
+			}
+			uint64_t bits = 0;
+			for (int b = 0; b < 6; ++b) {
+				bits |= static_cast<uint64_t>(blk[2 + b]) << (8 * b);
+			}
+			for (int py = 0; py < 4; ++py) {
+				uint8_t *row = dst.ptr<uint8_t>(gy * 4 + py) + gx * 4;
+				for (int px = 0; px < 4; ++px) {
+					row[px] = pal[bits & 7u];
+					bits >>= 3;
+				}
+			}
+		}
+	}
+}
+
+void
+frame_to_gray(const struct xrt_frame *f, cv::Mat &dst)
+{
+	if (f->format == XRT_FORMAT_BC4) {
+		decode_bc4_to_mat(f->data, f->size, static_cast<int>(f->width), static_cast<int>(f->height), dst);
+	} else {
+		cv::Mat view(static_cast<int>(f->height), static_cast<int>(f->width), CV_8UC1, f->data);
+		view.copyTo(dst);
+	}
+}
+
+} // namespace
+
+struct u_room_scan_live
+{
+	int src_w = 0;
+	int src_h = 0;
+	int rect_w = 0;
+	int rect_h = 0;
+	double fx = 0.0;
+	double cx = 0.0;
+	double cy = 0.0;
+	double baseline = 0.0;
+	cv::Mat map0x, map0y, map1x, map1y;
+	cv::Matx33d R_head_from_rect0;
+	cv::Vec3d t_head_from_cam0;
+	cv::Ptr<cv::CLAHE> clahe;
+	cv::Ptr<cv::StereoSGBM> sgbm;
+
+	// Voxel grid anchored on first keyframe.
+	bool grid_anchored = false;
+	float min_x = 0.0f, min_y = 0.0f, min_z = 0.0f;
+	std::vector<uint16_t> occ;
+	std::vector<uint16_t> free_vox;
+	uint32_t keyframes_fused = 0;
+
+	// Motion gating (enqueue thread).
+	bool has_last = false;
+	int64_t last_ns = 0;
+	struct xrt_pose last_pose = XRT_POSE_IDENTITY;
+
+	// Worker synchronization.
+	std::mutex queue_mutex;
+	std::condition_variable queue_cv;
+	bool stopping = false;
+	struct xrt_frame *pending_left = nullptr;
+	struct xrt_frame *pending_right = nullptr;
+	struct xrt_pose pending_pose = XRT_POSE_IDENTITY;
+	std::thread worker;
+
+	// Published mesh snapshot.
+	std::mutex mesh_mutex;
+	struct u_room_scan_live_mesh published = {};
+
+	inline size_t
+	vidx(int ix, int iy, int iz) const
+	{
+		return (static_cast<size_t>(ix) * kGridY + static_cast<size_t>(iy)) * kGridZ + static_cast<size_t>(iz);
+	}
+
+	void
+	process_keyframe(const struct xrt_frame *left_f, const struct xrt_frame *right_f, const struct xrt_pose &head_pose)
+	{
+		cv::Mat gray_l, gray_r, rect_l, rect_r, eq_l, eq_r;
+		frame_to_gray(left_f, gray_l);
+		frame_to_gray(right_f, gray_r);
+		cv::remap(gray_l, rect_l, map0x, map0y, cv::INTER_LINEAR, cv::BORDER_CONSTANT);
+		cv::remap(gray_r, rect_r, map1x, map1y, cv::INTER_LINEAR, cv::BORDER_CONSTANT);
+		clahe->apply(rect_l, eq_l);
+		clahe->apply(rect_r, eq_r);
+
+		cv::Mat disp_l_16, disp_r_flip_16, eq_l_flip, eq_r_flip;
+		sgbm->compute(eq_l, eq_r, disp_l_16);
+		cv::flip(eq_l, eq_l_flip, 1);
+		cv::flip(eq_r, eq_r_flip, 1);
+		sgbm->compute(eq_r_flip, eq_l_flip, disp_r_flip_16);
+
+		if (!grid_anchored) {
+			min_x = head_pose.position.x - 0.5f * kGridX * kVoxelM;
+			min_y = head_pose.position.y - 2.4f;
+			min_z = head_pose.position.z - 0.5f * kGridZ * kVoxelM;
+			grid_anchored = true;
+		}
+
+		const cv::Matx33d R_wh = quat_to_mat(head_pose.orientation);
+		const cv::Vec3d t_wh(head_pose.position.x, head_pose.position.y, head_pose.position.z);
+		const cv::Matx33d R_wr = R_wh * R_head_from_rect0;
+		const cv::Vec3d cam_orig = R_wh * t_head_from_cam0 + t_wh;
+
+		std::vector<uint8_t> seen_occ(occ.size(), 0);
+		std::vector<uint8_t> seen_free(occ.size(), 0);
+
+		const int stride = 2;
+		for (int y = 0; y < rect_h; y += stride) {
+			const int16_t *dl_row = disp_l_16.ptr<int16_t>(y);
+			const int16_t *dr_row = disp_r_flip_16.ptr<int16_t>(y);
+			for (int x = 0; x < rect_w; x += stride) {
+				const float d = static_cast<float>(dl_row[x]) / 16.0f;
+				if (d <= 1.5f) {
+					continue;
+				}
+				const int xr = static_cast<int>(std::lround(static_cast<float>(x) - d));
+				if (xr < 0 || xr >= rect_w) {
+					continue;
+				}
+				const float dr = static_cast<float>(dr_row[rect_w - 1 - xr]) / 16.0f;
+				if (std::fabs(d - dr) > 1.5f) {
+					continue;
+				}
+				const double z = (fx * baseline) / static_cast<double>(d);
+				if (z < 0.35 || z > 3.8) {
+					continue;
+				}
+				const cv::Vec3d p_rect((static_cast<double>(x) - cx) * z / fx,
+				                       (static_cast<double>(y) - cy) * z / fx, z);
+				const cv::Vec3d p_w = R_wr * p_rect + cam_orig;
+
+				const int ix = static_cast<int>(std::floor((p_w[0] - min_x) / kVoxelM));
+				const int iy = static_cast<int>(std::floor((p_w[1] - min_y) / kVoxelM));
+				const int iz = static_cast<int>(std::floor((p_w[2] - min_z) / kVoxelM));
+				if (ix >= 0 && ix < kGridX && iy >= 0 && iy < kGridY && iz >= 0 && iz < kGridZ) {
+					seen_occ[vidx(ix, iy, iz)] = 1;
+				}
+				// Carve free space along the ray before the hit.
+				const cv::Vec3d ray = p_w - cam_orig;
+				const double dist = cv::norm(ray);
+				const double max_s = dist - 1.5 * kVoxelM;
+				if (max_s > 0.25 && dist > 1e-4) {
+					const cv::Vec3d dir = ray * (1.0 / dist);
+					for (double s = 0.25; s < max_s; s += kVoxelM) {
+						const cv::Vec3d q = cam_orig + dir * s;
+						const int fx_i = static_cast<int>(std::floor((q[0] - min_x) / kVoxelM));
+						const int fy_i = static_cast<int>(std::floor((q[1] - min_y) / kVoxelM));
+						const int fz_i = static_cast<int>(std::floor((q[2] - min_z) / kVoxelM));
+						if (fx_i >= 0 && fx_i < kGridX && fy_i >= 0 && fy_i < kGridY &&
+						    fz_i >= 0 && fz_i < kGridZ) {
+							seen_free[vidx(fx_i, fy_i, fz_i)] = 1;
+						}
+					}
+				}
+			}
+		}
+
+		for (size_t i = 0; i < occ.size(); ++i) {
+			if (seen_occ[i] && occ[i] < 65535) {
+				occ[i]++;
+			}
+			if (seen_free[i] && free_vox[i] < 65535) {
+				free_vox[i]++;
+			}
+		}
+		keyframes_fused++;
+		rebuild_mesh(head_pose.position);
+	}
+
+	void
+	rebuild_mesh(const struct xrt_vec3 &head_pos)
+	{
+		const uint16_t req = keyframes_fused < 2 ? 1 : 2;
+		auto is_occ = [&](int x, int y, int z) -> bool {
+			if (x < 0 || x >= kGridX || y < 0 || y >= kGridY || z < 0 || z >= kGridZ) {
+				return false;
+			}
+			const size_t i = vidx(x, y, z);
+			return occ[i] >= req && static_cast<float>(occ[i]) >= 0.25f * static_cast<float>(free_vox[i]);
+		};
+
+		// 1. Estimate floor_y as the lowest strong upward-facing horizontal surface below the head.
+		int slice_counts[kGridY] = {0};
+		for (int ix = 0; ix < kGridX; ++ix) {
+			for (int iy = 0; iy < kGridY - 1; ++iy) {
+				for (int iz = 0; iz < kGridZ; ++iz) {
+					if (is_occ(ix, iy, iz) && !is_occ(ix, iy + 1, iz)) {
+						slice_counts[iy]++;
+					}
+				}
+			}
+		}
+		const int lo = std::max(1, static_cast<int>(std::floor((head_pos.y - 2.3f - min_y) / kVoxelM)));
+		const int hi = std::min(kGridY - 2, static_cast<int>(std::ceil((head_pos.y - 0.7f - min_y) / kVoxelM)));
+		int max_sup = 0;
+		for (int iy = lo; iy <= hi; ++iy) {
+			max_sup = std::max(max_sup, slice_counts[iy - 1] + slice_counts[iy] + slice_counts[iy + 1]);
+		}
+		bool has_floor = false;
+		float est_floor = 0.0f;
+		const int thresh = std::max(12, max_sup / 4);
+		for (int iy = lo; iy <= hi; ++iy) {
+			int sup = slice_counts[iy - 1] + slice_counts[iy] + slice_counts[iy + 1];
+			if (sup >= thresh) {
+				while (iy + 1 <= hi &&
+				       slice_counts[iy] + slice_counts[iy + 1] + slice_counts[iy + 2] >= sup) {
+					++iy;
+					sup = slice_counts[iy - 1] + slice_counts[iy] + slice_counts[iy + 1];
+				}
+				float wsum = 0.0f, ysum = 0.0f;
+				for (int k = iy - 1; k <= iy + 1; ++k) {
+					wsum += static_cast<float>(slice_counts[k]);
+					ysum += static_cast<float>(slice_counts[k]) * (min_y + (k + 0.5f) * kVoxelM);
+				}
+				if (wsum > 0.0f) {
+					has_floor = true;
+					est_floor = ysum / wsum;
+				}
+				break;
+			}
+		}
+
+		// 2. Extract exposed surface quads -> triangles, prioritized by distance to head.
+		struct ScoredTri
+		{
+			float dist_sq;
+			struct u_room_scan_triangle tri;
+		};
+		std::vector<ScoredTri> tris;
+		tris.reserve(2048);
+
+		struct FaceDef
+		{
+			int dx, dy, dz;
+			int c[4][3];
+		};
+		static const FaceDef kFaces[6] = {
+		    {1, 0, 0, {{1, 0, 0}, {1, 1, 0}, {1, 1, 1}, {1, 0, 1}}},
+		    {-1, 0, 0, {{0, 0, 1}, {0, 1, 1}, {0, 1, 0}, {0, 0, 0}}},
+		    {0, 1, 0, {{0, 1, 0}, {0, 1, 1}, {1, 1, 1}, {1, 1, 0}}},
+		    {0, -1, 0, {{0, 0, 1}, {0, 0, 0}, {1, 0, 0}, {1, 0, 1}}},
+		    {0, 0, 1, {{0, 0, 1}, {1, 0, 1}, {1, 1, 1}, {0, 1, 1}}},
+		    {0, 0, -1, {{1, 0, 0}, {0, 0, 0}, {0, 1, 0}, {1, 1, 0}}},
+		};
+
+		for (int ix = 0; ix < kGridX; ++ix) {
+			for (int iy = 0; iy < kGridY; ++iy) {
+				for (int iz = 0; iz < kGridZ; ++iz) {
+					if (!is_occ(ix, iy, iz)) {
+						continue;
+					}
+					const float cx_w = min_x + (ix + 0.5f) * kVoxelM;
+					const float cy_w = min_y + (iy + 0.5f) * kVoxelM;
+					const float cz_w = min_z + (iz + 0.5f) * kVoxelM;
+					const float ddx = cx_w - head_pos.x;
+					const float ddy = cy_w - head_pos.y;
+					const float ddz = cz_w - head_pos.z;
+					const float d2 = ddx * ddx + ddy * ddy + ddz * ddz;
+					if (d2 > 12.25f) { // > 3.5 m
+						continue;
+					}
+					for (const auto &f : kFaces) {
+						if (is_occ(ix + f.dx, iy + f.dy, iz + f.dz)) {
+							continue;
+						}
+						// Only emit faces oriented roughly toward the head.
+						const float facing = f.dx * (-ddx) + f.dy * (-ddy) + f.dz * (-ddz);
+						if (facing <= 0.0f) {
+							continue;
+						}
+						struct xrt_vec3 p[4];
+						for (int k = 0; k < 4; ++k) {
+							p[k] = {min_x + (ix + f.c[k][0]) * kVoxelM,
+							        min_y + (iy + f.c[k][1]) * kVoxelM,
+							        min_z + (iz + f.c[k][2]) * kVoxelM};
+						}
+						tris.push_back({d2, {{p[0], p[1], p[2]}}});
+						tris.push_back({d2, {{p[0], p[2], p[3]}}});
+					}
+				}
+			}
+		}
+
+		if (tris.size() > U_ROOM_SCAN_LIVE_MAX_TRIANGLES) {
+			std::nth_element(tris.begin(), tris.begin() + U_ROOM_SCAN_LIVE_MAX_TRIANGLES, tris.end(),
+			                 [](const ScoredTri &a, const ScoredTri &b) { return a.dist_sq < b.dist_sq; });
+			tris.resize(U_ROOM_SCAN_LIVE_MAX_TRIANGLES);
+		}
+
+		std::lock_guard<std::mutex> lock(mesh_mutex);
+		published.triangle_count = static_cast<uint32_t>(tris.size());
+		for (size_t i = 0; i < tris.size(); ++i) {
+			published.triangles[i] = tris[i].tri;
+		}
+		published.has_floor_y = has_floor;
+		published.floor_y = est_floor;
+		published.keyframes_fused = keyframes_fused;
+	}
+
+	void
+	worker_loop()
+	{
+		while (true) {
+			struct xrt_frame *lf = nullptr;
+			struct xrt_frame *rf = nullptr;
+			struct xrt_pose pose = XRT_POSE_IDENTITY;
+			{
+				std::unique_lock<std::mutex> lock(queue_mutex);
+				queue_cv.wait(lock, [&]() { return stopping || pending_left != nullptr; });
+				if (pending_left == nullptr) {
+					break;
+				}
+				lf = pending_left;
+				rf = pending_right;
+				pose = pending_pose;
+				pending_left = nullptr;
+				pending_right = nullptr;
+			}
+			process_keyframe(lf, rf, pose);
+			xrt_frame_reference(&lf, nullptr);
+			xrt_frame_reference(&rf, nullptr);
+		}
+	}
+};
+
+struct u_room_scan_live *
+u_room_scan_live_create(const struct u_passthrough_calibration *cal, uint32_t width, uint32_t height)
+{
+	if (cal == nullptr || width < 64 || height < 64) {
+		return nullptr;
+	}
+	auto *live = new u_room_scan_live();
+	live->src_w = static_cast<int>(width);
+	live->src_h = static_cast<int>(height);
+	live->rect_w = 256;
+	live->rect_h = 254;
+
+	cv::Mat K[2], D[2];
+	cv::Matx33d R_h_cv[2];
+	cv::Vec3d t_h[2];
+	const cv::Matx33d xrt_from_cv(1, 0, 0, 0, -1, 0, 0, 0, -1);
+	for (int i = 0; i < 2; ++i) {
+		const auto &c = cal->cameras[i];
+		if (c.fx <= 0.0 || c.fy <= 0.0) {
+			delete live;
+			return nullptr;
+		}
+		K[i] = cv::Mat(cv::Matx33d(c.fx, 0, c.cx, 0, c.fy, c.cy, 0, 0, 1));
+		D[i] = cv::Mat(cv::Vec4d(c.k[0], c.k[1], c.k[2], c.k[3]));
+		R_h_cv[i] = quat_to_mat(c.head_from_camera.orientation) * xrt_from_cv;
+		t_h[i] = cv::Vec3d(c.head_from_camera.position.x, c.head_from_camera.position.y,
+		                   c.head_from_camera.position.z);
+	}
+
+	const cv::Matx33d R = R_h_cv[1].t() * R_h_cv[0];
+	const cv::Vec3d T = R_h_cv[1].t() * (t_h[0] - t_h[1]);
+	live->baseline = cv::norm(T);
+	if (live->baseline < 0.01) {
+		delete live;
+		return nullptr;
+	}
+
+	cv::Mat R0, R1, P0_cv, P1_cv, Q;
+	cv::fisheye::stereoRectify(K[0], D[0], K[1], D[1], cv::Size(live->src_w, live->src_h), cv::Mat(R), cv::Mat(T),
+	                           R0, R1, P0_cv, P1_cv, Q, cv::CALIB_ZERO_DISPARITY,
+	                           cv::Size(live->rect_w, live->rect_h), 0.0, 1.0);
+	const double tx_sign = P1_cv.at<double>(0, 3) < 0.0 ? -1.0 : 1.0;
+	live->fx = 0.43 * static_cast<double>(live->rect_w);
+	live->cx = 0.5 * static_cast<double>(live->rect_w);
+	live->cy = 0.5 * static_cast<double>(live->rect_h);
+	cv::Mat P0(cv::Matx34d(live->fx, 0, live->cx, 0, 0, live->fx, live->cy, 0, 0, 0, 1, 0));
+	cv::Mat P1(cv::Matx34d(live->fx, 0, live->cx, tx_sign * live->fx * live->baseline, 0, live->fx, live->cy, 0, 0,
+	                       0, 1, 0));
+	cv::fisheye::initUndistortRectifyMap(K[0], D[0], R0, P0, cv::Size(live->rect_w, live->rect_h), CV_32FC1,
+	                                     live->map0x, live->map0y);
+	cv::fisheye::initUndistortRectifyMap(K[1], D[1], R1, P1, cv::Size(live->rect_w, live->rect_h), CV_32FC1,
+	                                     live->map1x, live->map1y);
+
+	cv::Matx33d R0m;
+	R0.copyTo(R0m);
+	live->R_head_from_rect0 = R_h_cv[0] * R0m.t();
+	live->t_head_from_cam0 = t_h[0];
+	live->clahe = cv::createCLAHE(3.0, cv::Size(8, 8));
+	live->sgbm = cv::StereoSGBM::create(0, 48, 5, 8 * 25, 32 * 25, 1, 10, 60, 2, cv::StereoSGBM::MODE_SGBM_3WAY);
+
+	const size_t total_vox = static_cast<size_t>(kGridX) * kGridY * kGridZ;
+	live->occ.assign(total_vox, 0);
+	live->free_vox.assign(total_vox, 0);
+
+	live->worker = std::thread(&u_room_scan_live::worker_loop, live);
+	return live;
+}
+
+void
+u_room_scan_live_destroy(struct u_room_scan_live **ptr)
+{
+	if (ptr == nullptr || *ptr == nullptr) {
+		return;
+	}
+	struct u_room_scan_live *live = *ptr;
+	*ptr = nullptr;
+	{
+		std::lock_guard<std::mutex> lock(g_active_mutex);
+		if (g_active_live == live) {
+			g_active_live = nullptr;
+		}
+	}
+	{
+		std::lock_guard<std::mutex> lock(live->queue_mutex);
+		live->stopping = true;
+		xrt_frame_reference(&live->pending_left, nullptr);
+		xrt_frame_reference(&live->pending_right, nullptr);
+	}
+	live->queue_cv.notify_one();
+	if (live->worker.joinable()) {
+		live->worker.join();
+	}
+	delete live;
+}
+
+bool
+u_room_scan_live_enqueue(struct u_room_scan_live *live,
+                         struct xrt_frame *left,
+                         struct xrt_frame *right,
+                         const struct xrt_space_relation *head_relation)
+{
+	if (live == nullptr || left == nullptr || right == nullptr || head_relation == nullptr) {
+		return false;
+	}
+	if (left->width != static_cast<uint32_t>(live->src_w) || left->height != static_cast<uint32_t>(live->src_h) ||
+	    right->width != left->width || right->height != left->height || left->format != right->format ||
+	    (left->format != XRT_FORMAT_BC4 && left->format != XRT_FORMAT_L8)) {
+		return false;
+	}
+	if (std::llabs(left->timestamp - right->timestamp) >= kMaxPairSkewNs) {
+		return false;
+	}
+	const enum xrt_space_relation_flags required = static_cast<enum xrt_space_relation_flags>(
+	    XRT_SPACE_RELATION_POSITION_VALID_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT |
+	    XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT);
+	if ((head_relation->relation_flags & required) != required) {
+		return false;
+	}
+	if ((head_relation->relation_flags & XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT) != 0 &&
+	    m_vec3_len(head_relation->angular_velocity) > kMaxAngularSpeed) {
+		return false;
+	}
+	if (live->has_last) {
+		if (left->timestamp - live->last_ns < kMinIntervalNs) {
+			return false;
+		}
+		const float dist = m_vec3_len(m_vec3_sub(head_relation->pose.position, live->last_pose.position));
+		const float ang = quat_angle(head_relation->pose.orientation, live->last_pose.orientation);
+		if (dist < kMinTransM && ang < kMinRotRad) {
+			return false;
+		}
+	}
+
+	std::lock_guard<std::mutex> lock(live->queue_mutex);
+	if (live->stopping || live->pending_left != nullptr) {
+		return false;
+	}
+	xrt_frame_reference(&live->pending_left, left);
+	xrt_frame_reference(&live->pending_right, right);
+	live->pending_pose = head_relation->pose;
+	live->has_last = true;
+	live->last_ns = left->timestamp;
+	live->last_pose = head_relation->pose;
+	live->queue_cv.notify_one();
+	return true;
+}
+
+void
+u_room_scan_live_snapshot(struct u_room_scan_live *live, struct u_room_scan_live_mesh *out)
+{
+	if (out == nullptr) {
+		return;
+	}
+	if (live == nullptr) {
+		std::memset(out, 0, sizeof(*out));
+		return;
+	}
+	std::lock_guard<std::mutex> lock(live->mesh_mutex);
+	*out = live->published;
+}
+
+#endif // XRT_HAVE_OPENCV

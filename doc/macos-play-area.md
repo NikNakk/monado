@@ -117,3 +117,20 @@ You can verify the scanner without hardware using:
 ```sh
 .venv/bin/python scripts/psvr2_room_scan.py --self-test
 ```
+
+Pass `--auto-floor` to estimate `floor_y` from the lowest horizontal surface
+cluster below the head, and `--out-mesh-obj /path/to/room.obj` to export a
+triangulated surface mesh.
+
+### Live room-mesh preview and guided Sense self-calibration
+
+* Set `XRT_MACOS_ROOM_SCAN_LIVE=1` alongside `PSVR2_CAMERA_STREAMS=1`,
+  `XRT_MACOS_WSI_PASSTHROUGH=1`, and `XRT_MACOS_PLAY_AREA=1` to run the
+  background stereo room-mesh scanner while editing the play area. It projects
+  world-space surface triangles over passthrough as you look around and
+  continuously estimates the floor elevation.
+* `scripts/psvr2_sense_self_calibrate.py` refines a 4-camera mode-4 Sense
+  calibration (`head_from_cam1..3` extrinsics and `cx/cy`, holding `k1..k4`
+  fixed to the nominal Sony lens profile) from multi-camera IF8 LED ring
+  observations starting from a nominal PS VR2 calibration. Verify without a
+  second headset using `.venv/bin/python scripts/psvr2_sense_self_calibrate.py --self-test`.

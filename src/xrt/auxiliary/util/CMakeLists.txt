@@ -315,6 +315,13 @@ if(XRT_HAVE_OPENCV)
 	target_include_directories(aux_util_scribble SYSTEM PRIVATE ${OpenCV_INCLUDE_DIRS})
 endif()
 
+add_library(aux_util_room_scan STATIC u_room_scan_live.cpp u_room_scan_live.h)
+target_link_libraries(aux_util_room_scan PUBLIC aux-includes aux_util)
+if(XRT_HAVE_OPENCV)
+	target_link_libraries(aux_util_room_scan PRIVATE ${OpenCV_LIBRARIES})
+	target_include_directories(aux_util_room_scan SYSTEM PRIVATE ${OpenCV_INCLUDE_DIRS})
+endif()
+
 if(APPLE)
 	target_sources(aux_util PRIVATE u_gpu_trace_scope.c u_gpu_trace_macos.c u_gpu_trace_present.c)
 endif()

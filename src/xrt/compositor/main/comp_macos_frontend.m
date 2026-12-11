@@ -10,6 +10,7 @@
 #include "util/u_macos_hosted_client.h"
 #include "util/u_misc.h"
 #include "util/u_play_area.h"
+#include "util/u_room_scan_live.h"
 #include "math/m_api.h"
 
 #import <QuartzCore/QuartzCore.h>
@@ -759,6 +760,27 @@ play_area_line(CGMutablePathRef path,
 	}
 }
 
+static void
+play_area_triangle(CGMutablePathRef path,
+                   struct xrt_device *head,
+                   uint32_t eye,
+                   const struct xrt_pose *eye_from_world,
+                   const struct xrt_fov *fov,
+                   CGSize size,
+                   const struct u_room_scan_triangle *tri)
+{
+	CGPoint p[3];
+	for (uint32_t k = 0; k < 3; k++) {
+		if (!play_area_project(head, eye, eye_from_world, fov, tri->v[k], size, &p[k])) {
+			return;
+		}
+	}
+	CGPathMoveToPoint(path, NULL, p[0].x, p[0].y);
+	CGPathAddLineToPoint(path, NULL, p[1].x, p[1].y);
+	CGPathAddLineToPoint(path, NULL, p[2].x, p[2].y);
+	CGPathCloseSubpath(path);
+}
+
 void
 comp_macos_frontend_draw_play_area(struct comp_macos_frontend *cwm,
                                    const struct u_play_area_view *view,
@@ -789,12 +811,23 @@ comp_macos_frontend_draw_play_area(struct comp_macos_frontend *cwm,
 			cwm->play_area_layer.geometryFlipped = YES;
 			struct xrt_device *head = cwm->c->xdev;
 			const struct u_play_area_polygon *polygon = &view->polygon;
+			struct u_room_scan_live_mesh live_mesh;
+			const bool has_live_mesh = view->editing && u_room_scan_live_snapshot_active(&live_mesh);
 			CGMutablePathRef path = CGPathCreateMutable();
 			for (uint32_t eye = 0; eye < 2; eye++) {
 				struct xrt_pose eye_from_world;
 				math_pose_invert(&eye_poses[eye], &eye_from_world);
 				const struct xrt_fov *fov = &fovs[eye];
-				const float y = polygon->floor_y;
+				const float y =
+				    (has_live_mesh && live_mesh.has_floor_y && polygon->count == 0)
+				        ? live_mesh.floor_y
+				        : polygon->floor_y;
+				if (has_live_mesh) {
+					for (uint32_t t = 0; t < live_mesh.triangle_count; t++) {
+						play_area_triangle(path, head, eye, &eye_from_world, fov, size,
+						                   &live_mesh.triangles[t]);
+					}
+				}
 				if (view->editing) {
 					const float x = floorf(eye_poses[eye].position.x * 2) * 0.5f;
 					const float z = floorf(eye_poses[eye].position.z * 2) * 0.5f;

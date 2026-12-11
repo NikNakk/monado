@@ -5,7 +5,9 @@
 #include "util/u_frame.h"
 #include "util/u_play_area.h"
 #include "util/u_room_scan_capture.h"
+#include "util/u_room_scan_live.h"
 #include "catch_amalgamated.hpp"
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <string>
@@ -208,4 +210,63 @@ TEST_CASE("A live scan preview saves its polygon only on confirmation", "[macos]
 	unlink(candidate_path.c_str());
 	unlink(saved_path.c_str());
 	rmdir(dir);
+}
+
+TEST_CASE("Live stereo room scanner produces world-space triangles on a background thread", "[macos][room-scan-live]")
+{
+	u_passthrough_calibration cal{};
+	for (int i = 0; i < 2; ++i) {
+		cal.cameras[i].fx = 240.0;
+		cal.cameras[i].fy = 240.0;
+		cal.cameras[i].cx = 128.0;
+		cal.cameras[i].cy = 127.0;
+		cal.cameras[i].head_from_camera.orientation = {0, 0, 0, 1};
+		cal.cameras[i].head_from_camera.position = {i == 0 ? -0.07f : 0.07f, 0.0f, 0.0f};
+	}
+	u_room_scan_live *live = u_room_scan_live_create(&cal, 256, 254);
+	REQUIRE(live != nullptr);
+
+	xrt_frame *left = nullptr;
+	xrt_frame *right = nullptr;
+	u_frame_create_one_off(XRT_FORMAT_L8, 256, 254, &left);
+	u_frame_create_one_off(XRT_FORMAT_L8, 256, 254, &right);
+	REQUIRE(left != nullptr);
+	REQUIRE(right != nullptr);
+
+	// Textured fronto-parallel wall at disparity = 14 px (~1.1 m).
+	for (uint32_t y = 0; y < 254; ++y) {
+		for (uint32_t x = 0; x < 256; ++x) {
+			uint8_t val = static_cast<uint8_t>(
+			    128 + 60 * std::sin(x * 0.35) * std::cos(y * 0.29) + 35 * std::sin((x + y) * 0.53));
+			left->data[y * 256 + x] = val;
+			if (x >= 14) {
+				right->data[y * 256 + (x - 14)] = val;
+			}
+		}
+	}
+	left->timestamp = right->timestamp = 1000000000LL;
+
+	xrt_space_relation rel{};
+	rel.relation_flags = static_cast<xrt_space_relation_flags>(
+	    XRT_SPACE_RELATION_POSITION_VALID_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT |
+	    XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT);
+	rel.pose.orientation = {0, 0, 0, 1};
+	rel.pose.position = {0.0f, 1.6f, 0.0f};
+
+	REQUIRE(u_room_scan_live_enqueue(live, left, right, &rel));
+	xrt_frame_reference(&left, nullptr);
+	xrt_frame_reference(&right, nullptr);
+
+	u_room_scan_live_mesh mesh{};
+	for (int i = 0; i < 200; ++i) {
+		u_room_scan_live_snapshot(live, &mesh);
+		if (mesh.keyframes_fused >= 1) {
+			break;
+		}
+		usleep(5000);
+	}
+	CHECK(mesh.keyframes_fused == 1);
+	CHECK(mesh.triangle_count > 0);
+	u_room_scan_live_destroy(&live);
+	CHECK(live == nullptr);
 }

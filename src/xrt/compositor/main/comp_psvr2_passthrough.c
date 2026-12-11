@@ -7,6 +7,7 @@
 #include "util/u_passthrough_calibration.h"
 #include "util/u_play_area.h"
 #include "util/u_room_scan_capture.h"
+#include "util/u_room_scan_live.h"
 #include "util/u_frame_share.h"
 #include "util/u_time.h"
 #include "math/m_api.h"
@@ -27,6 +28,7 @@ DEBUG_GET_ONCE_NUM_OPTION(macos_passthrough_convergence_milli, "XRT_MACOS_PASSTH
 DEBUG_GET_ONCE_NUM_OPTION(macos_passthrough_depth_mm, "XRT_MACOS_PASSTHROUGH_DEPTH_MM", 0)
 DEBUG_GET_ONCE_NUM_OPTION(macos_passthrough_brightness_percent, "XRT_MACOS_PASSTHROUGH_BRIGHTNESS_PERCENT", 160)
 DEBUG_GET_ONCE_NUM_OPTION(macos_room_scan_max_keyframes, "XRT_MACOS_ROOM_SCAN_MAX_KEYFRAMES", 60)
+DEBUG_GET_ONCE_BOOL_OPTION(macos_room_scan_live, "XRT_MACOS_ROOM_SCAN_LIVE", false)
 
 struct psvr2_passthrough_sink
 {
@@ -52,7 +54,9 @@ struct comp_psvr2_passthrough
 	atomic_bool passthrough_shutdown;
 	bool passthrough_sinks_attached;
 	struct u_room_scan_capture room_scan_capture;
+	struct u_room_scan_live *room_scan_live;
 	int64_t room_scan_last_seen_ns;
+	int64_t room_scan_live_last_seen_ns;
 };
 
 static void
@@ -301,6 +305,14 @@ comp_psvr2_passthrough_create(struct comp_compositor *c, bool is_service)
 				          pt->room_scan_capture.dir, pt->room_scan_capture.max_keyframes);
 			}
 		}
+		if (debug_get_bool_option_macos_room_scan_live() && pt->passthrough_calibration.cameras[0].fx > 0.0) {
+			pt->room_scan_live = u_room_scan_live_create(
+			    &pt->passthrough_calibration, PSVR2_PASSTHROUGH_WIDTH, PSVR2_PASSTHROUGH_HEIGHT);
+			if (pt->room_scan_live != NULL) {
+				u_room_scan_live_set_active(pt->room_scan_live);
+				COMP_INFO(pt->c, "Opt-in live stereo room-mesh scanner enabled");
+			}
+		}
 	}
 	return pt;
 fail:
@@ -362,6 +374,16 @@ comp_psvr2_passthrough_sample(struct comp_psvr2_passthrough *pt,
 				u_room_scan_capture_enqueue(&pt->room_scan_capture, sample->frames[0], sample->frames[1],
 				                            &relation, has_floor_y, floor_y);
 			}
+		}
+	}
+	if (pt->room_scan_live != NULL && sample->frames[0]->timestamp != pt->room_scan_live_last_seen_ns) {
+		pt->room_scan_live_last_seen_ns = sample->frames[0]->timestamp;
+		struct xrt_space_relation relation = XRT_SPACE_RELATION_ZERO;
+		struct xrt_device *head = pt->c->xdev;
+		if (xrt_device_get_tracked_pose(head, XRT_INPUT_GENERIC_HEAD_POSE, sample->frames[0]->timestamp,
+		                                &relation) == XRT_SUCCESS) {
+			(void)u_room_scan_live_enqueue(pt->room_scan_live, sample->frames[0], sample->frames[1],
+			                               &relation);
 		}
 	}
 	for (uint32_t eye = 0; eye < 2; eye++) {
@@ -464,6 +486,7 @@ comp_psvr2_passthrough_destroy(struct comp_psvr2_passthrough **ptr)
 	}
 #endif
 	u_room_scan_capture_destroy(&pt->room_scan_capture);
+	u_room_scan_live_destroy(&pt->room_scan_live);
 	for (uint32_t eye = 0; eye < 2; eye++) {
 		xrt_frame_reference(&pt->passthrough_frames[eye], NULL);
 		free(pt->maps[eye]);

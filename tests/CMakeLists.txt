@@ -113,6 +113,7 @@ endforeach()
 
 if(APPLE)
 	target_sources(tests_macos_presenter PRIVATE ../src/xrt/compositor/main/comp_macos_presenter.c)
+	target_link_libraries(tests_macos_presenter PRIVATE aux_util_room_scan)
 	foreach(mode native wsi wsi-adaptive invalid)
 		add_test(NAME tests_macos_presenter_${mode} COMMAND tests_macos_presenter "[presenter-runtime]")
 		set_tests_properties(tests_macos_presenter_${mode} PROPERTIES
