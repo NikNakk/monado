@@ -537,7 +537,7 @@ compositor_layer_passthrough(struct xrt_compositor *xc, struct xrt_device *xdev,
 
 	/*
 	 * Keep camera-backed passthrough outside the Vulkan layer renderer.
-	 * The macOS PS VR2 target composites it in Metal at presentation time.
+	 * The macOS PS VR2 target blends the camera at presentation time.
 	 * Pause state is serialised by the OpenXR/IPC layer data.
 	 */
 	c->passthrough_active = !data->passthrough.xrt_pt.paused && !data->passthrough.xrt_pl.paused;

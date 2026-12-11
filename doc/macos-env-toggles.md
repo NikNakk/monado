@@ -36,7 +36,7 @@ validation and limitations.
 | `XRT_MACOS_PANEL_PROFILE` | unset | Absolute path to an experimental panel response profile. Requires `XRT_MACOS_PRESENTER=native` and `XRT_COMPOSITOR_COMPUTE=0`. See [calibrated panel mapping](macos-psvr2-panel-mapping.md). |
 | `XRT_MACOS_10BIT` | `0` | `1`: the WSI presenter with the graphics compositor prefers a packed 10-bit sRGB-tagged swapchain (the mesh shader does the sRGB encoding), and the Metal client also lists `RGBA16Float`, last. Set it for the service and the client. A single projection layer keeps its precision; other layers still go through 8-bit scratch images. No HDR signalling. On 29 November 2026 (`170bf7be7`, PS VR2, 90 Hz, KosmicKrisp, service compositor) the layer was `BGR10A2Unorm` and the wearer saw a clear difference between 8-bit and FP16 sources in `psvr2-openxr-test --bit-depth-image`. Matched 8-bit output (one run each, FP16 source in both): compositor GPU p50 1.18 ms against 1.20 ms for 10-bit, and 2.9% against 2.4% of submits more than 1.5 periods apart. Display feedback was off, so on-screen times were not measured. In the 8-bit control both sources stayed banded, with the bands slightly shifted between them, while 10-bit output had made the FP16 source smooth. |
 | `XRT_MACOS_WSI_GENERIC_LATCH_US` | `0` | With `wsi-adaptive`, how long after the desired present time GPU work may finish. |
-| `XRT_MACOS_WSI_PASSTHROUGH` | `0` | Enable GPU-ordered Vulkan camera composition with the compute compositor. |
+| `XRT_MACOS_WSI_PASSTHROUGH` | `0` | Enable GPU-ordered Vulkan camera composition on WSI. Graphics is the default. |
 | `SIMULATED_DESKTOP` | `0` | Run the simulated HMD in a window on the built-in display, steered with the trackpad. Implies `SIMULATED_ENABLE`. With `QWERTY_ENABLE=1`, the window drives qwerty's HMD and controllers instead. See [the desktop simulation note](macos-desktop-simulation.md). |
 | `QWERTY_SCRIPT` | unset | Timed scripted desktop input for unattended runs: comma-separated `<seconds><+\|-><name>` events (`lctrl`, `lshift`, `lalt`, `left`, `middle`, `right` or a USB HID key usage), timed from the first input handler's registration. Example: `40+lctrl,40.1+left,40.6-left,40.7-lctrl` clicks the left controller's trigger. `QWERTY_SCRIPT_REPEAT` (seconds) repeats the list. |
 
@@ -60,9 +60,11 @@ are only render targets.
 The earlier direct-storage implementation was WindowServer-composited and
 failed moving-head checks; visual quality and direct scanout of the candidate
 remain unvalidated. `XRT_MACOS_GPU_QUEUE_PRIORITY` now applies to it too.
-WSI passthrough defaults to compute. With an explicit `XRT_COMPOSITOR_COMPUTE=0`,
-the graphics target remains usable but passthrough creation returns unsupported:
-the graphics path's opaque alpha would hide the camera.
+WSI passthrough works with the default graphics compositor or explicit
+`XRT_COMPOSITOR_COMPUTE=0`. When the camera layer is active, graphics
+composites application layers into a transparent image and carries alpha
+through lens distortion. Enabling graphics passthrough selects 8-bit sRGB.
+`XRT_COMPOSITOR_COMPUTE=1` still selects the compute path.
 Native presentation defaults are unchanged pending the calibrated WSI camera
 visual check. The [Vulkan replacement](macos-wsi-vulkan-passthrough.md) removes
 the blocking Metal bridge and its `XRT_MACOS_WSI_PASSTHROUGH_VERIFY` /

@@ -676,6 +676,7 @@ create_images(struct comp_target *ct, const struct comp_target_create_images_inf
 	struct comp_window_macos_wsi *w = from_target(ct);
 	struct comp_target_create_images_info fifo = *info;
 	ct->passthrough_unsupported = true;
+	ct->passthrough_requires_graphics_alpha = false;
 	if (!comp_vulkan_passthrough_destroy(&w->passthrough)) {
 		w->display_lost = true;
 		return;
@@ -683,11 +684,11 @@ create_images(struct comp_target *ct, const struct comp_target_create_images_inf
 	if (!destroy_output(w)) {
 		return;
 	}
-	bool private_output = ct->c->settings.use_compute;
+	bool camera_enabled = debug_get_bool_option_macos_wsi_passthrough();
+	bool private_output = ct->c->settings.use_compute || camera_enabled;
 	if (private_output) {
-		// Compute shaders write private images, never Metal drawables. A
-		// full-screen fragment pass (plain or camera blend) then renders each
-		// drawable, which is only ever a render target, as with graphics.
+		// Keep shader writes and the camera's application texture off the
+		// Metal drawable. The final fragment pass writes the drawable.
 		fifo.image_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 	}
 	fifo.present_mode = VK_PRESENT_MODE_FIFO_KHR;
@@ -715,7 +716,7 @@ create_images(struct comp_target *ct, const struct comp_target_create_images_inf
 		struct comp_target_image *images = U_TYPED_ARRAY_CALLOC(struct comp_target_image, ct->image_count);
 		if (w->output == NULL || images == NULL) {
 			free(images);
-			COMP_ERROR(ct->c, "Could not create private WSI compute output");
+			COMP_ERROR(ct->c, "Could not create private WSI output");
 			w->display_lost = true;
 			return;
 		}
@@ -727,10 +728,12 @@ create_images(struct comp_target *ct, const struct comp_target_create_images_inf
 		for (uint32_t i = 0; i < ct->image_count; i++) {
 			images[i].handle = render_output_image(w->output, i);
 			images[i].view = render_output_view(w->output, i);
-			images[i].storage_view = images[i].view;
+			if (ct->c->settings.use_compute) {
+				images[i].storage_view = images[i].view;
+			}
 		}
-		COMP_INFO(ct->c, "WSI compute output: %u private images, fragment pass to presentation images",
-		          ct->image_count);
+		COMP_INFO(ct->c, "WSI %s output: %u private images, fragment pass to presentation images",
+		          ct->c->settings.use_compute ? "compute" : "graphics", ct->image_count);
 	}
 	if (w->display_link != NULL && !comp_macos_display_link_running(w->display_link)) {
 		if (!comp_macos_display_link_start(w->display_link)) {
@@ -738,24 +741,15 @@ create_images(struct comp_target *ct, const struct comp_target_create_images_inf
 			return;
 		}
 	}
-	ct->passthrough_unsupported = true;
-	if (debug_get_bool_option_macos_wsi_passthrough() && !ct->c->settings.use_compute) {
-		// Graphics writes opaque alpha, so the bridge cannot reveal the camera.
-		// Keep create_passthrough returning unsupported rather than hiding it behind the app.
-		COMP_WARN(ct->c,
-		          "WSI passthrough requires the compute compositor; passthrough is unsupported with "
-		          "XRT_COMPOSITOR_COMPUTE=0");
-	} else if (debug_get_bool_option_macos_wsi_passthrough()) {
+	if (camera_enabled) {
 		VkImageView destinations[XRT_MAX_SWAPCHAIN_IMAGES];
-		for (uint32_t i = 0; w->swapchain_images != NULL && i < ct->image_count; i++) {
+		for (uint32_t i = 0; i < ct->image_count; i++) {
 			destinations[i] = w->swapchain_images[i].view;
 		}
-		// The camera pass reads the private compute output and renders the drawable.
-		w->passthrough = w->swapchain_images == NULL
-		                     ? NULL
-		                     : comp_vulkan_passthrough_create(ct, queue, w->hosted_client == NULL, destinations,
-		                                                      VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+		w->passthrough = comp_vulkan_passthrough_create(ct, queue, w->hosted_client == NULL, destinations,
+		                                                VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 		ct->passthrough_unsupported = w->passthrough == NULL;
+		ct->passthrough_requires_graphics_alpha = w->passthrough != NULL && !ct->c->settings.use_compute;
 		if (w->passthrough == NULL) {
 			COMP_ERROR(ct->c, "Could not initialize Vulkan camera composition");
 		}
@@ -938,7 +932,7 @@ present(struct comp_target *ct,
 		}
 	}
 	// The camera pass already rendered the drawable; otherwise (no passthrough,
-	// or no fresh camera frame) render the private compute output into it.
+	// or no fresh camera frame) render the private output into it.
 	if (w->output != NULL && !camera_presented) {
 		VkResult rendered = render_output_present(w->output, index, ct->semaphores.render_complete);
 		if (rendered != VK_SUCCESS) {

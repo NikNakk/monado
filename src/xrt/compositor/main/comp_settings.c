@@ -116,10 +116,9 @@ comp_settings_init(struct comp_settings *s, struct xrt_device *xdev)
 	 * Keep the validated graphics WSI default. Explicit compute now renders
 	 * into private images and copies to the WSI images, like the native
 	 * target's separation of rendering from presentation. Its visual quality
-	 * still needs hardware validation. Passthrough needs compute's alpha.
+	 * still needs hardware validation.
 	 */
-	if (comp_macos_presenter_is_wsi() && !debug_get_bool_option_macos_wsi_passthrough() &&
-	    getenv("XRT_COMPOSITOR_COMPUTE") == NULL) {
+	if (comp_macos_presenter_is_wsi() && getenv("XRT_COMPOSITOR_COMPUTE") == NULL) {
 		s->use_compute = false;
 	}
 #endif
@@ -174,7 +173,8 @@ comp_settings_init(struct comp_settings *s, struct xrt_device *xdev)
 		// Fallback
 		add_format(s, VK_FORMAT_R8G8B8A8_SRGB);
 #elif defined(XRT_OS_OSX)
-		if (comp_macos_presenter_is_wsi() && debug_get_bool_option_macos_10bit()) {
+		if (comp_macos_presenter_is_wsi() && debug_get_bool_option_macos_10bit() &&
+		    !debug_get_bool_option_macos_wsi_passthrough()) {
 			// The mesh shader does the sRGB encoding for these.
 			add_format(s, VK_FORMAT_A2R10G10B10_UNORM_PACK32);
 			add_format(s, VK_FORMAT_A2B10G10R10_UNORM_PACK32);

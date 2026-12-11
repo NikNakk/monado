@@ -37,7 +37,7 @@ layout (binding = 1, std140) uniform Config
 	// source UV to tangent rect instead.
 	vec4 inset_from_context;
 	vec4 inset_post_transform;
-	// x: has inset, y: has depth (the second source is the depth image).
+	// x: has inset, y: has depth (the second source is the depth image), z: preserve alpha.
 	uvec4 has_inset;
 	vec4 projection_depth;
 	vec4 new_origin;
@@ -130,8 +130,9 @@ void main()
 	// Foveated sources are compact physical images: keep the hardware filter.
 	uint filter_mode = foveation_enabled() ? SOURCE_FILTER_BILINEAR : k_source_filter;
 	vec4 rect = ubo.post_transform;
+	vec4 green = sample_source(tex_sampler[0], g_uv, rect, filter_mode, 1u);
 	vec3 colour = vec3(sample_source(tex_sampler[0], r_uv, rect, filter_mode, 0u).x,
-	                   sample_source(tex_sampler[0], g_uv, rect, filter_mode, 1u).y,
+	                   green.y,
 	                   sample_source(tex_sampler[0], b_uv, rect, filter_mode, 2u).z);
 
 	// Quad views: blend the inset over its context view, per colour channel.
@@ -152,5 +153,5 @@ void main()
 		colour = from_linear_to_srgb(clamp(colour, vec3(0.0), vec3(1.0)));
 	}
 
-	out_color = vec4(colour, 1.0);
+	out_color = vec4(colour, ubo.has_inset.z != 0u ? green.a : 1.0);
 }

@@ -1073,7 +1073,9 @@ struct render_gfx_mesh_ubo_data
 		uint32_t value;
 		//! Depth reprojection: the second source is the depth image instead of an inset.
 		uint32_t has_depth;
-		uint32_t padding[2];
+		//! Preserve the squashed image's alpha in the distortion output.
+		uint32_t preserve_alpha;
+		uint32_t padding;
 	} has_inset;
 
 	// Depth reprojection (has_inset.has_depth), as in the compute distortion

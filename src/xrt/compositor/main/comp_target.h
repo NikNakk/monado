@@ -148,6 +148,9 @@ struct comp_target
 	//! Explicit opt-out for targets without a configured passthrough path.
 	bool passthrough_unsupported;
 
+	//! The target blends a camera background with premultiplied graphics output.
+	bool passthrough_requires_graphics_alpha;
+
 	//! Name of the backing system.
 	const char *name;
 
