@@ -226,6 +226,7 @@ struct RigCalibrationProblem
 {
 	std::vector<DeviceKeyframe> keyframes;
 	std::map<std::pair<size_t, size_t>, OptimizerCamera> cameras;
+	t_constellation_tracker_device_fusion_params fusion_params;
 
 	//! Whether we're optimizing the pitch and roll of an anchor camera.
 	bool optimizing_static_camera{};
@@ -240,8 +241,9 @@ struct RigCalibrationProblem
 	CameraLossCache camera_losses;
 
 	RigCalibrationProblem(const std::vector<DeviceKeyframe> &keyframes,
-	                      const std::vector<CameraDescription> &cameras)
-	    : keyframes(keyframes), cameras({})
+	                      const std::vector<CameraDescription> &cameras,
+	                      const t_constellation_tracker_device_fusion_params &fusion_params)
+	    : keyframes(keyframes), cameras({}), fusion_params(fusion_params)
 	{
 		/*
 		 * If no cameras have a concrete pose, then we need to lock one camera at the origin.
@@ -357,6 +359,16 @@ struct RigCalibrationProblem
 		{
 			problem.AddParameterBlock(blocks.imu_extrinsics.data(), ImuExtrinsics<double>::kNumParameters,
 			                          &quaternion_manifold);
+
+			// Hold the IMU orientation near identity, unless the driver asked for no anchor.
+			if (this->fusion_params.imu_orientation_anchor_rad > 0) {
+				problem.AddResidualBlock(
+				    new ImuExtrinsicsAnchorCostFunction(new ImuExtrinsicsAnchorCostFunctor({
+				        .params = &this->fusion_params,
+				    })),
+				    nullptr,                       //
+				    blocks.imu_extrinsics.data()); //
+			}
 		}
 
 		if (blocks.hasStaticCamera()) {
@@ -430,8 +442,10 @@ struct RigCalibrationProblem
 
 					this->camera_residual_blocks.push_back(problem.AddResidualBlock( //
 					    new DynamicCameraObservationCostFunction(
-					        new DynamicCameraObservationCostFunctor{camera_description.params,
-					                                                std::move(leds)},
+					        new DynamicCameraObservationCostFunctor{
+					            camera_description.params,
+					            std::move(leds),
+					        },
 					        num_residuals),
 					    &camera_loss,   //
 					    keyframe_block, //
@@ -440,9 +454,11 @@ struct RigCalibrationProblem
 					// Fixed camera
 					this->camera_residual_blocks.push_back(problem.AddResidualBlock( //
 					    new FixedCameraObservationCostFunction(
-					        new FixedCameraObservationCostFunctor{camera_description.params,
-					                                              std::move(leds),
-					                                              camera_description.Tcv_world_cam},
+					        new FixedCameraObservationCostFunctor{
+					            camera_description.params,
+					            std::move(leds),
+					            camera_description.Tcv_world_cam,
+					        },
 					        num_residuals),
 					    &camera_loss,     //
 					    keyframe_block)); //
@@ -1037,11 +1053,12 @@ RigCalibration::addCamera(const CameraDescription &camera_description)
 }
 
 void
-RigCalibration::addDevice(t_constellation_device_id_t device_id, const xrt_imu_noise_calibration &sensor_calibration)
+RigCalibration::addDevice(t_constellation_device_id_t device_id,
+                          const t_constellation_tracker_device_fusion_params &fusion_params)
 {
 	std::unique_lock<os::Mutex> lock(this->lock);
 
-	this->sensor_calibrations[device_id] = sensor_calibration;
+	this->fusion_configurations[device_id] = fusion_params;
 }
 
 void
@@ -1049,7 +1066,7 @@ RigCalibration::removeDevice(t_constellation_device_id_t device_id)
 {
 	std::unique_lock<os::Mutex> lock(this->lock);
 
-	this->sensor_calibrations.erase(device_id);
+	this->fusion_configurations.erase(device_id);
 	this->device_samples.erase(device_id);
 }
 
@@ -1213,7 +1230,7 @@ RigCalibration::optimize(CalibrationResult &out_result)
 	 */
 	std::vector<CameraDescription> cameras;
 	DeviceSamples device_samples;
-	xrt_imu_noise_calibration sensor_calibration;
+	t_constellation_tracker_device_fusion_params fusion_params;
 	t_constellation_device_id_t device_to_optimize_for;
 
 	{
@@ -1246,12 +1263,12 @@ RigCalibration::optimize(CalibrationResult &out_result)
 			return false;
 		}
 
-		auto calibration_it = this->sensor_calibrations.find(device_to_optimize_for);
-		if (calibration_it == this->sensor_calibrations.end()) {
+		auto fusion_params_it = this->fusion_configurations.find(device_to_optimize_for);
+		if (fusion_params_it == this->fusion_configurations.end()) {
 			RS_ERROR(this, "Device %u has no IMU calibration.", device_to_optimize_for);
 			return false;
 		}
-		sensor_calibration = calibration_it->second;
+		fusion_params = fusion_params_it->second;
 
 		cameras = this->cameras;
 		device_samples = std::move(collected);
@@ -1330,7 +1347,7 @@ RigCalibration::optimize(CalibrationResult &out_result)
 			CalibrationResult candidate{};
 			if (!this->solveWithCameraTimeOffset(device_to_optimize_for, cameras,
 			                                     device_samples.camera_samples, device_samples.imu_samples,
-			                                     sensor_calibration, offset_ns, candidate)) {
+			                                     fusion_params, offset_ns, candidate)) {
 				RS_WARN(this, "Camera time offset %+" PRId64 " ns did not produce a usable solve",
 				        offset_ns);
 				continue;
@@ -1369,7 +1386,7 @@ RigCalibration::optimize(CalibrationResult &out_result)
 			        "is probably outside it. Widen T_OFFLINE_SENSOR_CALIBRATION_SWEEP_RANGE_NS.");
 		}
 	} else if (!this->solveWithCameraTimeOffset(device_to_optimize_for, cameras, device_samples.camera_samples,
-	                                            device_samples.imu_samples, sensor_calibration, base_offset_ns,
+	                                            device_samples.imu_samples, fusion_params, base_offset_ns,
 	                                            result)) {
 		return false;
 	}
@@ -1507,7 +1524,7 @@ RigCalibration::solveWithCameraTimeOffset(t_constellation_device_id_t device_id,
                                           const std::vector<CameraDescription> &cameras,
                                           std::vector<DeviceCameraSample> camera_samples,
                                           const std::vector<xrt_imu_sample> &imu_samples,
-                                          const xrt_imu_noise_calibration &sensor_calibration,
+                                          const t_constellation_tracker_device_fusion_params &fusion_params,
                                           time_duration_ns camera_time_offset_ns,
                                           CalibrationResult &out_result)
 {
@@ -1642,8 +1659,13 @@ RigCalibration::solveWithCameraTimeOffset(t_constellation_device_id_t device_id,
 			 * No +1 on `imu_end_it` seems like a bug, but that is very intentional since the iterator
 			 * produces the item *after*.
 			 */
-			kf_start.preintegration = preintegrate(imu_samples, *imu_end_it, imu_bias, sensor_calibration,
-			                                       kf_start.timestamp_ns, kf_end.timestamp_ns);
+			kf_start.preintegration = preintegrate( //
+			    imu_samples,                        //
+			    *imu_end_it,                        //
+			    imu_bias,                           //
+			    fusion_params.imu_calibration,      //
+			    kf_start.timestamp_ns,              //
+			    kf_end.timestamp_ns);               //
 		} else {
 			kf_start.preintegration = PreintegratedImuSamples::Identity();
 		}
@@ -1664,7 +1686,7 @@ RigCalibration::solveWithCameraTimeOffset(t_constellation_device_id_t device_id,
 	}
 #endif
 
-	RigCalibrationProblem f(keyframes, cameras);
+	RigCalibrationProblem f(keyframes, cameras, fusion_params);
 	ParameterBlocks &blocks = f.parameter_blocks;
 
 	// write world gravity guess
