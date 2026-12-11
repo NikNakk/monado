@@ -175,7 +175,7 @@ jobs:
           retention-days: 7
   publish:
     needs: build
-    if: github.repository != 'NikNakk/macos-wine-xr'
+    if: always() && needs.build.result == 'success' && github.repository != 'NikNakk/macos-wine-xr'
     # Only Python, git and gh: no macOS runner needed, and arm64 macOS runners rarely start.
     runs-on: ubuntu-latest
     permissions:
