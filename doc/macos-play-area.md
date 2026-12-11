@@ -74,3 +74,36 @@ alignment to the measured depths. Treat inferred surfaces and unobserved
 space as unknown when suggesting a play area.
 [Depth Anything V2](https://depth-anything-v2.github.io/) ·
 [DA360](https://arxiv.org/abs/2512.22819)
+
+## Offline stereo room scan prototype
+
+Once `scripts/psvr2_room_validate.py` confirms tight stereo alignment on
+`passthrough.json`, you can record posed stereo keyframes from the service and
+generate an unconfirmed play-area candidate offline:
+
+1. Start `monado-service` with `PSVR2_CAMERA_STREAMS=1`,
+   `XRT_MACOS_WSI_PASSTHROUGH=1`, and `XRT_MACOS_ROOM_SCAN_DIR=/path/to/scan`.
+   Open passthrough (for example via `monado-ctl --play-area setup` or the
+   system passthrough toggle) and slowly look around the room while standing in
+   the clear area. The service saves private (`0600`) synchronized `bc4` pairs
+   and 6DoF head poses to `keyframes.jsonl` whenever head rotation changes by
+   ≥ 10° or translation by ≥ 15 cm at low angular speed.
+2. Run the offline stereo scanner:
+
+```sh
+.venv/bin/python scripts/psvr2_room_scan.py \
+  "$HOME/Library/Application Support/monado/psvr2/passthrough.json" \
+  /path/to/scan \
+  --out-play-area "$HOME/Library/Application Support/monado/play-area-v1.txt" \
+  --out-debug-png /path/to/scan/clearance.png
+```
+
+3. Review the top-down `clearance.png` (green = verified clear floor, red =
+   obstacle, dark gray = unknown) and inspect/confirm the outline in-headset
+   with `monado-ctl --play-area review-live`.
+
+You can verify the scanner without hardware using:
+
+```sh
+.venv/bin/python scripts/psvr2_room_scan.py --self-test
+```
