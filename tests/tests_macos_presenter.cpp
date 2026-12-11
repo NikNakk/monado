@@ -200,6 +200,11 @@ TEST_CASE("A live scan preview saves its polygon only on confirmation", "[macos]
 	CHECK(u_play_area_update(U_PLAY_AREA_CONFIRM, {}));
 	std::ifstream saved_after(saved_path);
 	CHECK(std::string(std::istreambuf_iterator<char>(saved_after), {}) == new_outline);
+	REQUIRE(u_play_area_update(U_PLAY_AREA_REVIEW_SCAN, {}));
+	CHECK(u_play_area_update(U_PLAY_AREA_CANCEL, {}));
+	u_play_area_snapshot(&view);
+	CHECK(view.confirmed); // A previous save is still valid.
+	CHECK(view.edit_result == U_PLAY_AREA_EDIT_CANCELLED);
 	u_play_area_invalidate();
 	CHECK_FALSE(u_play_area_update(U_PLAY_AREA_REVIEW_SCAN, {}));
 
@@ -217,8 +222,8 @@ TEST_CASE("Live stereo room scanner produces world-space triangles on a backgrou
 {
 	u_passthrough_calibration cal{};
 	for (int i = 0; i < 2; ++i) {
-		cal.cameras[i].fx = 240.0;
-		cal.cameras[i].fy = 240.0;
+		cal.cameras[i].fx = 112.0;
+		cal.cameras[i].fy = 112.0;
 		cal.cameras[i].cx = 128.0;
 		cal.cameras[i].cy = 127.0;
 		cal.cameras[i].head_from_camera.orientation = {0, 0, 0, 1};
@@ -241,17 +246,28 @@ TEST_CASE("Live stereo room scanner produces world-space triangles on a backgrou
 	REQUIRE(left != nullptr);
 	REQUIRE(right != nullptr);
 
-	// Textured fronto-parallel wall at disparity = 14 px (~1.1 m).
-	for (uint32_t y = 0; y < 254; ++y) {
-		for (uint32_t x = 0; x < 256; ++x) {
-			uint8_t val = static_cast<uint8_t>(
-			    128 + 60 * std::sin(x * 0.35) * std::cos(y * 0.29) + 35 * std::sin((x + y) * 0.53));
-			left->data[y * 256 + x] = val;
-			if (x >= 14) {
-				right->data[y * 256 + (x - 14)] = val;
+	constexpr double plane_depth = 1.65;
+	auto render = [&](double head_x) {
+		xrt_frame *frames[] = {left, right};
+		for (int eye = 0; eye < 2; ++eye) {
+			const auto &cam = cal.cameras[eye];
+			for (uint32_t y = 0; y < 254; ++y) {
+				for (uint32_t x = 0; x < 256; ++x) {
+					const double dx = (static_cast<double>(x) - cam.cx) / cam.fx;
+					const double dy = (static_cast<double>(y) - cam.cy) / cam.fy;
+					const double theta = std::hypot(dx, dy);
+					const double scale =
+					    theta > 0.0 ? plane_depth * std::tan(theta) / theta : plane_depth;
+					const double u = head_x + cam.head_from_camera.position.x + dx * scale;
+					const double v = dy * scale;
+					frames[eye]->data[y * frames[eye]->stride + x] = static_cast<uint8_t>(
+					    128 + 42 * std::sin(75 * u + 29 * v) * std::cos(61 * v) +
+					    39 * std::cos(37 * u - 105 * v) + 25 * std::sin(81 * (u + v)));
+				}
 			}
 		}
-	}
+	};
+	render(0.0);
 	left->timestamp = right->timestamp = 1000000000LL;
 
 	xrt_space_relation rel{};
@@ -261,22 +277,65 @@ TEST_CASE("Live stereo room scanner produces world-space triangles on a backgrou
 	rel.pose.orientation = {0, 0, 0, 1};
 	rel.pose.position = {0.0f, 1.6f, 0.0f};
 
-	REQUIRE(u_room_scan_live_enqueue(live, left, right, &rel));
-	xrt_frame_reference(&left, nullptr);
-	xrt_frame_reference(&right, nullptr);
-
-	u_room_scan_live_mesh mesh{};
-	for (int i = 0; i < 200; ++i) {
-		u_room_scan_live_snapshot(live, &mesh);
-		if (mesh.keyframes_fused >= 1) {
-			break;
+	auto wait_for_frames = [&](uint32_t frames) {
+		u_room_scan_live_mesh mesh{};
+		for (int i = 0; i < 200; ++i) {
+			u_room_scan_live_snapshot(live, &mesh);
+			if (mesh.keyframes_fused >= frames) {
+				break;
+			}
+			usleep(5000);
 		}
-		usleep(5000);
+		REQUIRE(mesh.keyframes_fused == frames);
+		return mesh;
+	};
+
+	REQUIRE(u_room_scan_live_enqueue(live, left, right, &rel));
+	auto mesh = wait_for_frames(1);
+	CHECK(mesh.triangle_count == 0);
+	CHECK_FALSE(mesh.has_floor_y);
+
+	left->timestamp = right->timestamp = 1250000000LL;
+	rel.pose.position.x = 0.11f;
+	render(rel.pose.position.x);
+	REQUIRE(u_room_scan_live_enqueue(live, left, right, &rel));
+	mesh = wait_for_frames(2);
+	REQUIRE(mesh.triangle_count > 0);
+	CHECK_FALSE(mesh.has_floor_y); // The stereo pair shows a wall.
+	bool has_sloped_triangle = false;
+	for (uint32_t i = 0; i < mesh.triangle_count; ++i) {
+		const auto &tri = mesh.triangles[i];
+		const auto [a, b, c] = tri.v;
+		has_sloped_triangle |= a.x != b.x && a.y != c.y && (a.z != b.z || a.z != c.z);
 	}
-	CHECK(mesh.keyframes_fused == 1);
-	CHECK(mesh.triangle_count > 0);
+	CHECK(has_sloped_triangle); // A voxel face would have a constant coordinate.
+
 	REQUIRE(u_room_scan_live_control_active(U_ROOM_SCAN_STOP, &status, nullptr));
 	CHECK_FALSE(status.active);
+	CHECK(status.triangle_count == 0);
+	REQUIRE(u_room_scan_live_control_active(U_ROOM_SCAN_START, &status, nullptr));
+	CHECK(status.keyframes_fused == 0);
+	REQUIRE(u_room_scan_live_enqueue(live, left, right, &rel)); // Same pose/timestamp as the previous session.
+	mesh = wait_for_frames(1);
+	CHECK(mesh.triangle_count == 0);
+	CHECK_FALSE(mesh.has_floor_y);
+
+	// Tilt the stereo pair down through 90 degrees to observe the same plane as a floor.
+	REQUIRE(u_room_scan_live_control_active(U_ROOM_SCAN_STOP, &status, nullptr));
+	REQUIRE(u_room_scan_live_control_active(U_ROOM_SCAN_START, &status, nullptr));
+	rel.pose.orientation = {-0.70710678f, 0.0f, 0.0f, 0.70710678f};
+	rel.pose.position.y = plane_depth;
+	for (uint32_t i = 0; i < 6; ++i) {
+		rel.pose.position.x = 0.12f * i;
+		render(rel.pose.position.x);
+		left->timestamp = right->timestamp = 1000000000LL + i * 250000000LL;
+		REQUIRE(u_room_scan_live_enqueue(live, left, right, &rel));
+		mesh = wait_for_frames(i + 1);
+	}
+	CHECK(mesh.has_floor_y);
+	CHECK(mesh.floor_y == Catch::Approx(0.0f).margin(0.06f));
+	xrt_frame_reference(&left, nullptr);
+	xrt_frame_reference(&right, nullptr);
 	u_room_scan_live_destroy(&live);
 	CHECK(live == nullptr);
 	CHECK_FALSE(u_room_scan_live_available());
@@ -300,11 +359,37 @@ TEST_CASE("Live draft floor update, direct polygon staging, and Sense cal IPC co
 	CHECK(view.polygon.floor_y == Catch::Approx(-1.62f));
 	CHECK(u_play_area_update(U_PLAY_AREA_CANCEL, {}));
 
-	REQUIRE(u_play_area_update(U_PLAY_AREA_BEGIN, {0.0f, -1.50f, 0.0f}));
-	u_play_area_set_draft_floor(-1.68f);
+	REQUIRE(u_play_area_update(U_PLAY_AREA_BEGIN_SCAN, {0.0f, -1.50f, 0.0f}));
 	u_play_area_snapshot(&view);
+	CHECK(view.editing);
+	CHECK_FALSE(view.floor_ready);
+	CHECK(view.polygon.floor_y == Catch::Approx(-1.50f));
+	CHECK_FALSE(u_play_area_update(U_PLAY_AREA_CONFIRM, {}));
+	CHECK_FALSE(u_play_area_update(U_PLAY_AREA_ADD, {-1.0f, 0.0f, -1.0f}));
+	u_play_area_refresh_live_scan(true, -1.62f, &poly);
+	u_play_area_snapshot(&view);
+	CHECK(view.floor_ready);
+	CHECK(view.polygon.count == 4);
+	u_play_area_refresh_live_scan(false, 0.0f, NULL);
+	u_play_area_snapshot(&view);
+	CHECK_FALSE(view.floor_ready);
+	CHECK(view.polygon.count == 0);
+	u_play_area_refresh_live_scan(true, -1.62f, &poly);
+	REQUIRE(u_play_area_update(U_PLAY_AREA_SET_FLOOR_FROM_CONTROLLER, {0.0f, -1.68f, 0.0f}));
+	u_play_area_refresh_live_scan(true, -1.62f, &poly);
+	u_play_area_snapshot(&view);
+	CHECK(view.floor_ready);
 	CHECK(view.polygon.floor_y == Catch::Approx(-1.68f));
+	CHECK(view.polygon.count == 0);
+	CHECK(u_play_area_update(U_PLAY_AREA_ADD, {-1.0f, 0.0f, -1.0f}));
 	CHECK(u_play_area_update(U_PLAY_AREA_CANCEL, {}));
+	u_play_area_snapshot(&view);
+	CHECK(view.edit_result == U_PLAY_AREA_EDIT_CANCELLED);
+	REQUIRE(u_play_area_update(U_PLAY_AREA_BEGIN_SCAN, {0.0f, -1.50f, 0.0f}));
+	u_play_area_invalidate();
+	u_play_area_snapshot(&view);
+	CHECK(view.edit_result == U_PLAY_AREA_EDIT_TRACKING_LOST);
+	CHECK_FALSE(view.editing);
 
 	char tmpl[] = "/tmp/monado_sense_cal_test_XXXXXX";
 	char *dir = mkdtemp(tmpl);

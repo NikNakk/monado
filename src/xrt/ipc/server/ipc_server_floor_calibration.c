@@ -139,6 +139,7 @@ read_play_area_buttons(struct ipc_server_floor_calibration *fcal)
 	    {XRT_INPUT_PSSENSE_CIRCLE_CLICK, U_PLAY_AREA_UNDO},
 	    {XRT_INPUT_PSSENSE_CROSS_CLICK, U_PLAY_AREA_CONFIRM},
 	    {XRT_INPUT_PSSENSE_OPTIONS_CLICK, U_PLAY_AREA_CANCEL},
+	    {XRT_INPUT_PSSENSE_THUMBSTICK_CLICK, U_PLAY_AREA_SET_FLOOR_FROM_CONTROLLER},
 	};
 
 	struct xrt_device *right = fcal->right;
@@ -196,14 +197,20 @@ run_floor_calibration(void *ptr)
 			u_play_area_snapshot(&view);
 			editing = view.editing;
 			if (editing) {
-				if (view.polygon.count == 0) {
+				if (view.live_scan) {
 					struct u_room_scan_live_mesh live_mesh;
-					if (u_room_scan_live_snapshot_active(&live_mesh) && live_mesh.has_floor_y) {
-						u_play_area_set_draft_floor(live_mesh.floor_y);
-						view.polygon.floor_y = live_mesh.floor_y;
-					}
+					const bool available = u_room_scan_live_snapshot_active(&live_mesh);
+					u_play_area_refresh_live_scan(
+					    available && live_mesh.has_floor_y, live_mesh.floor_y,
+					    available && live_mesh.candidate_ready ? &live_mesh.candidate_polygon
+					                                           : NULL);
+					u_play_area_snapshot(&view);
 				}
-				ipc_server_play_area_update_pointer(fcal->server, view.polygon.floor_y);
+				if (view.floor_ready) {
+					ipc_server_play_area_update_pointer(fcal->server, view.polygon.floor_y);
+				} else {
+					u_play_area_set_pointer(NULL);
+				}
 			}
 			const bool publish_bounds = view.confirmed && !view.editing;
 			if (publish_bounds != fcal->play_area_published_bounds) {

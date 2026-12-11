@@ -127,16 +127,23 @@ triangulated surface mesh.
 * **Zero-restart IPC control (`monado-ctl`):** Threshold XR and end users do
   not need to edit LaunchAgent plists, pre-calibrate the floor, or install a
   Python `.venv`:
-  * `monado-ctl [--json] --room-scan <start|stop|status|stage|setup>`: toggles
-    the live background stereo room-mesh scanner at runtime (paused with zero
-    CPU overhead until started), streams live triangle/floor/candidate status,
-    and can stage a validated play-area polygon natively from the live voxel
-    grid. `setup` holds the IPC connection open (safe with
-    `IPC_EXIT_WHEN_IDLE=1`) and cancels cleanly on `SIGINT`/`SIGTERM`.
-  * When live room scanning is available, `monado-ctl --play-area setup` opens
-    without prior manual floor calibration, continuously refines the preview
-    floor grid from the scanned floor plane, and applies the confirmed
-    `floor_y` directly to `STAGE` on confirmation.
+  * Choose **Scan Room & Set Up** in Threshold XR or run
+    `monado-ctl --room-scan setup`. Wear the headset during startup so it
+    can acquire tracking. Scan slowly across the floor and around the walls
+    from several positions. The preview draws stereo surface triangles that
+    agree across views. A suggested outline appears when Monado has sufficient
+    floor and clearance evidence.
+  * A dashed amber grid marks the estimated floor while the scan is still
+    looking for a reliable floor plane. A solid blue grid shows the floor
+    used by the editor. If the grid is dashed or sits at the wrong height,
+    rest the tracked right Sense controller on the floor and click its stick.
+    This measures the floor and clears the draft corners. Use Trigger to draw
+    a boundary if there is no suggestion, Cross to save, or Options to close.
+    Circle clears a suggested outline so you can draw your own.
+  * Setup holds its IPC connection open, including when the idle-exit timer
+    is enabled. The service releases the editor when that connection closes.
+    `--room-scan start|stop|status|stage` remains available for scripted use.
+    Saving the boundary applies the confirmed floor directly to OpenXR STAGE.
   * `monado-ctl [--json] --sense-cal <start|stop|status|capture>`: starts/stops
     the privacy-safe LED centroid dump (`<config_dir>/psvr2/sense-cal-observations.jsonl`,
     mode `0600`, zero camera images) and reports live per-camera observation

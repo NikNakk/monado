@@ -695,6 +695,9 @@ ipc_server_floor_calibration_start(struct ipc_server *s);
 #ifdef XRT_OS_OSX
 xrt_result_t
 ipc_server_play_area_edit(struct ipc_server *s, uint32_t action);
+
+void
+ipc_server_play_area_client_disconnected(struct ipc_server *s, uint32_t client_id);
 void
 ipc_server_play_area_update_pointer(struct ipc_server *s, float floor_y);
 #endif

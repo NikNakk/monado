@@ -29,7 +29,25 @@ enum u_play_area_action
 	U_PLAY_AREA_STATUS,
 	U_PLAY_AREA_ADD_HEAD,
 	U_PLAY_AREA_REVIEW_SCAN,
+	U_PLAY_AREA_BEGIN_SCAN,
+	U_PLAY_AREA_SET_FLOOR_FROM_CONTROLLER,
+	U_PLAY_AREA_SETUP_BEGIN,
+	U_PLAY_AREA_SETUP_REVIEW,
+	U_PLAY_AREA_SETUP_REVIEW_SCAN,
+	U_PLAY_AREA_SETUP_ROOM_SCAN,
+	U_PLAY_AREA_SETUP_STATUS,
+	U_PLAY_AREA_SETUP_CANCEL,
 };
+
+enum u_play_area_edit_result
+{
+	U_PLAY_AREA_EDIT_NONE,
+	U_PLAY_AREA_EDIT_SAVED,
+	U_PLAY_AREA_EDIT_CANCELLED,
+	U_PLAY_AREA_EDIT_TRACKING_LOST,
+};
+
+#define U_PLAY_AREA_CONTROLLER_GRIP_HEIGHT_M 0.03f
 
 struct u_play_area_view
 {
@@ -38,6 +56,10 @@ struct u_play_area_view
 	bool confirmed;
 	bool scan_session_active;
 	bool has_pointer;
+	bool floor_ready;
+	bool live_scan;
+	bool live_candidate;
+	enum u_play_area_edit_result edit_result;
 	struct xrt_vec3 pointer;
 };
 
@@ -76,9 +98,9 @@ u_play_area_invalidate(void);
 void
 u_play_area_set_pointer(const struct xrt_vec3 *point);
 
-//! Update the draft floor Y while editing with no corners placed yet.
+//! Refresh the automatic draft while the user has neither drawn nor measured the floor.
 void
-u_play_area_set_draft_floor(float floor_y);
+u_play_area_refresh_live_scan(bool has_floor, float floor_y, const struct u_play_area_polygon *candidate);
 
 //! Stage a validated polygon directly into the editor draft for live preview.
 bool

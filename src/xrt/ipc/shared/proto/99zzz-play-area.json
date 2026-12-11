@@ -38,5 +38,14 @@
 			{"name": "cam2_obs", "type": "uint32_t"},
 			{"name": "cam3_obs", "type": "uint32_t"}
 		]
+	},
+
+	"system_psvr2_eye_fit": {
+		"out": [
+			{"name": "valid_eyes", "type": "uint32_t"},
+			{"name": "lens_spacing_mm", "type": "float"},
+			{"name": "left_offset_mm", "type": "struct xrt_vec2"},
+			{"name": "right_offset_mm", "type": "struct xrt_vec2"}
+		]
 	}
 }

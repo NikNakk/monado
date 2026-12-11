@@ -39,6 +39,7 @@ struct comp_macos_frontend
 	/* Window front-end: root of the window's layer tree; metal_layer is a sublayer. */
 	CALayer *root_layer;
 	CAShapeLayer *play_area_layer;
+	CAShapeLayer *play_area_estimated_floor_layer;
 	/* Window front-end: layers hosted from client processes, above metal_layer. */
 	pthread_mutex_t host_mutex;
 	struct macos_hosted_layer hosted[MACOS_MAX_HOSTED_LAYERS];
@@ -797,6 +798,7 @@ comp_macos_frontend_draw_play_area(struct comp_macos_frontend *cwm,
 		[CATransaction setDisableActions:YES];
 		if (view == NULL) {
 			cwm->play_area_layer.hidden = YES;
+			cwm->play_area_estimated_floor_layer.hidden = YES;
 		} else {
 			if (cwm->play_area_layer == nil) {
 				cwm->play_area_layer = [CAShapeLayer layer];
@@ -806,7 +808,20 @@ comp_macos_frontend_draw_play_area(struct comp_macos_frontend *cwm,
 				[cwm->root_layer addSublayer:cwm->play_area_layer];
 				COMP_INFO(cwm->c, "Play area overlay created in headset display host");
 			}
+			const bool show_estimate = view->editing && !view->floor_ready;
+			if (show_estimate && cwm->play_area_estimated_floor_layer == nil) {
+				CAShapeLayer *layer = [CAShapeLayer layer];
+				layer.zPosition = 101;
+				layer.fillColor = nil;
+				layer.lineWidth = 2.5;
+				layer.lineDashPattern = @[@10, @8];
+				layer.strokeColor = [NSColor colorWithRed:1 green:0.72 blue:0.27 alpha:0.95].CGColor;
+				layer.geometryFlipped = YES;
+				[cwm->root_layer addSublayer:layer];
+				cwm->play_area_estimated_floor_layer = layer;
+			}
 			const CGSize size = cwm->root_layer.bounds.size;
+			cwm->play_area_estimated_floor_layer.frame = cwm->root_layer.bounds;
 			cwm->play_area_layer.frame = cwm->root_layer.bounds;
 			cwm->play_area_layer.geometryFlipped = YES;
 			struct xrt_device *head = cwm->c->xdev;
@@ -814,14 +829,13 @@ comp_macos_frontend_draw_play_area(struct comp_macos_frontend *cwm,
 			struct u_room_scan_live_mesh live_mesh;
 			const bool has_live_mesh = view->editing && u_room_scan_live_snapshot_active(&live_mesh);
 			CGMutablePathRef path = CGPathCreateMutable();
+			CGMutablePathRef estimated_floor = show_estimate ? CGPathCreateMutable() : NULL;
+			CGMutablePathRef floor_grid = show_estimate ? estimated_floor : path;
 			for (uint32_t eye = 0; eye < 2; eye++) {
 				struct xrt_pose eye_from_world;
 				math_pose_invert(&eye_poses[eye], &eye_from_world);
 				const struct xrt_fov *fov = &fovs[eye];
-				const float y =
-				    (has_live_mesh && live_mesh.has_floor_y && polygon->count == 0)
-				        ? live_mesh.floor_y
-				        : polygon->floor_y;
+				const float y = polygon->floor_y;
 				if (has_live_mesh) {
 					for (uint32_t t = 0; t < live_mesh.triangle_count; t++) {
 						play_area_triangle(path, head, eye, &eye_from_world, fov, size,
@@ -833,10 +847,10 @@ comp_macos_frontend_draw_play_area(struct comp_macos_frontend *cwm,
 					const float z = floorf(eye_poses[eye].position.z * 2) * 0.5f;
 					for (int i = -3; i <= 3; i++) {
 						const float offset = i * 0.5f;
-						play_area_line(path, head, eye, &eye_from_world, fov, size,
+						play_area_line(floor_grid, head, eye, &eye_from_world, fov, size,
 						               (struct xrt_vec3){x + offset, y, z - 1.5f},
 						               (struct xrt_vec3){x + offset, y, z + 1.5f});
-						play_area_line(path, head, eye, &eye_from_world, fov, size,
+						play_area_line(floor_grid, head, eye, &eye_from_world, fov, size,
 						               (struct xrt_vec3){x - 1.5f, y, z + offset},
 						               (struct xrt_vec3){x + 1.5f, y, z + offset});
 					}
@@ -882,6 +896,11 @@ comp_macos_frontend_draw_play_area(struct comp_macos_frontend *cwm,
 					const CGFloat center = (0.25 + eye * 0.5) * size.width;
 					CGPathAddRect(path, NULL, CGRectMake(center - 12, size.height * 0.39, 24, 10));
 				}
+			}
+			cwm->play_area_estimated_floor_layer.path = estimated_floor;
+			cwm->play_area_estimated_floor_layer.hidden = !show_estimate;
+			if (estimated_floor != NULL) {
+				CGPathRelease(estimated_floor);
 			}
 			cwm->play_area_layer.path = path;
 			CGPathRelease(path);

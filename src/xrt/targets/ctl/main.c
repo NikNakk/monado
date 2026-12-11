@@ -325,7 +325,7 @@ set_brightness(struct ipc_connection *ipc_c, int device_id, const char *value)
 #define FLOOR_SAMPLE_INTERVAL_NS (16 * U_TIME_1MS_IN_NS)
 #define FLOOR_MAX_SPREAD_M 0.01f
 // Grip pose height of a controller lying on the floor; override per controller.
-#define FLOOR_DEFAULT_DEVICE_HEIGHT_M 0.03f
+#define FLOOR_DEFAULT_DEVICE_HEIGHT_M U_PLAY_AREA_CONTROLLER_GRIP_HEIGHT_M
 
 // Grip poses tried, in order, to find a controller's pose input.
 static const enum xrt_input_name grip_pose_names[] = {
@@ -521,65 +521,96 @@ on_play_area_signal(int sig)
 	play_area_interrupted = 1;
 }
 
+static void
+install_play_area_signal_handlers(void)
+{
+	play_area_interrupted = 0;
+	signal(SIGINT, on_play_area_signal);
+	signal(SIGTERM, on_play_area_signal);
+}
+
+static int
+open_play_area_setup(struct ipc_connection *ipc, uint32_t action, bool *editing)
+{
+	uint32_t points = 0;
+	bool confirmed = false;
+	install_play_area_signal_handlers();
+	// A cold launch can serve IPC before the headset has acquired 6DoF tracking.
+	for (int i = 0; i < 100 && !play_area_interrupted; ++i) {
+		xrt_result_t ret = ipc_call_system_play_area_edit(ipc, action, &points, editing, &confirmed);
+		if (ret == XRT_SUCCESS) {
+			return 0;
+		}
+		if (ret != XRT_TIMEOUT && ret != XRT_ERROR_FEATURE_NOT_SUPPORTED) {
+			PE("Cannot open play-area setup (%d). Close any other editor and check the selected setup "
+			   "mode.\n",
+			   ret);
+			return 1;
+		}
+		if (i == 0) {
+			PE("Waiting for PS VR2 tracking and the WSI play-area editor.\n");
+		}
+		os_nanosleep(150 * U_TIME_1MS_IN_NS);
+	}
+	if (play_area_interrupted) {
+		return 130;
+	}
+	PE("Play-area setup timed out. Wear the headset, keep it tracked, and check WSI passthrough");
+	PE(action == U_PLAY_AREA_SETUP_ROOM_SCAN ? ", stereo calibration and OpenCV support.\n" : ".\n");
+	return 1;
+}
+
+static int
+finish_play_area_setup(struct ipc_connection *ipc, bool json_out, uint32_t points, bool saved, int failure)
+{
+	bool editing = false, unused = false;
+	uint32_t unused_points = 0;
+	(void)ipc_call_system_play_area_edit(ipc, U_PLAY_AREA_SETUP_CANCEL, &unused_points, &editing, &unused);
+	if (failure) {
+		PE(failure == XRT_ERROR_DEVICE_CREATION_FAILED
+		       ? "Headset tracking was lost during play-area setup. Start a fresh scan.\n"
+		       : "Lost the play-area editor connection.\n");
+		return 1;
+	}
+
+	const bool cancelled = !saved;
+	if (json_out) {
+		P("{\"points\":%u,\"editing\":false,\"confirmed\":%s,\"cancelled\":%s}\n", saved ? points : 0,
+		  saved ? "true" : "false", cancelled ? "true" : "false");
+	} else {
+		P(saved ? "Saved %u-point play area.\n" : "Play-area setup cancelled.\n", points);
+	}
+	return cancelled ? 130 : 0;
+}
+
 static int
 edit_play_area(struct ipc_connection *ipc, const char *command, bool json_out)
 {
 	const bool setup = strcmp(command, "setup") == 0;
 	const bool scan_review = strcmp(command, "review-scan") == 0;
 	if (setup || scan_review || strcmp(command, "review-live") == 0) {
-		uint32_t points;
-		bool editing, confirmed;
-		uint32_t action = setup ? U_PLAY_AREA_BEGIN : U_PLAY_AREA_REVIEW;
-		if (scan_review) {
-			action = U_PLAY_AREA_REVIEW_SCAN;
+		uint32_t points = 0;
+		bool editing = false, saved = false;
+		const uint32_t action = setup         ? U_PLAY_AREA_SETUP_BEGIN
+		                        : scan_review ? U_PLAY_AREA_SETUP_REVIEW_SCAN
+		                                      : U_PLAY_AREA_SETUP_REVIEW;
+		int result = open_play_area_setup(ipc, action, &editing);
+		if (result != 0) {
+			return result;
 		}
-		if (ipc_call_system_play_area_edit(ipc, action, &points, &editing, &confirmed) != XRT_SUCCESS) {
-			if (scan_review) {
-				PE("Cannot preview a scan. Stage a candidate from the active capture and close any open "
-				   "play-area editor.\n");
-			} else {
-				PE("Cannot open the play-area editor. Check the floor calibration and WSI passthrough "
-				   "settings.\n");
-			}
-			return 1;
-		}
-		play_area_interrupted = 0;
-		signal(SIGINT, on_play_area_signal);
-		signal(SIGTERM, on_play_area_signal);
 		if (!json_out) {
-			P("Right Sense: aim at the floor and pull Trigger to add a corner. Circle undoes, Cross confirms, "
-			  "Options cancels.\n");
+			P("Right Sense: Trigger adds a corner, Circle undoes, Cross saves and Options cancels. "
+			  "To set the floor, rest the controller on it and click the stick.\n");
 		}
+		xrt_result_t ret = XRT_SUCCESS;
 		while (editing && !play_area_interrupted) {
 			os_nanosleep(100 * U_TIME_1MS_IN_NS);
-			if (play_area_interrupted) {
+			ret = ipc_call_system_play_area_edit(ipc, U_PLAY_AREA_SETUP_STATUS, &points, &editing, &saved);
+			if (ret != XRT_SUCCESS) {
 				break;
 			}
-			if (ipc_call_system_play_area_edit(ipc, U_PLAY_AREA_STATUS, &points, &editing, &confirmed) !=
-			    XRT_SUCCESS) {
-				return 1;
-			}
 		}
-		if (play_area_interrupted) {
-			(void)ipc_call_system_play_area_edit(ipc, U_PLAY_AREA_CANCEL, &points, &editing, &confirmed);
-			if (json_out) {
-				P("{\"points\":%u,\"editing\":false,\"confirmed\":%s,\"cancelled\":true}\n", points,
-				  confirmed ? "true" : "false");
-			} else {
-				PE("Play area setup cancelled.\n");
-			}
-			return 130;
-		}
-		if (json_out) {
-			P("{\"points\":%u,\"editing\":%s,\"confirmed\":%s}\n", points, editing ? "true" : "false",
-			  confirmed ? "true" : "false");
-		} else if (scan_review) {
-			P("Scan preview closed. Saved play area: %s\n", confirmed ? "confirmed" : "unconfirmed");
-			return 0;
-		} else {
-			P("Play area: %u points, %s\n", points, confirmed ? "confirmed" : "unconfirmed");
-		}
-		return (scan_review || confirmed) ? 0 : 1;
+		return finish_play_area_setup(ipc, json_out, points, saved, ret);
 	}
 
 	static const char *commands[] = {"begin", "review", "mark", "undo", "confirm", "cancel", "status", "mark-head"};
@@ -634,12 +665,12 @@ print_room_scan_status(bool json_out,
 		  "\"candidate_ready\":%s}\n",
 		  active ? "true" : "false", keyframes_fused, triangle_count, has_floor_y ? "true" : "false",
 		  has_floor_y ? floor_y : 0.0f, candidate_ready ? "true" : "false");
-		fflush(stdout);
 	} else {
 		P("Room scan: %s, %u keyframes, %u triangles, floor=%s (%.3f m), candidate=%s\n",
 		  active ? "active" : "stopped", keyframes_fused, triangle_count, has_floor_y ? "detected" : "pending",
 		  floor_y, candidate_ready ? "ready" : "pending");
 	}
+	fflush(stdout);
 }
 
 static int
@@ -650,56 +681,34 @@ control_room_scan(struct ipc_connection *ipc, const char *command, bool json_out
 	float floor_y = 0.0f;
 
 	if (strcmp(command, "setup") == 0) {
-		// Interactive live room-scan + play-area setup (holds IPC connection open).
-		if (ipc_call_system_room_scan_control(ipc, U_ROOM_SCAN_START, &active, &keyframes_fused,
-		                                      &triangle_count, &has_floor_y, &floor_y,
-		                                      &candidate_ready) != XRT_SUCCESS) {
-			PE("Cannot start live room scan. Ensure passthrough calibration and OpenCV support are enabled.\n");
-			return 1;
-		}
 		uint32_t points = 0;
-		bool editing = false, confirmed = false;
-		if (ipc_call_system_play_area_edit(ipc, U_PLAY_AREA_BEGIN, &points, &editing, &confirmed) !=
-		    XRT_SUCCESS) {
-			(void)ipc_call_system_room_scan_control(ipc, U_ROOM_SCAN_STOP, &active, &keyframes_fused,
-			                                        &triangle_count, &has_floor_y, &floor_y,
-			                                        &candidate_ready);
-			PE("Cannot open play-area editor for live room scan.\n");
-			return 1;
+		bool editing = false, saved = false;
+		int result = open_play_area_setup(ipc, U_PLAY_AREA_SETUP_ROOM_SCAN, &editing);
+		if (result != 0) {
+			return result;
 		}
-		play_area_interrupted = 0;
-		signal(SIGINT, on_play_area_signal);
-		signal(SIGTERM, on_play_area_signal);
-		bool staged = false;
+		if (!json_out) {
+			P("Look around slowly. Verify the grid meets the floor before saving. "
+			  "If needed, rest the right controller on the floor and click its stick, then draw with "
+			  "Trigger.\n");
+		}
+		xrt_result_t ret = XRT_SUCCESS;
 		while (editing && !play_area_interrupted) {
 			os_nanosleep(200 * U_TIME_1MS_IN_NS);
-			if (play_area_interrupted) {
+			ret = ipc_call_system_play_area_edit(ipc, U_PLAY_AREA_SETUP_STATUS, &points, &editing, &saved);
+			if (ret != XRT_SUCCESS || !editing || play_area_interrupted) {
 				break;
 			}
-			if (ipc_call_system_room_scan_control(ipc, U_ROOM_SCAN_STATUS, &active, &keyframes_fused,
-			                                      &triangle_count, &has_floor_y, &floor_y,
-			                                      &candidate_ready) != XRT_SUCCESS ||
-			    ipc_call_system_play_area_edit(ipc, U_PLAY_AREA_STATUS, &points, &editing, &confirmed) !=
-			        XRT_SUCCESS) {
-				return 1;
-			}
-			if (candidate_ready && !staged && points == 0) {
-				if (ipc_call_system_room_scan_control(ipc, U_ROOM_SCAN_STAGE_CANDIDATE, &active,
-				                                      &keyframes_fused, &triangle_count, &has_floor_y,
-				                                      &floor_y, &candidate_ready) == XRT_SUCCESS) {
-					staged = true;
-				}
+			ret = ipc_call_system_room_scan_control(ipc, U_ROOM_SCAN_SETUP_STATUS, &active, &keyframes_fused,
+			                                        &triangle_count, &has_floor_y, &floor_y,
+			                                        &candidate_ready);
+			if (ret != XRT_SUCCESS) {
+				break;
 			}
 			print_room_scan_status(json_out, active, keyframes_fused, triangle_count, has_floor_y, floor_y,
 			                       candidate_ready);
 		}
-		(void)ipc_call_system_room_scan_control(ipc, U_ROOM_SCAN_STOP, &active, &keyframes_fused,
-		                                        &triangle_count, &has_floor_y, &floor_y, &candidate_ready);
-		if (play_area_interrupted) {
-			(void)ipc_call_system_play_area_edit(ipc, U_PLAY_AREA_CANCEL, &points, &editing, &confirmed);
-			return 130;
-		}
-		return confirmed ? 0 : 1;
+		return finish_play_area_setup(ipc, json_out, points, saved, ret);
 	}
 
 	uint32_t action = U_ROOM_SCAN_STATUS;

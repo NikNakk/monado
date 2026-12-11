@@ -14,7 +14,7 @@
 extern "C" {
 #endif
 
-#define U_ROOM_SCAN_LIVE_MAX_TRIANGLES 512
+#define U_ROOM_SCAN_LIVE_MAX_TRIANGLES 1536
 
 enum u_room_scan_control_action
 {
@@ -22,6 +22,7 @@ enum u_room_scan_control_action
 	U_ROOM_SCAN_START = 1,
 	U_ROOM_SCAN_STOP = 2,
 	U_ROOM_SCAN_STAGE_CANDIDATE = 3,
+	U_ROOM_SCAN_SETUP_STATUS = 4,
 };
 
 struct u_room_scan_triangle

@@ -96,6 +96,11 @@ static pthread_mutex_t play_area_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool enabled;
 static bool editing;
 static bool reviewing_scan;
+static bool live_scan;
+static bool live_candidate;
+static bool floor_ready;
+static bool manual_floor;
+static enum u_play_area_edit_result edit_result;
 static bool confirmed;
 static bool has_pointer;
 static struct xrt_vec3 pointer;
@@ -215,6 +220,10 @@ u_play_area_snapshot(struct u_play_area_view *out)
 	    .confirmed = confirmed,
 	    .scan_session_active = scan_session[0] != '\0',
 	    .has_pointer = editing && has_pointer,
+	    .floor_ready = editing && floor_ready,
+	    .live_scan = editing && live_scan,
+	    .live_candidate = editing && live_candidate,
+	    .edit_result = edit_result,
 	    .pointer = pointer,
 	};
 	pthread_mutex_unlock(&play_area_lock);
@@ -241,6 +250,7 @@ u_play_area_clear_scan_session(const char *session_id)
 		if (reviewing_scan) {
 			reviewing_scan = false;
 			editing = false;
+			edit_result = U_PLAY_AREA_EDIT_TRACKING_LOST;
 			has_pointer = false;
 		}
 	}
@@ -266,6 +276,11 @@ review_scan(void)
 	const bool ok = !editing && strcmp(scan_session, session_id) == 0;
 	if (ok) {
 		draft = candidate;
+		live_scan = false;
+		live_candidate = false;
+		floor_ready = true;
+		manual_floor = false;
+		edit_result = U_PLAY_AREA_EDIT_NONE;
 		reviewing_scan = true;
 		has_pointer = false;
 		editing = true;
@@ -289,10 +304,17 @@ u_play_area_update(enum u_play_area_action action, struct xrt_vec3 value)
 
 	switch (action) {
 	case U_PLAY_AREA_BEGIN:
+	case U_PLAY_AREA_BEGIN_SCAN:
 		ok = !editing && isfinite(value.y);
 		if (ok) {
 			has_pointer = false;
 			draft = (struct u_play_area_polygon){.floor_y = value.y};
+			live_scan = action == U_PLAY_AREA_BEGIN_SCAN;
+			live_candidate = false;
+			floor_ready = !live_scan;
+			manual_floor = false;
+			reviewing_scan = false;
+			edit_result = U_PLAY_AREA_EDIT_NONE;
 			editing = true;
 		}
 		break;
@@ -301,11 +323,17 @@ u_play_area_update(enum u_play_area_action action, struct xrt_vec3 value)
 		if (ok) {
 			has_pointer = false;
 			draft = saved;
+			live_scan = false;
+			live_candidate = false;
+			floor_ready = true;
+			manual_floor = false;
+			edit_result = U_PLAY_AREA_EDIT_NONE;
 			editing = true;
 		}
 		break;
 	case U_PLAY_AREA_ADD:
-		ok = editing && draft.count < U_PLAY_AREA_MAX_POINTS && isfinite(value.x) && isfinite(value.z);
+		ok = editing && floor_ready && !live_candidate && draft.count < U_PLAY_AREA_MAX_POINTS &&
+		     isfinite(value.x) && isfinite(value.z);
 		if (ok) {
 			draft.points[draft.count++] = (struct xrt_vec2){value.x, value.z};
 		}
@@ -313,19 +341,40 @@ u_play_area_update(enum u_play_area_action action, struct xrt_vec3 value)
 	case U_PLAY_AREA_UNDO:
 		ok = editing && draft.count > 0;
 		if (ok) {
-			draft.count--;
+			if (live_candidate) {
+				draft.count = 0;
+				live_candidate = false;
+				manual_floor = true; // Keep the previewed floor while drawing a replacement boundary.
+			} else {
+				draft.count--;
+			}
+		}
+		break;
+	case U_PLAY_AREA_SET_FLOOR_FROM_CONTROLLER:
+		ok = editing && isfinite(value.y);
+		if (ok) {
+			draft = (struct u_play_area_polygon){.floor_y = value.y};
+			reviewing_scan = false;
+			live_candidate = false;
+			has_pointer = false;
+			floor_ready = true;
+			manual_floor = true;
 		}
 		break;
 	case U_PLAY_AREA_CONFIRM:
-		ok = editing && u_play_area_valid(&draft) && save_polygon(&draft);
+		ok = editing && floor_ready && u_play_area_valid(&draft) && save_polygon(&draft);
 		if (ok) {
 			saved = draft;
+			edit_result = U_PLAY_AREA_EDIT_SAVED;
 			reviewing_scan = false;
 			confirmed = true;
 			editing = false;
 		}
 		break;
 	case U_PLAY_AREA_CANCEL:
+		if (editing) {
+			edit_result = U_PLAY_AREA_EDIT_CANCELLED;
+		}
 		reviewing_scan = false;
 		editing = false;
 		has_pointer = false;
@@ -349,14 +398,20 @@ u_play_area_set_pointer(const struct xrt_vec3 *point)
 }
 
 void
-u_play_area_set_draft_floor(float floor_y)
+u_play_area_refresh_live_scan(bool has_floor, float floor_y, const struct u_play_area_polygon *candidate)
 {
-	if (!isfinite(floor_y)) {
-		return;
-	}
 	pthread_mutex_lock(&play_area_lock);
-	if (editing && draft.count == 0) {
-		draft.floor_y = floor_y;
+	if (editing && live_scan && !manual_floor && (draft.count == 0 || live_candidate)) {
+		floor_ready = has_floor && isfinite(floor_y);
+		live_candidate = floor_ready && candidate != NULL;
+		if (live_candidate) {
+			draft = *candidate;
+		} else {
+			draft.count = 0;
+			if (floor_ready) {
+				draft.floor_y = floor_y;
+			}
+		}
 	}
 	pthread_mutex_unlock(&play_area_lock);
 }
@@ -368,12 +423,16 @@ u_play_area_stage_polygon(const struct u_play_area_polygon *polygon)
 		return false;
 	}
 	pthread_mutex_lock(&play_area_lock);
-	const bool ok = enabled;
+	const bool ok = enabled && !editing;
 	if (ok) {
 		has_pointer = false;
 		draft = *polygon;
+		live_scan = false;
+		live_candidate = false;
+		floor_ready = true;
+		manual_floor = false;
+		edit_result = U_PLAY_AREA_EDIT_NONE;
 		editing = true;
-		reviewing_scan = true;
 	}
 	pthread_mutex_unlock(&play_area_lock);
 	return ok;
@@ -384,6 +443,9 @@ u_play_area_invalidate(void)
 {
 	pthread_mutex_lock(&play_area_lock);
 	scan_session[0] = '\0';
+	if (editing) {
+		edit_result = U_PLAY_AREA_EDIT_TRACKING_LOST;
+	}
 	reviewing_scan = false;
 	confirmed = false;
 	editing = false;
