@@ -21,7 +21,18 @@ options without claiming hardware acceptance of the combined runtime:
 
 The graphics depth-reprojection path uses the existing
 `XRT_COMPOSITOR_DEPTH_REPROJECTION=1` opt-in and macOS additionally requires a
-build exposing `XR_KHR_composition_layer_depth`; neither default is enabled.
+build exposing `XR_KHR_composition_layer_depth`
+(`-DXRT_FEATURE_OPENXR_LAYER_DEPTH=ON`); neither default is enabled.
+
+The opt-in torn adaptive depth-mesh pre-pass (`render_depth_mesh.c`, shared by
+both graphics and compute fast paths) uses:
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `XRT_COMPOSITOR_DEPTH_MESH` | `0` | Enable lazy, cached torn adaptive depth-mesh reprojection with single-pass stencil opposite-eye recovery and `A2B10G10R10` (10-bit SDR) / `RGBA16F` fallback intermediate targets. |
+| `XRT_COMPOSITOR_DEPTH_MESH_DECIMATION` | `2` | Depth mesh decimation (`1` = full depth resolution, `2` = half resolution, nearest valid depth). |
+| `XRT_COMPOSITOR_DEPTH_MESH_MIN_TRANSLATION_MM` | `2.0` | Minimum head translation (mm) to trigger depth mesh on a fresh frame; reused frames always activate it. Set `0` to run on every frame. |
+| `XRT_COMPOSITOR_DEPTH_MESH_OPPOSITE_EYE` | `1` | Draw the opposite eye's unvalidated adaptive mesh into primary holes via stencil before falling back to rotation-only. |
 
 ## Current opt-in WSI experiment (15 October 2026)
 

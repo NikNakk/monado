@@ -28,6 +28,7 @@
 #include "vk/vk_helpers.h"
 #include "vk/vk_compositor_flags.h"
 
+#include "render/render_depth_mesh.h"
 #include "render/render_interface.h"
 
 #include "layer_defines.inc.glsl"
@@ -871,6 +872,70 @@ crc_distortion_fast_path(struct render_compute *render,
 		    d->target.cs.storage_view,         //
 		    d->target.cs.final_layout,         //
 		    target_viewport_datas);            //
+	} else if (data->type == XRT_LAYER_PROJECTION_DEPTH && render_depth_mesh_enabled() && d->target.view_count == 2) {
+		struct render_depth_mesh_input dmi = XRT_STRUCT_INIT;
+		bool depth_ok = true;
+		for (uint32_t i = 0; i < 2; ++i) {
+			if (depth_datas[i].sub.rect.extent.w <= 0 || depth_datas[i].sub.rect.extent.h <= 0) {
+				depth_ok = false;
+				break;
+			}
+			struct render_depth_mesh_eye_input *e = &dmi.eyes[i];
+			e->color_sampler = src_samplers[i];
+			e->color_view = src_image_views[i];
+			e->color_norm_rect = src_norm_rects[i];
+			e->depth_sampler = depth_samplers[i];
+			e->depth_view = depth_image_views[i];
+			e->depth_norm_rect = depth_norm_rects[i];
+			e->depth_data = depth_datas[i];
+			e->depth_extent.width = (uint32_t)depth_datas[i].sub.rect.extent.w;
+			e->depth_extent.height = (uint32_t)depth_datas[i].sub.rect.extent.h;
+			e->src_pose = src_poses[i];
+			e->src_fov = src_fovs[i];
+			e->target_pose = world_poses_scanout_begin[i];
+			e->target_fov = src_fovs[i];
+			e->target_extent.width = target_viewport_datas[i].w;
+			e->target_extent.height = target_viewport_datas[i].h;
+		}
+		VkImageView warped_views[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+		if (depth_ok && render_depth_mesh_run(render->r, render->r->cmd, &dmi, warped_views)) {
+			struct xrt_normalized_rect full_rects[XRT_MAX_VIEWS];
+			for (uint32_t i = 0; i < 2; ++i) {
+				full_rects[i] = (struct xrt_normalized_rect){0.0f, 0.0f, 1.0f, 1.0f};
+			}
+			render_compute_projection_timewarp( //
+			    render,                         //
+			    src_samplers,                   //
+			    warped_views,                   //
+			    full_rects,                     //
+			    NULL,                           //
+			    world_poses_scanout_begin,      //
+			    src_fovs,                       //
+			    world_poses_scanout_begin,      //
+			    world_poses_scanout_end,        //
+			    d->target.cs.image,             //
+			    d->target.cs.storage_view,      //
+			    d->target.cs.final_layout,      //
+			    target_viewport_datas);         //
+		} else {
+			render_compute_projection_timewarp_depth( //
+			    render,                               //
+			    src_samplers,                         //
+			    src_image_views,                      //
+			    src_norm_rects,                       //
+			    depth_samplers,                       //
+			    depth_image_views,                    //
+			    depth_norm_rects,                     //
+			    depth_datas,                          //
+			    src_poses,                            //
+			    src_fovs,                             //
+			    world_poses_scanout_begin,            //
+			    world_poses_scanout_end,              //
+			    d->target.cs.image,                   //
+			    d->target.cs.storage_view,            //
+			    d->target.cs.final_layout,            //
+			    target_viewport_datas);               //
+		}
 	} else if (data->type == XRT_LAYER_PROJECTION_DEPTH) {
 		render_compute_projection_timewarp_depth( //
 		    render,                               //

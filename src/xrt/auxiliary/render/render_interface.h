@@ -21,6 +21,7 @@
 
 
 struct render_distortion_pipeline_cache;
+struct render_depth_mesh;
 struct render_layer_pipeline_cache;
 struct render_blit_ms_pipeline_cache;
 
@@ -607,6 +608,9 @@ struct render_resources
 		//! Cached device hint for identity compute distortion specialization.
 		VkBool32 use_identity_distortion;
 	} compute;
+
+	//! Lazily allocated opt-in depth-mesh reprojection state (`XRT_COMPOSITOR_DEPTH_MESH=1`).
+	struct render_depth_mesh *depth_mesh;
 
 	struct
 	{

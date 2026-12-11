@@ -975,6 +975,7 @@ struct application
 	bool session_running = false;
 	bool exit_requested = false;
 	bool submit_depth_layer = false;
+	float target_fps = 0.0f;
 	bool submit_passthrough = false;
 	bool passthrough_only = false;
 	bool test_gaze = false;
@@ -982,6 +983,9 @@ struct application
 	//! --lens-images: one still image per eye, filling its field of view, instead of the scene.
 	std::array<std::string, 2> lens_image_paths;
 	std::vector<id<MTLTexture>> lens_textures;
+	bool freeze_updates = false;
+	bool have_frozen_views = false;
+	std::vector<XrView> frozen_views;
 	//! --bit-depth-image: a photo and shallow ramps, switching between an 8-bit and an FP16 source.
 	std::string bit_depth_path;
 	std::array<std::vector<id<MTLTexture>>, 2> bit_depth_textures; // [0]: 8-bit source, [1]: FP16
@@ -1599,6 +1603,12 @@ poll_generic_controller(application &app)
 		get_info.action = app.controller_primary_action;
 		check_xr(app.xr.get_action_state_boolean(app.session, &get_info, &primary),
 		         "xrGetActionStateBoolean(primary)");
+		if (app.controller_survey.directory.empty() && primary.isActive && primary.currentState &&
+		    primary.changedSinceLastSync) {
+			app.freeze_updates = !app.freeze_updates;
+			fprintf(stderr, "psvr2-openxr-test: client updates %s (%s controller primary)\n",
+			        app.freeze_updates ? "FROZEN (resubmitting last frame)" : "RESUMED", hand_name);
+		}
 
 		XrActionStateBoolean secondary = xr_struct<XrActionStateBoolean>(XR_TYPE_ACTION_STATE_BOOLEAN);
 		get_info.action = app.controller_secondary_action;
@@ -3479,9 +3489,16 @@ render_frame(application &app)
 		const XrViewStateFlags required =
 		    XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT;
 		if (view_count == app.views.size() && (view_state.viewStateFlags & required) == required) {
+			const bool frozen_resubmit = app.freeze_updates && app.have_frozen_views &&
+			                             app.frozen_views.size() == app.views.size();
 			const bool sparse_frame =
-			    app.fb_sparse_check && app.fb_sparse_have_image && (app.fb_sparse_frame++ % 2) == 1;
-			if (sparse_frame) {
+			    !frozen_resubmit && app.fb_sparse_check && app.fb_sparse_have_image &&
+			    (app.fb_sparse_frame++ % 2) == 1;
+			if (frozen_resubmit) {
+				// Resubmit the last rendered swapchain + depth image with its original pose
+				// without acquiring or rendering a new frame. Keeping xrWaitFrame/xrBeginFrame/
+				// xrEndFrame active prevents Monado/macOS from treating the client as hung.
+			} else if (sparse_frame) {
 				apply_fb_sparse_alternate(app);
 			} else {
 				if (app.fb_sparse_check && !app.standard_eye_foveation) {
@@ -3496,12 +3513,15 @@ render_frame(application &app)
 					}
 				}
 				app.fb_sparse_have_image = true;
+				app.frozen_views = app.views;
+				app.have_frozen_views = true;
 			}
+			const std::vector<XrView> &submitted_views = frozen_resubmit ? app.frozen_views : app.views;
 			for (size_t i = 0; i < app.projection_views.size(); ++i) {
 				XrCompositionLayerProjectionView &projection_view = app.projection_views[i];
 				xr_reset(projection_view, XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW);
-				projection_view.pose = app.views[i].pose;
-				projection_view.fov = app.views[i].fov;
+				projection_view.pose = submitted_views[i].pose;
+				projection_view.fov = submitted_views[i].fov;
 				projection_view.subImage.swapchain = app.swapchains[i].handle;
 				projection_view.subImage.imageRect.offset = {0, 0};
 				projection_view.subImage.imageRect.extent = {(int32_t)app.swapchains[i].width,
@@ -3583,8 +3603,8 @@ render_frame(application &app)
 		}
 		return;
 	}
-	if (!app.controller_survey.directory.empty())
-		return; // Keep survey refresh/load stable.
+	if (!app.controller_survey.directory.empty() || app.target_fps > 0.0f || app.freeze_updates)
+		return; // Keep survey, throttled-FPS and frozen refresh/load stable.
 	if (app.xr.request_refresh != nullptr && (stress_frame == 90 || stress_frame == 270 || stress_frame == 450)) {
 		float requested = stress_frame == 270 ? 90.0f : 120.0f;
 		check_xr(app.xr.request_refresh(app.session, requested), "xrRequestDisplayRefreshRateFB");
@@ -3638,7 +3658,7 @@ set_foveation_profile(application &app, int index)
 static void
 initialize_terminal_controls(application &app)
 {
-	if ((!app.gaze_foveation && !app.test_generic_controller && app.bit_depth_path.empty()) || !isatty(STDIN_FILENO)) {
+	if (!isatty(STDIN_FILENO)) {
 		return;
 	}
 	app.terminal_input.old_flags = fcntl(STDIN_FILENO, F_GETFL, 0);
@@ -3662,6 +3682,10 @@ initialize_terminal_controls(application &app)
 	}
 	if (!app.bit_depth_path.empty()) {
 		fprintf(stderr, "psvr2-openxr-test: Return toggles, 8 or 1 selects 8-bit or 10-bit, q quits\n");
+	}
+	if (app.submit_depth_layer || app.target_fps > 0.0f) {
+		fprintf(stderr, "psvr2-openxr-test: press f or Space to freeze/resume client updates%s, q quits\n",
+		        app.test_generic_controller ? " (or controller primary button)" : "");
 	}
 	if (app.test_generic_controller) {
 		fprintf(stderr, "psvr2-openxr-test: p cycles the input panel size (100%%, 50%%, 30%%, hidden)\n");
@@ -3714,6 +3738,16 @@ poll_terminal_controls(application &app)
 					fprintf(stderr, "psvr2-openxr-test: showing the %s source\n",
 					        app.bit_depth_fine ? "FP16 (10-bit)" : "8-bit");
 				}
+				continue;
+			}
+			if (key == 'f' || key == 'F' || key == ' ') {
+				app.freeze_updates = !app.freeze_updates;
+				fprintf(stderr, "psvr2-openxr-test: client updates %s\n",
+				        app.freeze_updates ? "FROZEN (resubmitting last frame)" : "RESUMED");
+				continue;
+			}
+			if (key == 'q' || key == 'Q') {
+				app.exit_requested = true;
 				continue;
 			}
 			if (!app.gaze_foveation) {
@@ -3835,6 +3869,7 @@ run(int argc, char **argv)
 	const char *survey_hands = "both";
 	XrEnvironmentBlendMode blend_mode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
 	bool submit_depth_layer = false;
+	float target_fps = 0.0f;
 	bool submit_passthrough = false;
 	bool passthrough_only = false;
 	bool test_gaze = false;
@@ -3868,6 +3903,11 @@ run(int argc, char **argv)
 			}
 		} else if (strcmp(argv[i], "--depth-layer") == 0) {
 			submit_depth_layer = true;
+		} else if (strcmp(argv[i], "--target-fps") == 0) {
+			char *end = nullptr;
+			if (i + 1 >= argc || (target_fps = strtof(argv[++i], &end), *end != '\0') ||
+			    !(target_fps >= 0.5f) || target_fps > 120.0f)
+				fatal("--target-fps requires a rate from 0.5 to 120 Hz");
 		} else if (strcmp(argv[i], "--passthrough") == 0) {
 			submit_passthrough = true;
 		} else if (strcmp(argv[i], "--passthrough-only") == 0) {
@@ -3941,7 +3981,7 @@ run(int argc, char **argv)
 			fprintf(
 			    stderr,
 			    "Usage: %s [--loader /path/to/libopenxr_loader.1.dylib] [--blendmode Opaque|AlphaBlend] "
-			    "[--depth-layer] [--unity-rate-map] [--frames N] "
+			    "[--depth-layer] [--target-fps HZ] [--unity-rate-map] [--frames N] "
 			    "[--passthrough|--passthrough-only] [--generic-controller [--panel-scale S]] "
 			    "[--controller-survey "
 			    "NEW-DIRECTORY] [--animate] "
@@ -3952,6 +3992,8 @@ run(int argc, char **argv)
 			    "AlphaBlend clears the background transparent and submits source alpha.\n"
 			    "  --depth-layer submits the rendered Depth32Float attachment through "
 			    "XR_KHR_composition_layer_depth.\n"
+			    "  --target-fps HZ artificially throttles client submissions to HZ (0.5..120) "
+			    "so the compositor reprojects reused frames.\n"
 			    "  --passthrough submits XR_FB_passthrough behind the diagnostic scene.\n"
 			    "  --passthrough-only submits only XR_FB_passthrough.\n"
 			    "  --generic-controller validates XR_KHR_generic_controller on both hands and logs action "
@@ -4007,6 +4049,10 @@ run(int argc, char **argv)
 		app.controller_survey.open(survey_output, survey_hands, submit_passthrough);
 	app.blend_mode = blend_mode;
 	app.submit_depth_layer = submit_depth_layer;
+	app.target_fps = target_fps;
+	if (target_fps > 0.0f) {
+		fprintf(stderr, "psvr2-openxr-test: throttling client submissions to %.2f Hz\n", target_fps);
+	}
 	app.submit_passthrough = submit_passthrough;
 	app.passthrough_only = passthrough_only;
 	if (unity_rate_map && (gaze_foveation || standard_foveation || passthrough_only || survey_output)) {
@@ -4073,6 +4119,9 @@ run(int argc, char **argv)
 	initialize_terminal_controls(app);
 
 	uint32_t frame_count = 0;
+	int64_t next_frame_ns = 0;
+	const int64_t target_period_ns =
+	    app.target_fps > 0.0f ? (int64_t)(1000000000.0 / (double)app.target_fps) : 0;
 	while (!g_stop_requested && !app.exit_requested) {
 		if (!poll_events(app)) {
 			break;
@@ -4080,7 +4129,25 @@ run(int argc, char **argv)
 		poll_terminal_controls(app);
 		if (!app.session_running) {
 			usleep(10000);
+			next_frame_ns = 0;
 			continue;
+		}
+		if (target_period_ns > 0 && !app.freeze_updates) {
+			struct timespec ts = {};
+			clock_gettime(CLOCK_UPTIME_RAW, &ts);
+			int64_t now_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+			if (next_frame_ns == 0) {
+				next_frame_ns = now_ns + target_period_ns;
+			} else if (now_ns < next_frame_ns) {
+				int64_t rem_us = (next_frame_ns - now_ns) / 1000;
+				usleep((useconds_t)(rem_us > 5000 ? 5000 : rem_us));
+				continue;
+			} else {
+				next_frame_ns += target_period_ns;
+				if (next_frame_ns <= now_ns) {
+					next_frame_ns = now_ns + target_period_ns;
+				}
+			}
 		}
 		poll_generic_controller(app);
 		render_frame(app);

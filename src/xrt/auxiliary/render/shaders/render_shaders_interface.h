@@ -52,6 +52,13 @@ struct render_shaders
 
 	VkShaderModule layer_quad_vert;
 	VkShaderModule layer_quad_frag;
+
+	VkShaderModule depth_mesh_ingest_comp;
+	VkShaderModule depth_mesh_merge_comp;
+	VkShaderModule depth_mesh_emit_comp;
+	VkShaderModule depth_mesh_warp_vert;
+	VkShaderModule depth_mesh_warp_frag;
+	VkShaderModule depth_mesh_rotation_frag;
 };
 
 /*!

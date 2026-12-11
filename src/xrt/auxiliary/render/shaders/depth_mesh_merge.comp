@@ -1,0 +1,67 @@
+// Copyright 2026, Nick Kennedy
+// SPDX-License-Identifier: BSL-1.0
+#version 450
+
+// Perspective adaptive-mesh block classifier (levels 1..5).
+// Level 1 reads corners + sides; levels 2..5 read childMerged + childRecords.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0, rgba32f) uniform readonly image2D inCornersOrRecords;
+layout(set = 0, binding = 1, r8ui) uniform readonly uimage2D inSidesOrMerged;
+layout(set = 0, binding = 2, r8ui) uniform writeonly uimage2D outMerged;
+layout(set = 0, binding = 3, rgba32f) uniform writeonly image2D outRecords;
+
+layout(push_constant) uniform MergeParams
+{
+	ivec2 outSize;
+	int level;
+	float relTol;
+}
+u;
+
+bool
+planarBlockPerspective(float c00,
+                       float c10,
+                       float c01,
+                       float c11,
+                       float top,
+                       float bottom,
+                       float left,
+                       float right,
+                       float centre)
+{
+	float qmax = max(max(max(c00, c10), max(c01, c11)), max(max(top, bottom), max(left, max(right, centre))));
+	float tol = u.relTol * qmax + 1e-7;
+	float p11 = c10 + c01 - c00;
+	float pTop = 0.5 * (c00 + c10);
+	float pLeft = 0.5 * (c00 + c01);
+	float pRight = 0.5 * (c10 + p11);
+	float pBottom = 0.5 * (c01 + p11);
+	float pCentre = 0.5 * (c10 + c01);
+	return abs(p11 - c11) <= tol && abs(pTop - top) <= tol && abs(pLeft - left) <= tol &&
+	       abs(pRight - right) <= tol && abs(pBottom - bottom) <= tol && abs(pCentre - centre) <= tol;
+}
+
+void
+main()
+{
+	ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+	if (gid.x >= u.outSize.x || gid.y >= u.outSize.y) {
+		return;
+	}
+	ivec2 c = gid * 2;
+	vec4 c00 = imageLoad(inCornersOrRecords, c);
+	vec4 c10 = imageLoad(inCornersOrRecords, c + ivec2(1, 0));
+	vec4 c01 = imageLoad(inCornersOrRecords, c + ivec2(0, 1));
+	vec4 c11 = imageLoad(inCornersOrRecords, c + ivec2(1, 1));
+
+	uint m = imageLoad(inSidesOrMerged, c).r & imageLoad(inSidesOrMerged, c + ivec2(1, 0)).r &
+	         imageLoad(inSidesOrMerged, c + ivec2(0, 1)).r & imageLoad(inSidesOrMerged, c + ivec2(1, 1)).r;
+	bool ok = (u.level == 1) ? (m == 15u) : (m != 0u);
+	if (ok) {
+		ok = planarBlockPerspective(c00.x, c10.y, c01.z, c11.w, c10.x, c11.z, c01.x, c11.y, c11.x);
+	}
+	imageStore(outMerged, gid, uvec4(ok ? 1u : 0u, 0u, 0u, 0u));
+	imageStore(outRecords, gid, vec4(c00.x, c10.y, c01.z, c11.w));
+}

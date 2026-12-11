@@ -1,0 +1,1227 @@
+// Copyright 2026, Nick Kennedy
+// SPDX-License-Identifier: BSL-1.0
+/*!
+ * @file
+ * @brief  Opt-in torn adaptive depth-mesh reprojection with stencil opposite-eye recovery.
+ * @ingroup aux_render
+ */
+
+#include "render/render_depth_mesh.h"
+#include "render/render_interface.h"
+
+#include "math/m_api.h"
+#include "util/u_debug.h"
+#include "util/u_logging.h"
+#include "util/u_misc.h"
+#include "vk/vk_mini_helpers.h"
+
+#include <math.h>
+#include <string.h>
+
+#define DEPTH_MESH_MERGE_LEVELS 5
+
+DEBUG_GET_ONCE_BOOL_OPTION(depth_mesh, "XRT_COMPOSITOR_DEPTH_MESH", false)
+DEBUG_GET_ONCE_NUM_OPTION(depth_mesh_decimation, "XRT_COMPOSITOR_DEPTH_MESH_DECIMATION", 2)
+DEBUG_GET_ONCE_FLOAT_OPTION(depth_mesh_min_translation_mm, "XRT_COMPOSITOR_DEPTH_MESH_MIN_TRANSLATION_MM", 2.0f)
+DEBUG_GET_ONCE_BOOL_OPTION(depth_mesh_opposite_eye, "XRT_COMPOSITOR_DEPTH_MESH_OPPOSITE_EYE", true)
+
+struct dm_image
+{
+	VkImage image;
+	VkDeviceMemory memory;
+	VkImageView view;
+	VkExtent2D extent;
+};
+
+struct dm_ingest_key
+{
+	bool valid;
+	VkImageView depth_view;
+	struct xrt_normalized_rect depth_norm_rect;
+	float min_depth;
+	float max_depth;
+	float near_z;
+	float far_z;
+	struct xrt_pose src_pose;
+	uint32_t mesh_w;
+	uint32_t mesh_h;
+	uint32_t decimation;
+};
+
+struct dm_eye_mesh
+{
+	struct dm_image inv_depth;
+	struct dm_image corners;
+	struct dm_image sides;
+	struct dm_image merged[DEPTH_MESH_MERGE_LEVELS];
+	struct dm_image records[DEPTH_MESH_MERGE_LEVELS];
+	struct render_buffer draw_args;
+	struct render_buffer draw_list;
+
+	VkDescriptorSet ingest_set;
+	VkDescriptorSet merge_sets[DEPTH_MESH_MERGE_LEVELS];
+	VkDescriptorSet emit_set;
+
+	struct dm_ingest_key cached_key;
+	uint32_t mesh_w;
+	uint32_t mesh_h;
+};
+
+struct render_depth_mesh
+{
+	bool failed;
+	bool logged_init;
+
+	VkFormat color_format;
+	VkFormat depth_stencil_format;
+
+	PFN_vkCmdUpdateBuffer cmd_update_buffer;
+	PFN_vkCmdDrawIndirect cmd_draw_indirect;
+
+	VkDescriptorPool pool;
+
+	VkDescriptorSetLayout ingest_dsl;
+	VkPipelineLayout ingest_pl;
+	VkPipeline ingest_pipe;
+
+	VkDescriptorSetLayout merge_dsl;
+	VkPipelineLayout merge_pl;
+	VkPipeline merge_pipe;
+
+	VkDescriptorSetLayout emit_dsl;
+	VkPipelineLayout emit_pl;
+	VkPipeline emit_pipe;
+
+	VkDescriptorSetLayout warp_dsl;
+	VkPipelineLayout warp_pl;
+	VkRenderPass render_pass;
+	VkPipeline primary_pipe;
+	VkPipeline opposite_pipe;
+	VkPipeline rotation_pipe;
+
+	VkExtent2D target_extent;
+	struct dm_image out_color[2];
+	struct dm_image depth_stencil;
+	VkFramebuffer framebuffers[2];
+	VkDescriptorSet warp_sets[2][2]; // [target_eye][0=primary, 1=opposite]
+
+	struct dm_eye_mesh eyes[2];
+
+	// Tracks the last seen submission to detect frame reuse even when depth mesh was skipped.
+	bool has_last_seen;
+	VkImageView last_depth_views[2];
+	struct xrt_pose last_src_poses[2];
+};
+
+struct dm_ingest_push
+{
+	float depth_rect[4];
+	float depth_range[4];
+	float thresholds[4];
+	int32_t dims[4];
+};
+
+struct dm_merge_push
+{
+	int32_t out_size[2];
+	int32_t level;
+	float rel_tol;
+};
+
+struct dm_emit_push
+{
+	int32_t size[2];
+	int32_t levels;
+	int32_t pad;
+};
+
+struct dm_warp_push
+{
+	float source_to_target[16];
+	float source_fov[4];
+	float target_fov[4];
+	float color_rect[4];
+	float grid[4];
+};
+
+static void
+dm_image_fini(struct vk_bundle *vk, struct dm_image *img)
+{
+	D(ImageView, img->view);
+	D(Image, img->image);
+	DF(Memory, img->memory);
+	img->extent.width = 0;
+	img->extent.height = 0;
+}
+
+static VkResult
+dm_image_init(struct vk_bundle *vk,
+              struct dm_image *img,
+              VkExtent2D extent,
+              VkFormat format,
+              VkImageUsageFlags usage,
+              VkImageAspectFlags aspect)
+{
+	VkResult ret = vk_create_image_simple(vk, extent, format, usage, &img->memory, &img->image);
+	VK_CHK_AND_RET(ret, "vk_create_image_simple");
+
+	VkImageSubresourceRange range = {
+	    .aspectMask = aspect,
+	    .baseMipLevel = 0,
+	    .levelCount = 1,
+	    .baseArrayLayer = 0,
+	    .layerCount = 1,
+	};
+	ret = vk_create_view(vk, img->image, VK_IMAGE_VIEW_TYPE_2D, format, range, &img->view);
+	if (ret != VK_SUCCESS) {
+		dm_image_fini(vk, img);
+		return ret;
+	}
+	img->extent = extent;
+	return VK_SUCCESS;
+}
+
+static void
+dm_eye_mesh_fini(struct vk_bundle *vk, struct dm_eye_mesh *em)
+{
+	dm_image_fini(vk, &em->inv_depth);
+	dm_image_fini(vk, &em->corners);
+	dm_image_fini(vk, &em->sides);
+	for (uint32_t l = 0; l < DEPTH_MESH_MERGE_LEVELS; ++l) {
+		dm_image_fini(vk, &em->merged[l]);
+		dm_image_fini(vk, &em->records[l]);
+	}
+	render_buffer_fini(vk, &em->draw_args);
+	render_buffer_fini(vk, &em->draw_list);
+	em->mesh_w = 0;
+	em->mesh_h = 0;
+	em->cached_key.valid = false;
+}
+
+static void
+dm_targets_fini(struct vk_bundle *vk, struct render_depth_mesh *dm)
+{
+	for (uint32_t i = 0; i < 2; ++i) {
+		D(Framebuffer, dm->framebuffers[i]);
+		dm_image_fini(vk, &dm->out_color[i]);
+	}
+	dm_image_fini(vk, &dm->depth_stencil);
+	dm->target_extent.width = 0;
+	dm->target_extent.height = 0;
+}
+
+static void
+dm_destroy(struct vk_bundle *vk, struct render_depth_mesh *dm)
+{
+	if (dm == NULL) {
+		return;
+	}
+	for (uint32_t i = 0; i < 2; ++i) {
+		dm_eye_mesh_fini(vk, &dm->eyes[i]);
+	}
+	dm_targets_fini(vk, dm);
+
+	D(Pipeline, dm->ingest_pipe);
+	D(PipelineLayout, dm->ingest_pl);
+	D(DescriptorSetLayout, dm->ingest_dsl);
+
+	D(Pipeline, dm->merge_pipe);
+	D(PipelineLayout, dm->merge_pl);
+	D(DescriptorSetLayout, dm->merge_dsl);
+
+	D(Pipeline, dm->emit_pipe);
+	D(PipelineLayout, dm->emit_pl);
+	D(DescriptorSetLayout, dm->emit_dsl);
+
+	D(Pipeline, dm->primary_pipe);
+	D(Pipeline, dm->opposite_pipe);
+	D(Pipeline, dm->rotation_pipe);
+	D(RenderPass, dm->render_pass);
+	D(PipelineLayout, dm->warp_pl);
+	D(DescriptorSetLayout, dm->warp_dsl);
+
+	D(DescriptorPool, dm->pool);
+	free(dm);
+}
+
+static VkFormat
+choose_color_format(struct vk_bundle *vk)
+{
+	const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+	                                  VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+	                                  VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+	VkFormatProperties props;
+	vk->vkGetPhysicalDeviceFormatProperties(vk->physical_device, VK_FORMAT_A2B10G10R10_UNORM_PACK32, &props);
+	if ((props.optimalTilingFeatures & need) == need) {
+		return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+	}
+	return VK_FORMAT_R16G16B16A16_SFLOAT;
+}
+
+static VkFormat
+choose_depth_stencil_format(struct vk_bundle *vk)
+{
+	VkFormatProperties props;
+	vk->vkGetPhysicalDeviceFormatProperties(vk->physical_device, VK_FORMAT_D32_SFLOAT_S8_UINT, &props);
+	if ((props.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0) {
+		return VK_FORMAT_D32_SFLOAT_S8_UINT;
+	}
+	return VK_FORMAT_D24_UNORM_S8_UINT;
+}
+
+static VkResult
+create_compute_pipeline(struct vk_bundle *vk,
+                        VkPipelineCache cache,
+                        VkShaderModule module,
+                        VkPipelineLayout layout,
+                        VkPipeline *out_pipe)
+{
+	VkComputePipelineCreateInfo info = {
+	    .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+	    .stage =
+	        {
+	            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+	            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+	            .module = module,
+	            .pName = "main",
+	        },
+	    .layout = layout,
+	};
+	return vk->vkCreateComputePipelines(vk->device, cache, 1, &info, NULL, out_pipe);
+}
+
+enum dm_stencil_mode
+{
+	DM_STENCIL_PRIMARY = 0,
+	DM_STENCIL_OPPOSITE = 1,
+	DM_STENCIL_ROTATION = 2,
+};
+
+static VkResult
+create_warp_pipeline(struct vk_bundle *vk,
+                     VkPipelineCache cache,
+                     VkRenderPass rp,
+                     VkPipelineLayout layout,
+                     VkShaderModule vert,
+                     VkShaderModule frag,
+                     enum dm_stencil_mode mode,
+                     VkPipeline *out_pipe)
+{
+	bool is_mesh = (mode != DM_STENCIL_ROTATION);
+	VkPipelineShaderStageCreateInfo stages[2] = {
+	    {
+	        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+	        .stage = VK_SHADER_STAGE_VERTEX_BIT,
+	        .module = vert,
+	        .pName = "main",
+	    },
+	    {
+	        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+	        .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+	        .module = frag,
+	        .pName = "main",
+	    },
+	};
+	VkPipelineVertexInputStateCreateInfo vi = {
+	    .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+	};
+	VkPipelineInputAssemblyStateCreateInfo ia = {
+	    .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+	    .topology = is_mesh ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+	};
+	VkPipelineViewportStateCreateInfo vp = {
+	    .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+	    .viewportCount = 1,
+	    .scissorCount = 1,
+	};
+	VkDynamicState dyn_states[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+	VkPipelineDynamicStateCreateInfo dyn = {
+	    .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+	    .dynamicStateCount = 2,
+	    .pDynamicStates = dyn_states,
+	};
+	VkPipelineRasterizationStateCreateInfo rs = {
+	    .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+	    .polygonMode = VK_POLYGON_MODE_FILL,
+	    .cullMode = VK_CULL_MODE_NONE,
+	    .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+	    .lineWidth = 1.0f,
+	};
+	VkPipelineMultisampleStateCreateInfo ms = {
+	    .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+	    .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+	};
+
+	VkStencilOpState st = {
+	    .failOp = VK_STENCIL_OP_KEEP,
+	    .depthFailOp = VK_STENCIL_OP_KEEP,
+	};
+	if (mode == DM_STENCIL_PRIMARY) {
+		st.compareOp = VK_COMPARE_OP_ALWAYS;
+		st.passOp = VK_STENCIL_OP_REPLACE;
+		st.compareMask = 0xFF;
+		st.writeMask = 0x01;
+		st.reference = 0x01;
+	} else if (mode == DM_STENCIL_OPPOSITE) {
+		st.compareOp = VK_COMPARE_OP_EQUAL;
+		st.passOp = VK_STENCIL_OP_REPLACE;
+		st.compareMask = 0x01;
+		st.writeMask = 0x02;
+		st.reference = 0x02;
+	} else {
+		st.compareOp = VK_COMPARE_OP_EQUAL;
+		st.passOp = VK_STENCIL_OP_KEEP;
+		st.compareMask = 0x03;
+		st.writeMask = 0x00;
+		st.reference = 0x00;
+	}
+
+	VkPipelineDepthStencilStateCreateInfo ds = {
+	    .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+	    .depthTestEnable = is_mesh ? VK_TRUE : VK_FALSE,
+	    .depthWriteEnable = is_mesh ? VK_TRUE : VK_FALSE,
+	    .depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL,
+	    .stencilTestEnable = VK_TRUE,
+	    .front = st,
+	    .back = st,
+	};
+	VkPipelineColorBlendAttachmentState cba = {
+	    .colorWriteMask =
+	        VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
+	};
+	VkPipelineColorBlendStateCreateInfo cb = {
+	    .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+	    .attachmentCount = 1,
+	    .pAttachments = &cba,
+	};
+	VkGraphicsPipelineCreateInfo gp = {
+	    .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+	    .stageCount = 2,
+	    .pStages = stages,
+	    .pVertexInputState = &vi,
+	    .pInputAssemblyState = &ia,
+	    .pViewportState = &vp,
+	    .pRasterizationState = &rs,
+	    .pMultisampleState = &ms,
+	    .pDepthStencilState = &ds,
+	    .pColorBlendState = &cb,
+	    .pDynamicState = &dyn,
+	    .layout = layout,
+	    .renderPass = rp,
+	    .subpass = 0,
+	};
+	return vk->vkCreateGraphicsPipelines(vk->device, cache, 1, &gp, NULL, out_pipe);
+}
+
+static VkResult
+dm_init_pipelines(struct render_resources *r, struct render_depth_mesh *dm)
+{
+	struct vk_bundle *vk = r->vk;
+	VkResult ret;
+
+	dm->color_format = choose_color_format(vk);
+	dm->depth_stencil_format = choose_depth_stencil_format(vk);
+	dm->cmd_update_buffer = (PFN_vkCmdUpdateBuffer)vk->vkGetDeviceProcAddr(vk->device, "vkCmdUpdateBuffer");
+	dm->cmd_draw_indirect = (PFN_vkCmdDrawIndirect)vk->vkGetDeviceProcAddr(vk->device, "vkCmdDrawIndirect");
+	if (dm->cmd_update_buffer == NULL || dm->cmd_draw_indirect == NULL) {
+		return VK_ERROR_FEATURE_NOT_PRESENT;
+	}
+
+	// Descriptor pool: 2 ingest + 10 merge + 2 emit + 4 warp = 18 sets.
+	VkDescriptorPoolSize pool_sizes[3] = {
+	    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16},
+	    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 128},
+	    {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16},
+	};
+	VkDescriptorPoolCreateInfo pool_ci = {
+	    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+	    .maxSets = 24,
+	    .poolSizeCount = 3,
+	    .pPoolSizes = pool_sizes,
+	};
+	ret = vk->vkCreateDescriptorPool(vk->device, &pool_ci, NULL, &dm->pool);
+	VK_CHK_AND_RET(ret, "vkCreateDescriptorPool");
+
+	// 1. Ingest pipeline
+	VkDescriptorSetLayoutBinding ingest_b[4] = {
+	    {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	    {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	    {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	    {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	};
+	VkDescriptorSetLayoutCreateInfo dsl_ci = {
+	    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+	    .bindingCount = 4,
+	    .pBindings = ingest_b,
+	};
+	ret = vk->vkCreateDescriptorSetLayout(vk->device, &dsl_ci, NULL, &dm->ingest_dsl);
+	VK_CHK_AND_RET(ret, "vkCreateDescriptorSetLayout(ingest)");
+
+	VkPushConstantRange pc = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(struct dm_ingest_push)};
+	VkPipelineLayoutCreateInfo pl_ci = {
+	    .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+	    .setLayoutCount = 1,
+	    .pSetLayouts = &dm->ingest_dsl,
+	    .pushConstantRangeCount = 1,
+	    .pPushConstantRanges = &pc,
+	};
+	ret = vk->vkCreatePipelineLayout(vk->device, &pl_ci, NULL, &dm->ingest_pl);
+	VK_CHK_AND_RET(ret, "vkCreatePipelineLayout(ingest)");
+	ret = create_compute_pipeline(vk, r->pipeline_cache, r->shaders->depth_mesh_ingest_comp, dm->ingest_pl,
+	                              &dm->ingest_pipe);
+	VK_CHK_AND_RET(ret, "create_compute_pipeline(ingest)");
+
+	// 2. Merge pipeline
+	VkDescriptorSetLayoutBinding merge_b[4] = {
+	    {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	    {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	    {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	    {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	};
+	dsl_ci.bindingCount = 4;
+	dsl_ci.pBindings = merge_b;
+	ret = vk->vkCreateDescriptorSetLayout(vk->device, &dsl_ci, NULL, &dm->merge_dsl);
+	VK_CHK_AND_RET(ret, "vkCreateDescriptorSetLayout(merge)");
+
+	pc.size = sizeof(struct dm_merge_push);
+	pl_ci.pSetLayouts = &dm->merge_dsl;
+	ret = vk->vkCreatePipelineLayout(vk->device, &pl_ci, NULL, &dm->merge_pl);
+	VK_CHK_AND_RET(ret, "vkCreatePipelineLayout(merge)");
+	ret = create_compute_pipeline(vk, r->pipeline_cache, r->shaders->depth_mesh_merge_comp, dm->merge_pl,
+	                              &dm->merge_pipe);
+	VK_CHK_AND_RET(ret, "create_compute_pipeline(merge)");
+
+	// 3. Emit pipeline
+	VkDescriptorSetLayoutBinding emit_b[8] = {
+	    {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	    {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	    {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	    {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	    {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	    {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	    {6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	    {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	};
+	dsl_ci.bindingCount = 8;
+	dsl_ci.pBindings = emit_b;
+	ret = vk->vkCreateDescriptorSetLayout(vk->device, &dsl_ci, NULL, &dm->emit_dsl);
+	VK_CHK_AND_RET(ret, "vkCreateDescriptorSetLayout(emit)");
+
+	pc.size = sizeof(struct dm_emit_push);
+	pl_ci.pSetLayouts = &dm->emit_dsl;
+	ret = vk->vkCreatePipelineLayout(vk->device, &pl_ci, NULL, &dm->emit_pl);
+	VK_CHK_AND_RET(ret, "vkCreatePipelineLayout(emit)");
+	ret = create_compute_pipeline(vk, r->pipeline_cache, r->shaders->depth_mesh_emit_comp, dm->emit_pl,
+	                              &dm->emit_pipe);
+	VK_CHK_AND_RET(ret, "create_compute_pipeline(emit)");
+
+	// 4. Warp render pass & pipelines
+	VkDescriptorSetLayoutBinding warp_b[4] = {
+	    {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+	    {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL},
+	    {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL},
+	    {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL},
+	};
+	dsl_ci.bindingCount = 4;
+	dsl_ci.pBindings = warp_b;
+	ret = vk->vkCreateDescriptorSetLayout(vk->device, &dsl_ci, NULL, &dm->warp_dsl);
+	VK_CHK_AND_RET(ret, "vkCreateDescriptorSetLayout(warp)");
+
+	VkPushConstantRange warp_pc = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+	                               sizeof(struct dm_warp_push)};
+	pl_ci.pSetLayouts = &dm->warp_dsl;
+	pl_ci.pPushConstantRanges = &warp_pc;
+	ret = vk->vkCreatePipelineLayout(vk->device, &pl_ci, NULL, &dm->warp_pl);
+	VK_CHK_AND_RET(ret, "vkCreatePipelineLayout(warp)");
+
+	VkAttachmentDescription atts[2] = {
+	    {
+	        .format = dm->color_format,
+	        .samples = VK_SAMPLE_COUNT_1_BIT,
+	        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+	        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+	        .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+	        .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+	        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+	        .finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+	    },
+	    {
+	        .format = dm->depth_stencil_format,
+	        .samples = VK_SAMPLE_COUNT_1_BIT,
+	        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+	        .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+	        .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+	        .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+	        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+	        .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+	    },
+	};
+	VkAttachmentReference color_ref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+	VkAttachmentReference ds_ref = {1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+	VkSubpassDescription subpass = {
+	    .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+	    .colorAttachmentCount = 1,
+	    .pColorAttachments = &color_ref,
+	    .pDepthStencilAttachment = &ds_ref,
+	};
+	VkSubpassDependency deps[2] = {
+	    {
+	        .srcSubpass = VK_SUBPASS_EXTERNAL,
+	        .dstSubpass = 0,
+	        .srcStageMask = VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+	        .dstStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+	        .srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+	        .dstAccessMask =
+	            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+	        .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+	    },
+	    {
+	        .srcSubpass = 0,
+	        .dstSubpass = VK_SUBPASS_EXTERNAL,
+	        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+	        .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+	        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+	        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+	    },
+	};
+	VkRenderPassCreateInfo rp_ci = {
+	    .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+	    .attachmentCount = 2,
+	    .pAttachments = atts,
+	    .subpassCount = 1,
+	    .pSubpasses = &subpass,
+	    .dependencyCount = 2,
+	    .pDependencies = deps,
+	};
+	ret = vk->vkCreateRenderPass(vk->device, &rp_ci, NULL, &dm->render_pass);
+	VK_CHK_AND_RET(ret, "vkCreateRenderPass(depth_mesh)");
+
+	ret = create_warp_pipeline(vk, r->pipeline_cache, dm->render_pass, dm->warp_pl,
+	                           r->shaders->depth_mesh_warp_vert, r->shaders->depth_mesh_warp_frag,
+	                           DM_STENCIL_PRIMARY, &dm->primary_pipe);
+	VK_CHK_AND_RET(ret, "create_warp_pipeline(primary)");
+	ret = create_warp_pipeline(vk, r->pipeline_cache, dm->render_pass, dm->warp_pl,
+	                           r->shaders->depth_mesh_warp_vert, r->shaders->depth_mesh_warp_frag,
+	                           DM_STENCIL_OPPOSITE, &dm->opposite_pipe);
+	VK_CHK_AND_RET(ret, "create_warp_pipeline(opposite)");
+	ret = create_warp_pipeline(vk, r->pipeline_cache, dm->render_pass, dm->warp_pl, r->shaders->fullscreen_vert,
+	                           r->shaders->depth_mesh_rotation_frag, DM_STENCIL_ROTATION, &dm->rotation_pipe);
+	VK_CHK_AND_RET(ret, "create_warp_pipeline(rotation)");
+
+	// Allocate all descriptor sets once.
+	VkDescriptorSetAllocateInfo ai = {
+	    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+	    .descriptorPool = dm->pool,
+	    .descriptorSetCount = 1,
+	};
+	for (uint32_t eye = 0; eye < 2; ++eye) {
+		ai.pSetLayouts = &dm->ingest_dsl;
+		ret = vk->vkAllocateDescriptorSets(vk->device, &ai, &dm->eyes[eye].ingest_set);
+		VK_CHK_AND_RET(ret, "vkAllocateDescriptorSets(ingest)");
+		ai.pSetLayouts = &dm->merge_dsl;
+		for (uint32_t l = 0; l < DEPTH_MESH_MERGE_LEVELS; ++l) {
+			ret = vk->vkAllocateDescriptorSets(vk->device, &ai, &dm->eyes[eye].merge_sets[l]);
+			VK_CHK_AND_RET(ret, "vkAllocateDescriptorSets(merge)");
+		}
+		ai.pSetLayouts = &dm->emit_dsl;
+		ret = vk->vkAllocateDescriptorSets(vk->device, &ai, &dm->eyes[eye].emit_set);
+		VK_CHK_AND_RET(ret, "vkAllocateDescriptorSets(emit)");
+		ai.pSetLayouts = &dm->warp_dsl;
+		for (uint32_t s = 0; s < 2; ++s) {
+			ret = vk->vkAllocateDescriptorSets(vk->device, &ai, &dm->warp_sets[eye][s]);
+			VK_CHK_AND_RET(ret, "vkAllocateDescriptorSets(warp)");
+		}
+	}
+
+	return VK_SUCCESS;
+}
+
+static VkResult
+dm_ensure_targets(struct vk_bundle *vk, struct render_depth_mesh *dm, VkExtent2D extent)
+{
+	if (dm->target_extent.width == extent.width && dm->target_extent.height == extent.height) {
+		return VK_SUCCESS;
+	}
+	dm_targets_fini(vk, dm);
+
+	VkResult ret = dm_image_init(vk, &dm->depth_stencil, extent, dm->depth_stencil_format,
+	                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT,
+	                             VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+	VK_CHK_AND_RET(ret, "dm_image_init(depth_stencil)");
+
+	for (uint32_t i = 0; i < 2; ++i) {
+		ret = dm_image_init(vk, &dm->out_color[i], extent, dm->color_format,
+		                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+		                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+		                    VK_IMAGE_ASPECT_COLOR_BIT);
+		VK_CHK_AND_RET(ret, "dm_image_init(out_color)");
+
+		VkImageView atts[2] = {dm->out_color[i].view, dm->depth_stencil.view};
+		VkFramebufferCreateInfo fb_ci = {
+		    .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+		    .renderPass = dm->render_pass,
+		    .attachmentCount = 2,
+		    .pAttachments = atts,
+		    .width = extent.width,
+		    .height = extent.height,
+		    .layers = 1,
+		};
+		ret = vk->vkCreateFramebuffer(vk->device, &fb_ci, NULL, &dm->framebuffers[i]);
+		VK_CHK_AND_RET(ret, "vkCreateFramebuffer(depth_mesh)");
+	}
+	dm->target_extent = extent;
+	return VK_SUCCESS;
+}
+
+static void
+cmd_transition_general(struct vk_bundle *vk, VkCommandBuffer cmd, VkImage image)
+{
+	VkImageMemoryBarrier b = {
+	    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+	    .srcAccessMask = 0,
+	    .dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+	    .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+	    .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+	    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	    .image = image,
+	    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+	};
+	vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
+	                         NULL, 0, NULL, 1, &b);
+}
+
+static VkResult
+dm_ensure_eye_mesh(struct vk_bundle *vk,
+                   VkCommandBuffer cmd,
+                   struct render_depth_mesh *dm,
+                   uint32_t eye,
+                   uint32_t w,
+                   uint32_t h)
+{
+	struct dm_eye_mesh *em = &dm->eyes[eye];
+	if (em->mesh_w == w && em->mesh_h == h) {
+		return VK_SUCCESS;
+	}
+	dm_eye_mesh_fini(vk, em);
+
+	VkExtent2D ext = {w, h};
+	const VkImageUsageFlags storage = VK_IMAGE_USAGE_STORAGE_BIT;
+	VkResult ret;
+	ret = dm_image_init(vk, &em->inv_depth, ext, VK_FORMAT_R32_SFLOAT, storage, VK_IMAGE_ASPECT_COLOR_BIT);
+	VK_CHK_AND_RET(ret, "dm_image_init(inv_depth)");
+	ret = dm_image_init(vk, &em->corners, ext, VK_FORMAT_R32G32B32A32_SFLOAT, storage, VK_IMAGE_ASPECT_COLOR_BIT);
+	VK_CHK_AND_RET(ret, "dm_image_init(corners)");
+	ret = dm_image_init(vk, &em->sides, ext, VK_FORMAT_R8_UINT, storage, VK_IMAGE_ASPECT_COLOR_BIT);
+	VK_CHK_AND_RET(ret, "dm_image_init(sides)");
+
+	cmd_transition_general(vk, cmd, em->inv_depth.image);
+	cmd_transition_general(vk, cmd, em->corners.image);
+	cmd_transition_general(vk, cmd, em->sides.image);
+
+	for (uint32_t l = 0; l < DEPTH_MESH_MERGE_LEVELS; ++l) {
+		uint32_t bw = w >> (l + 1);
+		uint32_t bh = h >> (l + 1);
+		VkExtent2D bext = {bw > 0 ? bw : 1, bh > 0 ? bh : 1};
+		ret = dm_image_init(vk, &em->merged[l], bext, VK_FORMAT_R8_UINT, storage, VK_IMAGE_ASPECT_COLOR_BIT);
+		VK_CHK_AND_RET(ret, "dm_image_init(merged)");
+		ret = dm_image_init(vk, &em->records[l], bext, VK_FORMAT_R32G32B32A32_SFLOAT, storage,
+		                    VK_IMAGE_ASPECT_COLOR_BIT);
+		VK_CHK_AND_RET(ret, "dm_image_init(records)");
+		cmd_transition_general(vk, cmd, em->merged[l].image);
+		cmd_transition_general(vk, cmd, em->records[l].image);
+	}
+
+	ret = render_buffer_init(vk, &em->draw_args,
+	                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+	                             VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+	                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, sizeof(VkDrawIndirectCommand));
+	VK_CHK_AND_RET(ret, "render_buffer_init(draw_args)");
+
+	VkDeviceSize list_bytes = (VkDeviceSize)w * (VkDeviceSize)h * sizeof(uint32_t);
+	ret = render_buffer_init(vk, &em->draw_list, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+	                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, list_bytes);
+	VK_CHK_AND_RET(ret, "render_buffer_init(draw_list)");
+
+	// Bind static internal storage images & buffers for ingest, merge, emit, and warp.
+	VkDescriptorImageInfo inv_info = {VK_NULL_HANDLE, em->inv_depth.view, VK_IMAGE_LAYOUT_GENERAL};
+	VkDescriptorImageInfo cor_info = {VK_NULL_HANDLE, em->corners.view, VK_IMAGE_LAYOUT_GENERAL};
+	VkDescriptorImageInfo sid_info = {VK_NULL_HANDLE, em->sides.view, VK_IMAGE_LAYOUT_GENERAL};
+
+	VkWriteDescriptorSet iw[3] = {
+	    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->ingest_set, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+	     &inv_info, NULL, NULL},
+	    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->ingest_set, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+	     &cor_info, NULL, NULL},
+	    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->ingest_set, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+	     &sid_info, NULL, NULL},
+	};
+	vk->vkUpdateDescriptorSets(vk->device, 3, iw, 0, NULL);
+
+	for (uint32_t l = 0; l < DEPTH_MESH_MERGE_LEVELS; ++l) {
+		VkDescriptorImageInfo in0 = {
+		    VK_NULL_HANDLE, l == 0 ? em->corners.view : em->records[l - 1].view, VK_IMAGE_LAYOUT_GENERAL};
+		VkDescriptorImageInfo in1 = {
+		    VK_NULL_HANDLE, l == 0 ? em->sides.view : em->merged[l - 1].view, VK_IMAGE_LAYOUT_GENERAL};
+		VkDescriptorImageInfo out0 = {VK_NULL_HANDLE, em->merged[l].view, VK_IMAGE_LAYOUT_GENERAL};
+		VkDescriptorImageInfo out1 = {VK_NULL_HANDLE, em->records[l].view, VK_IMAGE_LAYOUT_GENERAL};
+		VkWriteDescriptorSet mw[4] = {
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->merge_sets[l], 0, 0, 1,
+		     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &in0, NULL, NULL},
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->merge_sets[l], 1, 0, 1,
+		     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &in1, NULL, NULL},
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->merge_sets[l], 2, 0, 1,
+		     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &out0, NULL, NULL},
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->merge_sets[l], 3, 0, 1,
+		     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &out1, NULL, NULL},
+		};
+		vk->vkUpdateDescriptorSets(vk->device, 4, mw, 0, NULL);
+	}
+
+	VkDescriptorImageInfo em_imgs[6] = {
+	    inv_info,
+	    {VK_NULL_HANDLE, em->merged[0].view, VK_IMAGE_LAYOUT_GENERAL},
+	    {VK_NULL_HANDLE, em->merged[1].view, VK_IMAGE_LAYOUT_GENERAL},
+	    {VK_NULL_HANDLE, em->merged[2].view, VK_IMAGE_LAYOUT_GENERAL},
+	    {VK_NULL_HANDLE, em->merged[3].view, VK_IMAGE_LAYOUT_GENERAL},
+	    {VK_NULL_HANDLE, em->merged[4].view, VK_IMAGE_LAYOUT_GENERAL},
+	};
+	VkDescriptorBufferInfo args_bi = {em->draw_args.buffer, 0, sizeof(VkDrawIndirectCommand)};
+	VkDescriptorBufferInfo list_bi = {em->draw_list.buffer, 0, list_bytes};
+	VkWriteDescriptorSet ew[8];
+	for (uint32_t b = 0; b < 6; ++b) {
+		ew[b] = (VkWriteDescriptorSet){
+		    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		    .dstSet = em->emit_set,
+		    .dstBinding = b,
+		    .descriptorCount = 1,
+		    .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+		    .pImageInfo = &em_imgs[b],
+		};
+	}
+	ew[6] = (VkWriteDescriptorSet){
+	    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+	    .dstSet = em->emit_set,
+	    .dstBinding = 6,
+	    .descriptorCount = 1,
+	    .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+	    .pBufferInfo = &args_bi,
+	};
+	ew[7] = (VkWriteDescriptorSet){
+	    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+	    .dstSet = em->emit_set,
+	    .dstBinding = 7,
+	    .descriptorCount = 1,
+	    .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+	    .pBufferInfo = &list_bi,
+	};
+	vk->vkUpdateDescriptorSets(vk->device, 8, ew, 0, NULL);
+
+	// Bind this eye's mesh buffers to both its primary warp set (warp_sets[eye][0])
+	// and the other eye's opposite-eye warp set (warp_sets[1 - eye][1]).
+	VkDescriptorSet targets[2] = {dm->warp_sets[eye][0], dm->warp_sets[1 - eye][1]};
+	for (uint32_t t = 0; t < 2; ++t) {
+		VkWriteDescriptorSet ww[3] = {
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, targets[t], 1, 0, 1,
+		     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &cor_info, NULL, NULL},
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, targets[t], 2, 0, 1,
+		     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sid_info, NULL, NULL},
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, targets[t], 3, 0, 1,
+		     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &list_bi, NULL},
+		};
+		vk->vkUpdateDescriptorSets(vk->device, 3, ww, 0, NULL);
+	}
+
+	em->mesh_w = w;
+	em->mesh_h = h;
+	em->cached_key.valid = false;
+	return VK_SUCCESS;
+}
+
+static void
+cmd_mem_barrier(struct vk_bundle *vk,
+                VkCommandBuffer cmd,
+                VkPipelineStageFlags src_stage,
+                VkPipelineStageFlags dst_stage,
+                VkAccessFlags src_access,
+                VkAccessFlags dst_access)
+{
+	VkMemoryBarrier mb = {
+	    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+	    .srcAccessMask = src_access,
+	    .dstAccessMask = dst_access,
+	};
+	vk->vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 1, &mb, 0, NULL, 0, NULL);
+}
+
+static bool
+pose_equal(const struct xrt_pose *a, const struct xrt_pose *b)
+{
+	return memcmp(a, b, sizeof(*a)) == 0;
+}
+
+static bool
+ingest_key_matches(const struct dm_ingest_key *a, const struct dm_ingest_key *b)
+{
+	return a->valid && b->valid && a->depth_view == b->depth_view &&
+	       memcmp(&a->depth_norm_rect, &b->depth_norm_rect, sizeof(a->depth_norm_rect)) == 0 &&
+	       a->min_depth == b->min_depth && a->max_depth == b->max_depth && a->near_z == b->near_z &&
+	       a->far_z == b->far_z && pose_equal(&a->src_pose, &b->src_pose) && a->mesh_w == b->mesh_w &&
+	       a->mesh_h == b->mesh_h && a->decimation == b->decimation;
+}
+
+static void
+fill_fov_tangents(const struct xrt_fov *fov, float out[4])
+{
+	out[0] = tanf(fov->angle_left);
+	out[1] = tanf(fov->angle_right);
+	out[2] = tanf(fov->angle_down);
+	out[3] = tanf(fov->angle_up);
+}
+
+static void
+fill_source_to_target(const struct xrt_pose *src_pose, const struct xrt_pose *dst_pose, float out_col_major[16])
+{
+	struct xrt_pose world_to_dst, src_to_dst;
+	math_pose_invert(dst_pose, &world_to_dst);
+	math_pose_transform(&world_to_dst, src_pose, &src_to_dst);
+
+	struct xrt_vec3 scale = {1.0f, 1.0f, 1.0f};
+	struct xrt_matrix_4x4 mat;
+	math_matrix_4x4_model(&src_to_dst, &scale, &mat);
+	memcpy(out_col_major, mat.v, sizeof(mat.v));
+}
+
+bool
+render_depth_mesh_enabled(void)
+{
+	return debug_get_bool_option_depth_mesh();
+}
+
+void
+render_depth_mesh_fini(struct render_resources *r)
+{
+	if (r != NULL && r->depth_mesh != NULL) {
+		dm_destroy(r->vk, r->depth_mesh);
+		r->depth_mesh = NULL;
+	}
+}
+
+VkImage
+render_depth_mesh_get_output_image(const struct render_resources *r, uint32_t eye)
+{
+	if (r == NULL || r->depth_mesh == NULL || eye >= 2) {
+		return VK_NULL_HANDLE;
+	}
+	return r->depth_mesh->out_color[eye].image;
+}
+
+VkFormat
+render_depth_mesh_get_output_format(const struct render_resources *r)
+{
+	if (r == NULL || r->depth_mesh == NULL) {
+		return VK_FORMAT_UNDEFINED;
+	}
+	return r->depth_mesh->color_format;
+}
+
+bool
+render_depth_mesh_run(struct render_resources *r,
+                      VkCommandBuffer cmd,
+                      const struct render_depth_mesh_input *in,
+                      VkImageView out_views[2])
+{
+	if (!render_depth_mesh_enabled() || r == NULL || r->view_count != 2 || in == NULL) {
+		return false;
+	}
+	for (uint32_t i = 0; i < 2; ++i) {
+		if (in->eyes[i].depth_view == VK_NULL_HANDLE || in->eyes[i].color_view == VK_NULL_HANDLE ||
+		    in->eyes[i].depth_extent.width < 32 || in->eyes[i].depth_extent.height < 32 ||
+		    in->eyes[i].target_extent.width == 0 || in->eyes[i].target_extent.height == 0) {
+			return false;
+		}
+	}
+
+	if (r->depth_mesh == NULL) {
+		r->depth_mesh = U_TYPED_CALLOC(struct render_depth_mesh);
+		if (r->depth_mesh == NULL) {
+			return false;
+		}
+		if (dm_init_pipelines(r, r->depth_mesh) != VK_SUCCESS) {
+			U_LOG_E("Depth mesh: failed to initialize Vulkan pipelines; falling back to rotation-only");
+			r->depth_mesh->failed = true;
+			return false;
+		}
+	}
+
+	struct render_depth_mesh *dm = r->depth_mesh;
+	if (dm->failed) {
+		return false;
+	}
+
+	// Lazy activation: run only on reused frames or when head translation exceeds threshold.
+	bool reused = dm->has_last_seen && dm->last_depth_views[0] == in->eyes[0].depth_view &&
+	              dm->last_depth_views[1] == in->eyes[1].depth_view &&
+	              pose_equal(&dm->last_src_poses[0], &in->eyes[0].src_pose) &&
+	              pose_equal(&dm->last_src_poses[1], &in->eyes[1].src_pose);
+
+	float max_trans = 0.0f;
+	for (uint32_t i = 0; i < 2; ++i) {
+		float dx = in->eyes[i].target_pose.position.x - in->eyes[i].src_pose.position.x;
+		float dy = in->eyes[i].target_pose.position.y - in->eyes[i].src_pose.position.y;
+		float dz = in->eyes[i].target_pose.position.z - in->eyes[i].src_pose.position.z;
+		float d = sqrtf(dx * dx + dy * dy + dz * dz);
+		if (d > max_trans) {
+			max_trans = d;
+		}
+	}
+
+	dm->has_last_seen = true;
+	for (uint32_t i = 0; i < 2; ++i) {
+		dm->last_depth_views[i] = in->eyes[i].depth_view;
+		dm->last_src_poses[i] = in->eyes[i].src_pose;
+	}
+
+	const float min_trans_m = debug_get_float_option_depth_mesh_min_translation_mm() * 0.001f;
+	if (!reused && max_trans < min_trans_m) {
+		return false;
+	}
+
+	struct vk_bundle *vk = r->vk;
+	VkExtent2D target_ext = in->eyes[0].target_extent;
+	if (dm_ensure_targets(vk, dm, target_ext) != VK_SUCCESS) {
+		dm->failed = true;
+		return false;
+	}
+
+	int64_t dec_opt = debug_get_num_option_depth_mesh_decimation();
+	uint32_t decimation = (dec_opt <= 1) ? 1 : 2;
+	bool use_opposite = debug_get_bool_option_depth_mesh_opposite_eye();
+
+	if (!dm->logged_init) {
+		dm->logged_init = true;
+		U_LOG_I("Depth mesh active: target %ux%u (%s), decimation %u, opposite-eye %s, min-trans %.1f mm",
+		        target_ext.width, target_ext.height,
+		        dm->color_format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ? "A2B10G10R10" : "RGBA16F", decimation,
+		        use_opposite ? "on" : "off", min_trans_m * 1000.0f);
+	}
+
+	// Stage 1: Per-eye ingest (skipped on cache hit for reused frames).
+	bool any_ingested = false;
+	for (uint32_t eye = 0; eye < 2; ++eye) {
+		const struct render_depth_mesh_eye_input *e = &in->eyes[eye];
+		uint32_t mw = (e->depth_extent.width + decimation - 1) / decimation;
+		uint32_t mh = (e->depth_extent.height + decimation - 1) / decimation;
+		if (dm_ensure_eye_mesh(vk, cmd, dm, eye, mw, mh) != VK_SUCCESS) {
+			dm->failed = true;
+			return false;
+		}
+
+		struct dm_ingest_key key = {
+		    .valid = true,
+		    .depth_view = e->depth_view,
+		    .depth_norm_rect = e->depth_norm_rect,
+		    .min_depth = e->depth_data.min_depth,
+		    .max_depth = e->depth_data.max_depth,
+		    .near_z = e->depth_data.near_z,
+		    .far_z = e->depth_data.far_z,
+		    .src_pose = e->src_pose,
+		    .mesh_w = mw,
+		    .mesh_h = mh,
+		    .decimation = decimation,
+		};
+
+		struct dm_eye_mesh *em = &dm->eyes[eye];
+		if (ingest_key_matches(&em->cached_key, &key)) {
+			continue;
+		}
+		em->cached_key = key;
+		any_ingested = true;
+
+		// Bind current raw depth image view.
+		VkDescriptorImageInfo raw_di = {
+		    .sampler = e->depth_sampler,
+		    .imageView = e->depth_view,
+		    .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		};
+		VkWriteDescriptorSet raw_w = {
+		    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		    .dstSet = em->ingest_set,
+		    .dstBinding = 0,
+		    .descriptorCount = 1,
+		    .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+		    .pImageInfo = &raw_di,
+		};
+		vk->vkUpdateDescriptorSets(vk->device, 1, &raw_w, 0, NULL);
+
+		// Reset draw indirect command (vertexCount=4, instanceCount=0).
+		VkDrawIndirectCommand init_cmd = {4, 0, 0, 0};
+		dm->cmd_update_buffer(cmd, em->draw_args.buffer, 0, sizeof(init_cmd), &init_cmd);
+		cmd_mem_barrier(vk, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+
+		// Ingest compute pass.
+		float range = e->depth_data.max_depth - e->depth_data.min_depth;
+		float inv_near = (e->depth_data.near_z > 0.0f) ? (1.0f / e->depth_data.near_z) : 0.0f;
+		float inv_far = (isinf(e->depth_data.far_z) || e->depth_data.far_z <= 0.0f)
+		                    ? 0.0f
+		                    : (1.0f / e->depth_data.far_z);
+		struct dm_ingest_push ip = {
+		    .depth_rect = {e->depth_norm_rect.x, e->depth_norm_rect.y, e->depth_norm_rect.w,
+		                   e->depth_norm_rect.h},
+		    .depth_range = {inv_near, inv_far, e->depth_data.min_depth, range > 0.0f ? (1.0f / range) : 0.0f},
+		    .thresholds = {0.06f, 0.03f, 0.50f, 0.0f},
+		    .dims = {(int32_t)mw, (int32_t)mh, (int32_t)decimation, 0},
+		};
+		vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dm->ingest_pipe);
+		vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dm->ingest_pl, 0, 1, &em->ingest_set,
+		                            0, NULL);
+		vk->vkCmdPushConstants(cmd, dm->ingest_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ip), &ip);
+		vk->vkCmdDispatch(cmd, (mw + 15) / 16, (mh + 15) / 16, 1);
+
+		// Adaptive merge passes (levels 1..5).
+		vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dm->merge_pipe);
+		for (uint32_t l = 0; l < DEPTH_MESH_MERGE_LEVELS; ++l) {
+			cmd_mem_barrier(vk, cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+			                VK_ACCESS_SHADER_READ_BIT);
+			uint32_t bw = mw >> (l + 1);
+			uint32_t bh = mh >> (l + 1);
+			if (bw == 0 || bh == 0) {
+				continue;
+			}
+			struct dm_merge_push mp = {
+			    .out_size = {(int32_t)bw, (int32_t)bh},
+			    .level = (int32_t)(l + 1),
+			    .rel_tol = 0.002f,
+			};
+			vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dm->merge_pl, 0, 1,
+			                            &em->merge_sets[l], 0, NULL);
+			vk->vkCmdPushConstants(cmd, dm->merge_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mp), &mp);
+			vk->vkCmdDispatch(cmd, (bw + 15) / 16, (bh + 15) / 16, 1);
+		}
+
+		// Compact adaptive draw list.
+		cmd_mem_barrier(vk, cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+		struct dm_emit_push ep = {
+		    .size = {(int32_t)mw, (int32_t)mh},
+		    .levels = DEPTH_MESH_MERGE_LEVELS,
+		    .pad = 0,
+		};
+		vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dm->emit_pipe);
+		vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dm->emit_pl, 0, 1, &em->emit_set, 0,
+		                            NULL);
+		vk->vkCmdPushConstants(cmd, dm->emit_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ep), &ep);
+		vk->vkCmdDispatch(cmd, (((mw + 1) / 2) + 15) / 16, (((mh + 1) / 2) + 15) / 16, 1);
+	}
+
+	if (any_ingested) {
+		cmd_mem_barrier(vk, cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		                VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+		                VK_ACCESS_SHADER_WRITE_BIT,
+		                VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
+	}
+
+	// Update colour sampler descriptors for primary & opposite-eye warp draws.
+	for (uint32_t eye = 0; eye < 2; ++eye) {
+		for (uint32_t s = 0; s < 2; ++s) {
+			uint32_t src_eye = (s == 0) ? eye : (1 - eye);
+			VkDescriptorImageInfo ci = {
+			    .sampler = in->eyes[src_eye].color_sampler,
+			    .imageView = in->eyes[src_eye].color_view,
+			    .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			};
+			VkWriteDescriptorSet cw = {
+			    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+			    .dstSet = dm->warp_sets[eye][s],
+			    .dstBinding = 0,
+			    .descriptorCount = 1,
+			    .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+			    .pImageInfo = &ci,
+			};
+			vk->vkUpdateDescriptorSets(vk->device, 1, &cw, 0, NULL);
+		}
+	}
+
+	// Stage 2: Single-pass stencil-masked warp per eye.
+	VkViewport vp = {0.0f, 0.0f, (float)target_ext.width, (float)target_ext.height, 0.0f, 1.0f};
+	VkRect2D scissor = {{0, 0}, target_ext};
+	VkClearValue clears[2] = {0}; // Color (0,0,0,0), Depth 0.0 (reversed-Z far), Stencil 0.
+
+	for (uint32_t eye = 0; eye < 2; ++eye) {
+		const struct render_depth_mesh_eye_input *te = &in->eyes[eye];
+		VkRenderPassBeginInfo rp_bi = {
+		    .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+		    .renderPass = dm->render_pass,
+		    .framebuffer = dm->framebuffers[eye],
+		    .renderArea = scissor,
+		    .clearValueCount = 2,
+		    .pClearValues = clears,
+		};
+		vk->vkCmdBeginRenderPass(cmd, &rp_bi, VK_SUBPASS_CONTENTS_INLINE);
+		vk->vkCmdSetViewport(cmd, 0, 1, &vp);
+		vk->vkCmdSetScissor(cmd, 0, 1, &scissor);
+
+		// Draw 1: Primary adaptive mesh (writes stencil bit 0).
+		struct dm_warp_push wp;
+		fill_source_to_target(&te->src_pose, &te->target_pose, wp.source_to_target);
+		fill_fov_tangents(&te->src_fov, wp.source_fov);
+		fill_fov_tangents(&te->target_fov, wp.target_fov);
+		wp.color_rect[0] = te->color_norm_rect.x;
+		wp.color_rect[1] = te->color_norm_rect.y;
+		wp.color_rect[2] = te->color_norm_rect.w;
+		wp.color_rect[3] = te->color_norm_rect.h;
+		wp.grid[0] = (float)dm->eyes[eye].mesh_w;
+		wp.grid[1] = (float)dm->eyes[eye].mesh_h;
+		wp.grid[2] = 0.05f; // reversed-Z near plane (5 cm)
+		wp.grid[3] = 0.0f;
+
+		vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dm->primary_pipe);
+		vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dm->warp_pl, 0, 1,
+		                            &dm->warp_sets[eye][0], 0, NULL);
+		vk->vkCmdPushConstants(cmd, dm->warp_pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+		                       sizeof(wp), &wp);
+		dm->cmd_draw_indirect(cmd, dm->eyes[eye].draw_args.buffer, 0, 1, sizeof(VkDrawIndirectCommand));
+
+		// Draw 2: Unvalidated opposite-eye adaptive mesh into primary holes (stencil bit 0 == 0, sets bit 1).
+		if (use_opposite) {
+			uint32_t opp = 1 - eye;
+			const struct render_depth_mesh_eye_input *oe = &in->eyes[opp];
+			struct dm_warp_push owp;
+			fill_source_to_target(&oe->src_pose, &te->target_pose, owp.source_to_target);
+			fill_fov_tangents(&oe->src_fov, owp.source_fov);
+			fill_fov_tangents(&te->target_fov, owp.target_fov);
+			owp.color_rect[0] = oe->color_norm_rect.x;
+			owp.color_rect[1] = oe->color_norm_rect.y;
+			owp.color_rect[2] = oe->color_norm_rect.w;
+			owp.color_rect[3] = oe->color_norm_rect.h;
+			owp.grid[0] = (float)dm->eyes[opp].mesh_w;
+			owp.grid[1] = (float)dm->eyes[opp].mesh_h;
+			owp.grid[2] = 0.05f;
+			owp.grid[3] = 0.0f;
+
+			vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dm->opposite_pipe);
+			vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dm->warp_pl, 0, 1,
+			                            &dm->warp_sets[eye][1], 0, NULL);
+			vk->vkCmdPushConstants(cmd, dm->warp_pl,
+			                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(owp), &owp);
+			dm->cmd_draw_indirect(cmd, dm->eyes[opp].draw_args.buffer, 0, 1, sizeof(VkDrawIndirectCommand));
+		}
+
+		// Draw 3: Rotation-only fallback into remaining holes (stencil bits 0..1 == 0).
+		wp.grid[0] = (float)target_ext.width;
+		wp.grid[1] = (float)target_ext.height;
+		vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dm->rotation_pipe);
+		vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dm->warp_pl, 0, 1,
+		                            &dm->warp_sets[eye][0], 0, NULL);
+		vk->vkCmdPushConstants(cmd, dm->warp_pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+		                       sizeof(wp), &wp);
+		vk->vkCmdDraw(cmd, 3, 1, 0, 0);
+
+		vk->vkCmdEndRenderPass(cmd);
+		out_views[eye] = dm->out_color[eye].view;
+	}
+
+	return true;
+}

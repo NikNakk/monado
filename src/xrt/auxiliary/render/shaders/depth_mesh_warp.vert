@@ -1,0 +1,78 @@
+// Copyright 2026, Nick Kennedy
+// SPDX-License-Identifier: BSL-1.0
+#version 450
+
+// Forward-warps the torn adaptive depth mesh into the target perspective view
+// with reversed-Z depth (infinite far plane at z = 0).
+
+layout(set = 0, binding = 1, rgba32f) uniform readonly image2D corners;
+layout(set = 0, binding = 2, r8ui) uniform readonly uimage2D sidesImg;
+layout(set = 0, binding = 3, std430) readonly buffer DrawList
+{
+	uint entries[];
+}
+drawList;
+
+layout(push_constant) uniform WarpPush
+{
+	mat4 sourceToTarget;
+	vec4 sourceFov;  // L, R, D, U (tangents)
+	vec4 targetFov;  // L, R, D, U (tangents)
+	vec4 colorRect;  // xy: offset, zw: scale (supports sub-rect and flip_y)
+	vec4 grid;       // x: meshW, y: meshH, z: nearZ, w: unused
+}
+u;
+
+layout(location = 0) out vec2 outSourceUV;
+layout(location = 1) flat out vec4 outUvBounds;
+layout(location = 2) flat out uint outSides;
+
+void
+main()
+{
+	int w = int(u.grid.x);
+	int h = int(u.grid.y);
+	uint entry = drawList.entries[gl_InstanceIndex];
+	uint texel = entry & 0x0FFFFFFFu;
+	int level = int(entry >> 28);
+	int span = 1 << level;
+	int i = int(texel % uint(w));
+	int j = int(texel / uint(w));
+
+	vec4 cd = imageLoad(corners, ivec2(i, j));
+	if (level > 0) {
+		cd.y = imageLoad(corners, ivec2(i + span - 1, j)).y;
+		cd.z = imageLoad(corners, ivec2(i, j + span - 1)).z;
+		cd.w = imageLoad(corners, ivec2(i + span - 1, j + span - 1)).w;
+	}
+
+	int vid = gl_VertexIndex & 3;
+	vec2 corner = vec2(float(vid & 1), float(vid >> 1));
+	float id = cd[vid];
+	vec2 offset = corner * float(span);
+
+	if (level > 0) {
+		// Extend merged quads by 0.25 texels along their own plane to prevent T-junction hairlines.
+		float alongX = cd[vid] - cd[vid ^ 1];
+		float alongY = cd[vid] - cd[vid ^ 2];
+		id = max(id + (0.25 / float(span)) * (alongX + alongY), 0.0);
+		offset += (corner * 2.0 - 1.0) * 0.25;
+	}
+
+	vec2 uv = (vec2(float(i), float(j)) + offset) / u.grid.xy;
+	vec3 ray = vec3(mix(u.sourceFov.x, u.sourceFov.y, uv.x), mix(u.sourceFov.w, u.sourceFov.z, uv.y), -1.0);
+	vec4 point = u.sourceToTarget * vec4(ray, id);
+	float z = -point.z;
+	vec4 f = u.targetFov;
+	gl_Position = vec4((2.0 * point.x - (f.y + f.x) * z) / (f.y - f.x), ((f.w + f.z) * z - 2.0 * point.y) / (f.w - f.z),
+	                   u.grid.z * point.w, z);
+
+	uint s = (level > 0) ? 15u : imageLoad(sidesImg, ivec2(i, j)).r;
+	vec2 stepUV = 1.0 / u.grid.xy;
+	vec2 lo = vec2(float(i), float(j)) * stepUV;
+	vec2 hi = lo + float(span) * stepUV;
+	outSourceUV = uv;
+	outSides = s;
+	outUvBounds = vec4(lo - vec2((s & 1u) != 0u ? stepUV.x : 0.0, (s & 4u) != 0u ? stepUV.y : 0.0),
+	                   hi + vec2((s & 2u) != 0u ? stepUV.x : 0.0, (s & 8u) != 0u ? stepUV.y : 0.0));
+}

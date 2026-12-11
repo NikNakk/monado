@@ -29,6 +29,12 @@ set(SHADERS
     layer_projection.frag
     layer_quad.vert
     layer_quad.frag
+    depth_mesh_ingest.comp
+    depth_mesh_merge.comp
+    depth_mesh_emit.comp
+    depth_mesh_warp.vert
+    depth_mesh_warp.frag
+    depth_mesh_rotation.frag
 	)
 
 #

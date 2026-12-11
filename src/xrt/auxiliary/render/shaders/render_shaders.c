@@ -44,6 +44,12 @@
 #include "layer_quad.frag.h"
 #include "mesh.frag.h"
 #include "mesh.vert.h"
+#include "depth_mesh_ingest.comp.h"
+#include "depth_mesh_merge.comp.h"
+#include "depth_mesh_emit.comp.h"
+#include "depth_mesh_warp.vert.h"
+#include "depth_mesh_warp.frag.h"
+#include "depth_mesh_rotation.frag.h"
 
 #if defined(__GNUC__)
 #pragma GCC diagnostic pop
@@ -130,6 +136,13 @@ render_shaders_load(struct render_shaders *s, struct vk_bundle *vk)
 	LOAD(layer_quad_vert);
 	LOAD(layer_quad_frag);
 
+	LOAD(depth_mesh_ingest_comp);
+	LOAD(depth_mesh_merge_comp);
+	LOAD(depth_mesh_emit_comp);
+	LOAD(depth_mesh_warp_vert);
+	LOAD(depth_mesh_warp_frag);
+	LOAD(depth_mesh_rotation_frag);
+
 	VK_DEBUG(vk, "Shaders loaded!");
 
 	return true;
@@ -157,6 +170,13 @@ render_shaders_fini(struct render_shaders *s, struct vk_bundle *vk)
 	D(ShaderModule, s->layer_projection_frag);
 	D(ShaderModule, s->layer_quad_vert);
 	D(ShaderModule, s->layer_quad_frag);
+
+	D(ShaderModule, s->depth_mesh_ingest_comp);
+	D(ShaderModule, s->depth_mesh_merge_comp);
+	D(ShaderModule, s->depth_mesh_emit_comp);
+	D(ShaderModule, s->depth_mesh_warp_vert);
+	D(ShaderModule, s->depth_mesh_warp_frag);
+	D(ShaderModule, s->depth_mesh_rotation_frag);
 
 	VK_DEBUG(vk, "Shaders destroyed!");
 }
