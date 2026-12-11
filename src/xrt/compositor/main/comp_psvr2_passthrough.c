@@ -5,6 +5,8 @@
 #include "util/u_debug.h"
 #include "util/u_file.h"
 #include "util/u_passthrough_calibration.h"
+#include "util/u_play_area.h"
+#include "util/u_room_scan_capture.h"
 #include "util/u_frame_share.h"
 #include "util/u_time.h"
 #include "math/m_api.h"
@@ -24,6 +26,7 @@ DEBUG_GET_ONCE_NUM_OPTION(macos_passthrough_convergence_milli, "XRT_MACOS_PASSTH
 //! Experimental fixed mapping depth from each eye in millimetres; 0 keeps the rotation-only mapping at infinity.
 DEBUG_GET_ONCE_NUM_OPTION(macos_passthrough_depth_mm, "XRT_MACOS_PASSTHROUGH_DEPTH_MM", 0)
 DEBUG_GET_ONCE_NUM_OPTION(macos_passthrough_brightness_percent, "XRT_MACOS_PASSTHROUGH_BRIGHTNESS_PERCENT", 160)
+DEBUG_GET_ONCE_NUM_OPTION(macos_room_scan_max_keyframes, "XRT_MACOS_ROOM_SCAN_MAX_KEYFRAMES", 60)
 
 struct psvr2_passthrough_sink
 {
@@ -48,6 +51,8 @@ struct comp_psvr2_passthrough
 	pthread_mutex_t passthrough_mutex;
 	atomic_bool passthrough_shutdown;
 	bool passthrough_sinks_attached;
+	struct u_room_scan_capture room_scan_capture;
+	int64_t room_scan_last_seen_ns;
 };
 
 static void
@@ -282,8 +287,18 @@ comp_psvr2_passthrough_create(struct comp_compositor *c, bool is_service)
 	    XRT_SUCCESS)
 		goto fail;
 	pt->passthrough_sinks_attached = true;
-	if (is_service)
+	if (is_service) {
 		u_passthrough_share_set_source_available(true);
+		const char *scan_dir = getenv("XRT_MACOS_ROOM_SCAN_DIR");
+		if (scan_dir != NULL && scan_dir[0] != '\0') {
+			long max_kf = debug_get_num_option_macos_room_scan_max_keyframes();
+			u_room_scan_capture_init(&pt->room_scan_capture, scan_dir, max_kf > 0 ? (uint32_t)max_kf : 60);
+			if (pt->room_scan_capture.enabled) {
+				COMP_INFO(pt->c, "Opt-in room-scan stereo keyframe capture enabled: %s (max %u)",
+				          pt->room_scan_capture.dir, pt->room_scan_capture.max_keyframes);
+			}
+		}
+	}
 	return pt;
 fail:
 	comp_psvr2_passthrough_destroy(&pt);
@@ -317,6 +332,33 @@ comp_psvr2_passthrough_sample(struct comp_psvr2_passthrough *pt,
 	if (sample->frames[0] == NULL || sample->frames[1] == NULL) {
 		comp_psvr2_passthrough_sample_release(sample);
 		return false;
+	}
+	if (pt->room_scan_capture.enabled &&
+	    pt->room_scan_capture.captured_count < pt->room_scan_capture.max_keyframes &&
+	    sample->frames[0]->timestamp != pt->room_scan_last_seen_ns) {
+		pt->room_scan_last_seen_ns = sample->frames[0]->timestamp;
+		struct xrt_space_relation relation = XRT_SPACE_RELATION_ZERO;
+		struct xrt_device *head = pt->c->xdev;
+		if (xrt_device_get_tracked_pose(head, XRT_INPUT_GENERIC_HEAD_POSE, sample->frames[0]->timestamp,
+		                                &relation) == XRT_SUCCESS) {
+			bool has_floor_y = false;
+			float floor_y = 0.0f;
+#ifdef XRT_OS_OSX
+			if (u_play_area_enabled()) {
+				struct u_play_area_view view;
+				u_play_area_snapshot(&view);
+				if (view.editing || view.polygon.count > 0) {
+					has_floor_y = true;
+					floor_y = view.polygon.floor_y;
+				}
+			}
+#endif
+			if (u_room_scan_capture_write(&pt->room_scan_capture, sample->frames[0], sample->frames[1],
+			                              &relation, has_floor_y, floor_y)) {
+				COMP_INFO(pt->c, "Room-scan keyframe %u/%u saved",
+				          pt->room_scan_capture.captured_count, pt->room_scan_capture.max_keyframes);
+			}
+		}
 	}
 	for (uint32_t eye = 0; eye < 2; eye++) {
 		struct xrt_frame *frame = sample->frames[eye];
