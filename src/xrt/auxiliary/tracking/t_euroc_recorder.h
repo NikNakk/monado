@@ -41,7 +41,7 @@ extern "C" {
  */
 struct euroc_recorder_settings
 {
-	//! Directory to save the dataset or NULL for a default based on the current datetime.
+	//! Path to save the dataset to, the start time gets appended. NULL for a default inside `EUROC_RECORDER_PATH`.
 	const char *record_path;
 	//! The number of cameras being recorded.
 	uint32_t cam_count;

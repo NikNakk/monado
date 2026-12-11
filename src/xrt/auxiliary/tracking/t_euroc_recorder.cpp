@@ -44,6 +44,8 @@
 
 
 DEBUG_GET_ONCE_BOOL_OPTION(euroc_recorder_use_jpg, "EUROC_RECORDER_USE_JPG", false)
+//! The directory new datasets get created in, the working directory if unset.
+DEBUG_GET_ONCE_OPTION(euroc_recorder_path, "EUROC_RECORDER_PATH", "")
 
 using std::lock_guard;
 using std::mutex;
@@ -635,7 +637,8 @@ euroc_recorder_create(xrt_frame_context *xfctx, const euroc_recorder_settings *s
 	assert(settings->ground_truth_stream_count <= 1);
 
 	er->settings = *settings;
-	er->path_prefix = settings->record_path == nullptr ? "euroc_recording" : settings->record_path;
+	const auto default_prefix = std::filesystem::path(debug_get_option_euroc_recorder_path()) / "euroc_recording";
+	er->path_prefix = settings->record_path == nullptr ? default_prefix.string() : settings->record_path;
 	er->path = settings->record_path == nullptr ? "" : settings->record_path;
 
 	xrt_frame_node *xfn = &er->node;
