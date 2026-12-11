@@ -113,24 +113,11 @@ vec2 position_to_distortion_uv(ivec2 extent, uint ix, uint iy)
 const uint FOVEATION_BOUNDARY_COUNT = 129u;
 const uint FOVEATION_BOUNDARY_VEC4_COUNT = 33u;
 
-float foveation_boundary_x(uint iz, uint index)
-{
-	uint packed = iz * FOVEATION_BOUNDARY_VEC4_COUNT + index / 4u;
-	return ubo.foveation_x[packed][index % 4u];
-}
+shared float s_fov_x[FOVEATION_BOUNDARY_VEC4_COUNT * 4u];
+shared float s_fov_y[FOVEATION_BOUNDARY_VEC4_COUNT * 4u];
 
-float foveation_boundary_y(uint iz, uint index)
+vec2 transform_uv_foveation_shared(vec2 uv)
 {
-	uint packed = iz * FOVEATION_BOUNDARY_VEC4_COUNT + index / 4u;
-	return ubo.foveation_y[packed][index % 4u];
-}
-
-vec2 transform_uv_foveation(vec2 uv, uint iz)
-{
-	if (ubo.foveation[iz].x == 0u || ubo.foveation[iz].y != FOVEATION_BOUNDARY_COUNT) {
-		return uv;
-	}
-
 	// Preserve out-of-range UVs for the existing border-black sampler.
 	if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
 		return uv;
@@ -141,10 +128,10 @@ vec2 transform_uv_foveation(vec2 uv, uint iz)
 	uvec2 cell = uvec2(floor(scaled));
 	vec2 local = fract(scaled);
 
-	float x0 = foveation_boundary_x(iz, cell.x);
-	float x1 = foveation_boundary_x(iz, cell.x + 1u);
-	float y0 = foveation_boundary_y(iz, cell.y);
-	float y1 = foveation_boundary_y(iz, cell.y + 1u);
+	float x0 = s_fov_x[cell.x];
+	float x1 = s_fov_x[cell.x + 1u];
+	float y0 = s_fov_y[cell.y];
+	float y1 = s_fov_y[cell.y + 1u];
 
 	return vec2(mix(x0, x1, local.x), mix(y0, y1, local.y));
 }
@@ -261,6 +248,27 @@ void main()
 	uint iy = gl_GlobalInvocationID.y;
 	uint iz = gl_GlobalInvocationID.z;
 
+	bool fov_on = ubo.foveation[iz].x != 0u && ubo.foveation[iz].y == FOVEATION_BOUNDARY_COUNT;
+	if (fov_on) {
+		uint lid = gl_LocalInvocationIndex;
+		uint lsize = gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z;
+		uint base = iz * FOVEATION_BOUNDARY_VEC4_COUNT;
+		for (uint i = lid; i < FOVEATION_BOUNDARY_VEC4_COUNT; i += lsize) {
+			vec4 vx = ubo.foveation_x[base + i];
+			vec4 vy = ubo.foveation_y[base + i];
+			uint o = i * 4u;
+			s_fov_x[o + 0u] = vx.x;
+			s_fov_x[o + 1u] = vx.y;
+			s_fov_x[o + 2u] = vx.z;
+			s_fov_x[o + 3u] = vx.w;
+			s_fov_y[o + 0u] = vy.x;
+			s_fov_y[o + 1u] = vy.y;
+			s_fov_y[o + 2u] = vy.z;
+			s_fov_y[o + 3u] = vy.w;
+		}
+		barrier();
+	}
+
 	ivec2 offset = ivec2(ubo.views[iz].xy);
 	ivec2 extent = ivec2(ubo.views[iz].zw);
 
@@ -309,19 +317,25 @@ void main()
 	// Metal variable-rasterization-rate images store logical pixels in a
 	// compact physical region of the source texture. Fold that coordinate
 	// reconstruction into the distortion/timewarp sampling pass.
-	r_uv = transform_uv_foveation(r_uv, iz);
-	g_uv = transform_uv_foveation(g_uv, iz);
-	b_uv = transform_uv_foveation(b_uv, iz);
+	if (fov_on) {
+		r_uv = transform_uv_foveation_shared(r_uv);
+		g_uv = transform_uv_foveation_shared(g_uv);
+		b_uv = transform_uv_foveation_shared(b_uv);
+	}
 
 	// Preserve source alpha instead of forcing the compositor target opaque.
 	// Foveated sources are compact physical images: keep the hardware filter for them.
 	uint filter_mode = ubo.foveation[iz].x != 0u ? SOURCE_FILTER_BILINEAR : k_source_filter;
 	vec4 rect = ubo.post_transform[iz];
-	vec4 colour = vec4(                                                //
+	vec4 g_sample = sample_source(source[iz], g_uv, rect, filter_mode, 1u);
+	float alpha = !k_preserve_source_alpha
+	                  ? 1.0
+	                  : (filter_mode == SOURCE_FILTER_BILINEAR ? g_sample.a : texture(source[iz], g_uv).a);
+	vec4 colour = vec4(                                                    //
 	    sample_source(source[iz], r_uv, rect, filter_mode, 0u).r,          //
-	    sample_source(source[iz], g_uv, rect, filter_mode, 1u).g,          //
+	    g_sample.g,                                                        //
 	    sample_source(source[iz], b_uv, rect, filter_mode, 2u).b,          //
-	    k_preserve_source_alpha ? texture(source[iz], g_uv).a : 1.0); //
+	    alpha);                                                            //
 
 	// Quad views: blend the inset over its context view, per colour channel.
 	if (ubo.has_depth[iz].y != 0u) {
@@ -335,11 +349,17 @@ void main()
 			vec4 p = ubo.inset_post_transform[iz];
 			uint s = k_view_count + iz;
 			uint inset_filter = k_source_filter;
+			vec2 g_inset_uv = fma(g_inset, p.zw, p.xy);
+			vec4 g_inset_sample = sample_source(source[s], g_inset_uv, p, inset_filter, 1u);
+			float inset_alpha = !k_preserve_source_alpha
+			                        ? 1.0
+			                        : (inset_filter == SOURCE_FILTER_BILINEAR ? g_inset_sample.a
+			                                                                  : texture(source[s], g_inset_uv).a);
 			vec4 inset = vec4(                                                      //
 			    sample_source(source[s], fma(r_inset, p.zw, p.xy), p, inset_filter, 0u).r, //
-			    sample_source(source[s], fma(g_inset, p.zw, p.xy), p, inset_filter, 1u).g, //
+			    g_inset_sample.g,                                                          //
 			    sample_source(source[s], fma(b_inset, p.zw, p.xy), p, inset_filter, 2u).b, //
-			    k_preserve_source_alpha ? texture(source[s], fma(g_inset, p.zw, p.xy)).a : 1.0);
+			    inset_alpha);
 			colour = vec4(mix(colour.rgb, inset.rgb, f), mix(colour.a, inset.a, f.g));
 		}
 	}

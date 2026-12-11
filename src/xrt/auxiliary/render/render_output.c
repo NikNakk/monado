@@ -35,6 +35,19 @@ struct render_output
 	VkDescriptorPool descriptors;
 };
 
+static void
+barrier(struct render_output *output,
+        VkCommandBuffer cmd,
+        VkImage image,
+        VkAccessFlags src,
+        VkAccessFlags dst,
+        VkPipelineStageFlags src_stage,
+        VkPipelineStageFlags dst_stage)
+{
+	vk_cmd_image_barrier_locked(output->vk, cmd, image, src, dst, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+	                            src_stage, dst_stage, color_range);
+}
+
 struct render_output *
 render_output_create(struct vk_bundle *vk,
                      struct vk_bundle_queue *queue,
@@ -59,8 +72,7 @@ render_output_create(struct vk_bundle *vk,
 	output->slots = calloc(count, sizeof(*output->slots));
 	if (output->slots == NULL)
 		goto fail;
-	if (vk_cmd_pool_init_for_queue(vk, &output->pool, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, queue) !=
-	    VK_SUCCESS)
+	if (vk_cmd_pool_init_for_queue(vk, &output->pool, 0, queue) != VK_SUCCESS)
 		goto fail;
 	output->pool_ready = true;
 	if (vk_create_sampler(vk, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, &output->sampler) != VK_SUCCESS)
@@ -105,10 +117,26 @@ render_output_create(struct vk_bundle *vk,
 		if (vk->vkCreateFence(vk->device, &fence, NULL, &slot->fence) != VK_SUCCESS)
 			goto fail;
 		vk_cmd_pool_lock(&output->pool);
-		VkResult ret = vk_cmd_pool_create_and_begin_cmd_buffer_locked(
-		    vk, &output->pool, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, &slot->commands);
-		if (ret == VK_SUCCESS)
+		VkResult ret = vk_cmd_pool_create_and_begin_cmd_buffer_locked(vk, &output->pool, 0, &slot->commands);
+		if (ret == VK_SUCCESS) {
+			// Pre-record the static fullscreen output pass once per slot.
+			// The private image stays in GENERAL; order earlier shader/transfer
+			// writes before fragment sampling, and this read before the next
+			// frame's writes.
+			const VkPipelineStageFlags writer_stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+			                                           VK_PIPELINE_STAGE_TRANSFER_BIT |
+			                                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+			const VkAccessFlags writer_access = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+			                                    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+			barrier(output, slot->commands, slot->image, writer_access, VK_ACCESS_SHADER_READ_BIT,
+			        writer_stages, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+			render_fullscreen_draw(vk, &output->pass, slot->commands, slot->framebuffer, output->extent,
+			                       slot->descriptors);
+			barrier(output, slot->commands, slot->image, VK_ACCESS_SHADER_READ_BIT,
+			        writer_access | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+			        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, writer_stages);
 			ret = vk->vkEndCommandBuffer(slot->commands);
+		}
 		vk_cmd_pool_unlock(&output->pool);
 		if (ret != VK_SUCCESS)
 			goto fail;
@@ -131,19 +159,6 @@ render_output_view(struct render_output *output, uint32_t index)
 	return index < output->count ? output->slots[index].view : VK_NULL_HANDLE;
 }
 
-static void
-barrier(struct render_output *output,
-        VkCommandBuffer cmd,
-        VkImage image,
-        VkImageLayout before,
-        VkImageLayout after,
-        VkAccessFlags src,
-        VkAccessFlags dst)
-{
-	vk_cmd_image_barrier_locked(output->vk, cmd, image, src, dst, before, after, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-	                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, color_range);
-}
-
 VkResult
 render_output_present(struct render_output *output, uint32_t index, VkSemaphore complete)
 {
@@ -157,36 +172,17 @@ render_output_present(struct render_output *output, uint32_t index, VkSemaphore 
 			return ret;
 		slot->pending = false;
 	}
-	VkCommandBuffer cmd = slot->commands;
-	VkCommandBufferBeginInfo begin = {
-	    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-	    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-	};
-	vk_cmd_pool_lock(&output->pool);
-	VkResult ret = vk->vkBeginCommandBuffer(cmd, &begin);
+	VkResult ret = vk->vkResetFences(vk->device, 1, &slot->fence);
 	if (ret != VK_SUCCESS)
-		goto done;
-	// The private image stays in GENERAL; order earlier shader/transfer writes
-	// before sampling, and this read before the next frame's writes.
-	barrier(output, cmd, slot->image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_MEMORY_WRITE_BIT,
-	        VK_ACCESS_SHADER_READ_BIT);
-	render_fullscreen_draw(vk, &output->pass, cmd, slot->framebuffer, output->extent, slot->descriptors);
-	barrier(output, cmd, slot->image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT,
-	        VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-	ret = vk->vkEndCommandBuffer(cmd);
-	if (ret != VK_SUCCESS)
-		goto done;
-	ret = vk->vkResetFences(vk->device, 1, &slot->fence);
-	if (ret != VK_SUCCESS)
-		goto done;
-	VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+		return ret;
+	VkPipelineStageFlags stage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
 	VkSubmitInfo submit = {
 	    .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
 	    .waitSemaphoreCount = 1,
 	    .pWaitSemaphores = &complete,
 	    .pWaitDstStageMask = &stage,
 	    .commandBufferCount = 1,
-	    .pCommandBuffers = &cmd,
+	    .pCommandBuffers = &slot->commands,
 	    .signalSemaphoreCount = 1,
 	    .pSignalSemaphores = &complete,
 	};
@@ -200,8 +196,6 @@ render_output_present(struct render_output *output, uint32_t index, VkSemaphore 
 		// OOM leaves synchronization unchanged. Retain uncertain submissions.
 		slot->pending = ret != VK_ERROR_OUT_OF_HOST_MEMORY && ret != VK_ERROR_OUT_OF_DEVICE_MEMORY;
 	}
-done:
-	vk_cmd_pool_unlock(&output->pool);
 	return ret;
 }
 

@@ -117,8 +117,10 @@ TEST_CASE("renderer preserves already satisfied producer wait and rejects future
 	comp_swapchain_gpu_reuse_renderer_enter(&accum);
 	comp_swapchain_gpu_reuse_submit_info_builder_prepare(&builder, nullptr, &cmd, 1, nullptr, nullptr);
 	vk_bundle_queue queue{};
-	CHECK(comp_swapchain_gpu_reuse_vk_cmd_submit_locked(&device.vk, &queue, 1, &builder.submit_info,
-	                                                    VK_NULL_HANDLE) == VK_NOT_READY);
+	vk_cmd_submit_timing timing{};
+	CHECK(comp_swapchain_gpu_reuse_vk_cmd_submit_locked(&device.vk, &queue, 1, &builder.submit_info, VK_NULL_HANDLE,
+	                                                    &timing) == VK_NOT_READY);
+	CHECK(timing.lock_begin_ns == 0);
 	comp_swapchain_gpu_reuse_renderer_leave(&accum);
 	values[comp_semaphore(sem)->semaphore] = 11;
 	comp_swapchain_gpu_reuse_renderer_enter(&accum);
@@ -156,8 +158,12 @@ TEST_CASE("pending consumer completion retains storage after producer completion
 	vk_bundle_queue queue{};
 	device.vk.vkQueueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo *, VkFence) { return VK_SUCCESS; };
 	os_mutex_init(&queue.mutex);
-	CHECK(comp_swapchain_gpu_reuse_vk_cmd_submit_locked(&device.vk, &queue, 1, &builder.submit_info,
-	                                                    VK_NULL_HANDLE) == VK_SUCCESS);
+	vk_cmd_submit_timing timing{};
+	CHECK(comp_swapchain_gpu_reuse_vk_cmd_submit_locked(&device.vk, &queue, 1, &builder.submit_info, VK_NULL_HANDLE,
+	                                                    &timing) == VK_SUCCESS);
+	CHECK(timing.lock_begin_ns > 0);
+	CHECK(timing.lock_begin_ns <= timing.driver_begin_ns);
+	CHECK(timing.driver_begin_ns <= timing.driver_end_ns);
 	os_mutex_destroy(&queue.mutex);
 	comp_swapchain_gpu_reuse_renderer_leave(&accum);
 	timeouts.clear();

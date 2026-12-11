@@ -841,7 +841,10 @@ comp_target_swapchain_create_images(struct comp_target *ct,
 		extent.height = w2;
 	}
 
-	const uint32_t preferred_at_least_image_count = debug_get_num_option_preferred_at_least_image_count();
+	uint32_t preferred_at_least_image_count = create_info->preferred_image_count;
+	if (preferred_at_least_image_count == 0) {
+		preferred_at_least_image_count = debug_get_num_option_preferred_at_least_image_count();
+	}
 
 	// Get the image count.
 	uint32_t image_count = select_image_count(cts, surface_caps, preferred_at_least_image_count);

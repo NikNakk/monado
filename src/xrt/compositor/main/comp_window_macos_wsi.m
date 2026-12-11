@@ -37,6 +37,7 @@
 #include <stdio.h>
 
 DEBUG_GET_ONCE_NUM_OPTION(macos_generic_refresh, "XRT_MACOS_REFRESH_RATE_HZ", 0)
+DEBUG_GET_ONCE_NUM_OPTION(macos_wsi_image_count, "XRT_COMPOSITOR_PREFERRED_IMAGE_COUNT", 3)
 
 DEBUG_GET_ONCE_BOOL_OPTION(macos_wsi_passthrough, "XRT_MACOS_WSI_PASSTHROUGH", false)
 
@@ -80,6 +81,9 @@ struct comp_window_macos_wsi
 	struct comp_macos_frontend *frontend;
 	struct u_macos_hosted_client *hosted_client;
 	atomic_bool display_lost;
+	atomic_bool display_active;
+	atomic_bool mode_dirty;
+	bool reconfig_cb_registered;
 	bool passthrough_warning;
 	float physical_rate_hz;
 	int64_t last_mode_poll_ns;
@@ -293,18 +297,46 @@ request_rate(struct comp_target *ct, float hz)
 }
 
 static void
+display_reconfig_cb(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *user_info)
+{
+	struct comp_window_macos_wsi *w = user_info;
+	if (w == NULL || (flags & kCGDisplayBeginConfigurationFlag) != 0) {
+		return;
+	}
+	if (display != w->frontend_info.display_id) {
+		return;
+	}
+	if ((flags & (kCGDisplayRemoveFlag | kCGDisplayDisabledFlag)) != 0) {
+		atomic_store_explicit(&w->display_active, false, memory_order_release);
+		return;
+	}
+	atomic_store_explicit(&w->display_active, CGDisplayIsActive(display), memory_order_release);
+	if ((flags & kCGDisplaySetModeFlag) != 0) {
+		atomic_store_explicit(&w->mode_dirty, true, memory_order_release);
+	}
+}
+
+static void
 allocate_frame(struct comp_target *ct, int64_t *out_frame_id)
 {
 	struct comp_window_macos_wsi *w = from_target(ct);
-	// Follow a mode change made outside Monado, such as in System Settings.
-	int64_t now = os_monotonic_get_ns();
-	if (!w->display_lost && now - w->last_mode_poll_ns > 500000000) {
-		w->last_mode_poll_ns = now;
+	// Follow a mode change made outside Monado (e.g. System Settings) via the
+	// CoreGraphics reconfiguration callback, avoiding per-frame WindowServer IPC.
+	bool check_mode = atomic_exchange_explicit(&w->mode_dirty, false, memory_order_acq_rel);
+	if (!check_mode && !w->reconfig_cb_registered) {
+		int64_t now = os_monotonic_get_ns();
+		if (now - w->last_mode_poll_ns > 500000000) {
+			w->last_mode_poll_ns = now;
+			check_mode = true;
+		}
+	}
+	if (!atomic_load_explicit(&w->display_lost, memory_order_acquire) && check_mode) {
+		bool active = CGDisplayIsActive(w->frontend_info.display_id);
+		atomic_store_explicit(&w->display_active, active, memory_order_release);
 		float physical = 0;
-		if (CGDisplayIsActive(w->frontend_info.display_id) && get_rate(ct, &physical) == XRT_SUCCESS &&
-		    fabsf(physical - w->physical_rate_hz) > 0.05f) {
+		if (active && get_rate(ct, &physical) == XRT_SUCCESS && fabsf(physical - w->physical_rate_hz) > 0.05f) {
 			if (apply_refresh(ct, physical) != XRT_SUCCESS) {
-				w->display_lost = true;
+				atomic_store_explicit(&w->display_lost, true, memory_order_release);
 			}
 		}
 	}
@@ -315,14 +347,16 @@ static bool
 check_ready(struct comp_target *ct)
 {
 	struct comp_window_macos_wsi *w = from_target(ct);
-	if (w->display_lost || !CGDisplayIsActive(w->frontend_info.display_id)) {
-		if (!w->display_lost) {
+	bool active = w->reconfig_cb_registered ? atomic_load_explicit(&w->display_active, memory_order_acquire)
+	                                        : CGDisplayIsActive(w->frontend_info.display_id);
+	if (atomic_load_explicit(&w->display_lost, memory_order_acquire) || !active) {
+		if (!atomic_load_explicit(&w->display_lost, memory_order_acquire)) {
 			COMP_ERROR(
 			    ct->c,
 			    "WSI display %u is inactive (online=%d, main=%u); restart the target after reconnecting",
 			    w->frontend_info.display_id, CGDisplayIsOnline(w->frontend_info.display_id),
 			    CGMainDisplayID());
-			w->display_lost = true;
+			atomic_store_explicit(&w->display_lost, true, memory_order_release);
 		}
 		return false;
 	}
@@ -373,6 +407,12 @@ init_window(struct comp_target *ct)
 	}
 	if (!wake_display(ct, w->frontend_info.display_id)) {
 		return false;
+	}
+	atomic_store_explicit(&w->display_active, CGDisplayIsActive(w->frontend_info.display_id), memory_order_release);
+	atomic_store_explicit(&w->mode_dirty, false, memory_order_release);
+	if (!w->reconfig_cb_registered &&
+	    CGDisplayRegisterReconfigurationCallback(display_reconfig_cb, w) == kCGErrorSuccess) {
+		w->reconfig_cb_registered = true;
 	}
 	CAMetalLayer *layer = w->frontend_info.metal_layer;
 	id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -490,6 +530,10 @@ static void
 destroy(struct comp_target *ct)
 {
 	struct comp_window_macos_wsi *w = from_target(ct);
+	if (w->reconfig_cb_registered) {
+		CGDisplayRemoveReconfigurationCallback(display_reconfig_cb, w);
+		w->reconfig_cb_registered = false;
+	}
 	if (w->display_link != NULL) {
 		comp_macos_display_link_destroy(&w->display_link);
 	}
@@ -647,6 +691,8 @@ create_images(struct comp_target *ct, const struct comp_target_create_images_inf
 		fifo.image_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 	}
 	fifo.present_mode = VK_PRESENT_MODE_FIFO_KHR;
+	// MoltenVK sets the layer's drawable count from the Vulkan swapchain.
+	fifo.preferred_image_count = debug_get_num_option_macos_wsi_image_count();
 	w->ops.create_images(ct, &fifo, queue);
 	if (w->base.swapchain.handle == VK_NULL_HANDLE) {
 		return;
@@ -976,6 +1022,8 @@ comp_window_macos_wsi_create_hosted(struct comp_compositor *c,
 	w->base_present_offset_ns = pacer_config.present_to_display_offset_ns;
 	atomic_init(&w->latest_vblank_ns, 0);
 	atomic_init(&w->display_lost, false);
+	atomic_init(&w->display_active, true);
+	atomic_init(&w->mode_dirty, false);
 	comp_target_swapchain_init_and_set_fnptrs(&w->base, w->use_cv ? COMP_TARGET_FORCE_FAKE_DISPLAY_TIMING
 	                                                              : COMP_TARGET_USE_DISPLAY_IF_AVAILABLE);
 	w->ops = w->base.base;

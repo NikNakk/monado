@@ -153,6 +153,23 @@ XRT_CHECK_RESULT VkResult
 vk_cmd_submit_locked(
     struct vk_bundle *vk, struct vk_bundle_queue *queue, uint32_t count, const VkSubmitInfo *infos, VkFence fence);
 
+//! Monotonic timestamps that separate queue-lock contention from the driver call.
+struct vk_cmd_submit_timing
+{
+	uint64_t lock_begin_ns;
+	uint64_t driver_begin_ns;
+	uint64_t driver_end_ns;
+};
+
+//! As vk_cmd_submit_locked(), with optional submission timings.
+XRT_CHECK_RESULT VkResult
+vk_cmd_submit_locked_timed(struct vk_bundle *vk,
+                           struct vk_bundle_queue *queue,
+                           uint32_t count,
+                           const VkSubmitInfo *infos,
+                           VkFence fence,
+                           struct vk_cmd_submit_timing *timing);
+
 /*!
  * A do everything command buffer submission function, the `_locked` suffix
  * refers to the command pool not the queue, the queue lock will be taken during

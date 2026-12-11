@@ -1282,9 +1282,9 @@ status_xfer_cb(struct libusb_transfer *xfer)
 		psvr2_publish_tracking_locked(hmd);
 #endif
 	}
+	os_mutex_unlock(&hmd->data_lock);
 
 	libusb_submit_transfer(xfer);
-	os_mutex_unlock(&hmd->data_lock);
 }
 
 bool
@@ -1694,9 +1694,7 @@ img_xfer_cb(struct libusb_transfer *xfer)
 		}
 	}
 
-	os_mutex_lock(&hmd->data_lock);
 	libusb_submit_transfer(xfer);
-	os_mutex_unlock(&hmd->data_lock);
 }
 
 static void
@@ -1846,9 +1844,7 @@ slam_xfer_cb(struct libusb_transfer *xfer)
 		process_slam_record(hmd, xfer->buffer, xfer->actual_length, received_ns);
 	}
 
-	os_mutex_lock(&hmd->data_lock);
 	libusb_submit_transfer(xfer);
-	os_mutex_unlock(&hmd->data_lock);
 }
 
 /*
@@ -2076,9 +2072,7 @@ led_detector_xfer_cb(struct libusb_transfer *xfer)
 	}
 	PSVR2_TRACE(hmd, "LED Detector xfer size %u", xfer->actual_length);
 
-	os_mutex_lock(&hmd->data_lock);
 	libusb_submit_transfer(xfer);
-	os_mutex_unlock(&hmd->data_lock);
 }
 
 static void LIBUSB_CALL
@@ -2103,15 +2097,15 @@ dump_xfer_cb(struct libusb_transfer *xfer)
 	PSVR2_TRACE(hmd, "%s xfer size %u", name, xfer->actual_length);
 	PSVR2_TRACE_HEX(hmd, xfer->buffer, xfer->actual_length);
 
-	os_mutex_lock(&hmd->data_lock);
 	libusb_submit_transfer(xfer);
-	os_mutex_unlock(&hmd->data_lock);
 }
 
 static void *
 psvr2_usb_thread(void *ptr)
 {
 	U_TRACE_SET_THREAD_NAME("PSVR2: USB communication");
+	os_thread_name_self("PSVR2: USB");
+	os_thread_set_qos_user_interactive_self();
 
 	struct psvr2_hmd *hmd = ptr;
 
@@ -2638,9 +2632,8 @@ psvr2_usb_stop(struct psvr2_hmd *hmd)
 		}                                                                                                      \
 	}
 
-	os_mutex_lock(&hmd->data_lock);
+	// Called exclusively from psvr2_usb_thread after libusb_handle_events_completed exits.
 	TRANSFERS_LIST(X, hmd);
-	os_mutex_unlock(&hmd->data_lock);
 
 #undef X
 }

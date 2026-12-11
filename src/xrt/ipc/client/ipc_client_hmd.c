@@ -688,6 +688,13 @@ ipc_client_hmd_create(struct ipc_connection *ipc_c,
 	// Distortion information, fills in xdev->compute_distortion().
 	u_distortion_mesh_set_none(&ich->base);
 
+#ifdef XRT_IPC_MACOS_HOSTED_COMPOSITOR
+	for (uint32_t i = 0; i < ich->base.hmd->view_count && i < ARRAY_SIZE(ism->hmd.compositor.views); ++i) {
+		ich->base.hmd->distortion.fov[i] = ism->hmd.compositor.views[i].distortion_fov;
+	}
+	ipc_client_tracking_share_create(ich);
+#endif
+
 	// Setup variable tracker.
 	u_var_add_root(ich, ich->base.str, true);
 	u_var_add_ro_u32(ich, &ich->device_id, "device_id");

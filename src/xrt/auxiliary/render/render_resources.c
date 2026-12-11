@@ -25,7 +25,13 @@
 #include "cache/render_shader_specialization_helpers.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#ifdef XRT_OS_OSX
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #ifdef XRT_OS_OSX
 DEBUG_GET_ONCE_BOOL_OPTION(macos_quad_bounds, "XRT_MACOS_COMPOSITOR_QUAD_BOUNDS", false)
@@ -451,410 +457,163 @@ teardown_scratch_color_image(struct vk_bundle *vk, struct render_scratch_color_i
  *
  */
 
-bool
-render_resources_init(struct render_resources *r,
-                      struct render_shaders *shaders,
-                      struct vk_bundle *vk,
-                      struct xrt_device *xdev)
+#ifdef XRT_OS_OSX
+static void
+macos_pipeline_cache_build_path(struct vk_bundle *vk, char *out_path, size_t out_size)
 {
-	VkResult ret;
-	xrt_result_t xret;
-	bool bret;
+	out_path[0] = '\0';
 
-	/*
-	 * Main pointers.
-	 */
-
-	r->vk = vk;
-	r->shaders = shaders;
-
-	const char *source_filter = debug_get_option_source_filter();
-	r->source_filter = RENDER_SOURCE_FILTER_BILINEAR;
-	if (source_filter != NULL && strcmp(source_filter, "catmull-rom") == 0) {
-		r->source_filter = RENDER_SOURCE_FILTER_CATMULL_ROM;
-		U_LOG_I("Distortion source filter: Catmull-Rom");
-	} else if (source_filter != NULL && strcmp(source_filter, "catmull-rom-green") == 0) {
-		r->source_filter = RENDER_SOURCE_FILTER_CATMULL_ROM_GREEN;
-		U_LOG_I("Distortion source filter: Catmull-Rom for green");
-	} else if (source_filter != NULL && strcmp(source_filter, "bilinear") != 0) {
-		U_LOG_W("Unknown XRT_COMPOSITOR_SOURCE_FILTER '%s', using bilinear", source_filter);
+	const char *home = getenv("HOME");
+	if (home == NULL || home[0] == '\0') {
+		return;
 	}
 
-
-	/*
-	 * Constants
-	 */
-
-	r->view_count = xdev->hmd->view_count;
-	r->mesh.src_binding = 0;
-	r->mesh.ubo_binding = 1;
-	r->mesh.foveation_binding = 2;
-	struct xrt_hmd_parts *parts = xdev->hmd;
-	for (uint32_t i = 0; i < r->view_count; ++i) {
-		render_calc_uv_to_tangent_lengths_rect(&parts->distortion.fov[i], &r->distortion.uv_to_tanangle[i]);
+	char dir_path[512];
+	int n = snprintf(dir_path, sizeof(dir_path), "%s/Library/Caches/monado", home);
+	if (n <= 0 || (size_t)n >= sizeof(dir_path)) {
+		return;
 	}
-	r->mesh.vertex_count = parts->distortion.mesh.vertex_count;
-	r->mesh.stride = parts->distortion.mesh.stride;
-	r->mesh.index_count_total = parts->distortion.mesh.index_count_total;
-	for (uint32_t i = 0; i < r->view_count; ++i) {
-		r->mesh.index_counts[i] = parts->distortion.mesh.index_counts[i];
-		r->mesh.index_offsets[i] = parts->distortion.mesh.index_offsets[i];
+
+	// Ensure ~/Library/Caches and ~/Library/Caches/monado exist.
+	char parent_path[512];
+	int pn = snprintf(parent_path, sizeof(parent_path), "%s/Library/Caches", home);
+	if (pn > 0 && (size_t)pn < sizeof(parent_path)) {
+		(void)mkdir(parent_path, 0700);
 	}
-	r->compute.src_binding = 0;
-	r->compute.distortion_binding = 1;
-	r->compute.target_binding = 2;
-	r->compute.ubo_binding = 3;
-	r->compute.layer_foveation_binding = 4;
+	(void)mkdir(dir_path, 0700);
 
-	r->compute.layer.image_array_size =
-	    MIN(vk->limits.max_per_stage_descriptor_sampled_images, RENDER_MAX_IMAGES_SIZE);
+	VkPhysicalDeviceProperties pdp = {0};
+	vk->vkGetPhysicalDeviceProperties(vk->physical_device, &pdp);
 
+	int fn = snprintf(out_path, out_size, "%s/vk_pipeline_cache_%04x_%04x_%08x.bin", dir_path, pdp.vendorID,
+	                  pdp.deviceID, pdp.driverVersion);
+	if (fn <= 0 || (size_t)fn >= out_size) {
+		out_path[0] = '\0';
+	}
+}
 
-	/*
-	 * Common samplers.
-	 */
+static VkResult
+macos_pipeline_cache_create(struct render_resources *r)
+{
+	struct vk_bundle *vk = r->vk;
+	r->pipeline_cache_disk.saved_size = 0;
+	macos_pipeline_cache_build_path(vk, r->pipeline_cache_disk.path, sizeof(r->pipeline_cache_disk.path));
 
-	ret = vk_create_sampler(                   //
-	    vk,                                    // vk_bundle
-	    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, // clamp_mode
-	    &r->samplers.mock);                    // out_sampler
-	VK_CHK_WITH_RET(ret, "vk_create_sampler", false);
+	void *initial_data = NULL;
+	size_t initial_size = 0;
 
-	VK_NAME_SAMPLER(vk, r->samplers.mock, "render_resources sampler mock");
+	if (r->pipeline_cache_disk.path[0] != '\0') {
+		FILE *f = fopen(r->pipeline_cache_disk.path, "rb");
+		if (f != NULL) {
+			struct stat st;
+			const size_t max_cache_bytes = 16u * 1024u * 1024u;
+			if (fstat(fileno(f), &st) == 0 && st.st_size > 0 && (size_t)st.st_size <= max_cache_bytes) {
+				initial_data = malloc((size_t)st.st_size);
+				if (initial_data != NULL) {
+					size_t nread = fread(initial_data, 1, (size_t)st.st_size, f);
+					if (nread == (size_t)st.st_size) {
+						initial_size = nread;
+					} else {
+						free(initial_data);
+						initial_data = NULL;
+					}
+				}
+			}
+			fclose(f);
+		}
+	}
 
-	ret = vk_create_sampler(            //
-	    vk,                             // vk_bundle
-	    VK_SAMPLER_ADDRESS_MODE_REPEAT, // clamp_mode
-	    &r->samplers.repeat);           // out_sampler
-	VK_CHK_WITH_RET(ret, "vk_create_sampler", false);
-
-	VK_NAME_SAMPLER(vk, r->samplers.repeat, "render_resources sampler repeat");
-
-	ret = vk_create_sampler(                   //
-	    vk,                                    // vk_bundle
-	    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, // clamp_mode
-	    &r->samplers.clamp_to_edge);           // out_sampler
-	VK_CHK_WITH_RET(ret, "vk_create_sampler", false);
-
-	VK_NAME_SAMPLER(vk, r->samplers.clamp_to_edge, "render_resources sampler clamp_to_edge");
-
-	ret = vk_create_sampler_with_filter(       //
-	    vk,                                    // vk_bundle
-	    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, // clamp_mode
-	    VK_FILTER_NEAREST,                     // filter
-	    &r->samplers.nearest_clamp_to_edge);   // out_sampler
-	VK_CHK_WITH_RET(ret, "vk_create_sampler_with_filter", false);
-
-	VK_NAME_SAMPLER(vk, r->samplers.nearest_clamp_to_edge, "render_resources sampler nearest_clamp_to_edge");
-
-	ret = vk_create_sampler(                     //
-	    vk,                                      // vk_bundle
-	    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, // clamp_mode
-	    &r->samplers.clamp_to_border_black);     // out_sampler
-	VK_CHK_WITH_RET(ret, "vk_create_sampler", false);
-
-	VK_NAME_SAMPLER(vk, r->samplers.clamp_to_border_black, "render_resources sampler clamp_to_border_black");
-
-
-	/*
-	 * Command buffer pool, needs to go first.
-	 */
-
-	ret = vk_cmd_pool_init(vk, &r->distortion_pool, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT);
-	VK_CHK_WITH_RET(ret, "vk_cmd_pool_init", false);
-
-	VK_NAME_COMMAND_POOL(vk, r->distortion_pool.pool, "render_resources distortion command pool");
-
-	VkCommandPoolCreateInfo command_pool_info = {
-	    .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-	    .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
-	    .queueFamilyIndex = vk->main_queue->family_index,
+	VkPipelineCacheCreateInfo info = {
+	    .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+	    .initialDataSize = initial_size,
+	    .pInitialData = initial_data,
 	};
 
-	ret = vk->vkCreateCommandPool(vk->device, &command_pool_info, NULL, &r->cmd_pool);
-	VK_CHK_WITH_RET(ret, "vkCreateCommandPool", false);
-
-	VK_NAME_COMMAND_POOL(vk, r->cmd_pool, "render_resources command pool");
-
-#ifdef XRT_OS_OSX
-	if (debug_get_bool_option_log_apple_samples()) {
-		for (uint32_t i = 0; i < r->view_count; ++i) {
-			ret = render_buffer_init(                                                          //
-			    vk,                                                                            //
-			    &r->apple_source_debug.buffers[i],                                             //
-			    VK_BUFFER_USAGE_TRANSFER_DST_BIT,                                              //
-			    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |                                          //
-			        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, //
-			    8);                                                                            //
-			VK_CHK_WITH_RET(ret, "render_buffer_init", false);
-
-			ret = render_buffer_map(vk, &r->apple_source_debug.buffers[i]);
-			VK_CHK_WITH_RET(ret, "render_buffer_map", false);
-		}
-
-		ret = render_buffer_init(                                                          //
-		    vk,                                                                            //
-		    &r->apple_target_debug.buffer,                                                 //
-		    VK_BUFFER_USAGE_TRANSFER_DST_BIT,                                              //
-		    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |                                          //
-		        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, //
-		    12);                                                                           //
-		VK_CHK_WITH_RET(ret, "render_buffer_init", false);
-
-		ret = render_buffer_map(vk, &r->apple_target_debug.buffer);
-		VK_CHK_WITH_RET(ret, "render_buffer_map", false);
+	VkResult ret = vk->vkCreatePipelineCache(vk->device, &info, NULL, &r->pipeline_cache);
+	free(initial_data);
+	if (ret == VK_SUCCESS) {
+		r->pipeline_cache_disk.saved_size = initial_size;
+		return VK_SUCCESS;
 	}
+
+	// Corrupt or incompatible cache blob: fall back cleanly to an empty cache.
+	return vk_create_pipeline_cache(vk, &r->pipeline_cache);
+}
 #endif
 
-
-	/*
-	 * Mock, used as a default image empty image.
-	 */
-
-	{
-		VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
-		VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT;
-		VkExtent2D extent = {1, 1};
-
-		VkImageSubresourceRange subresource_range = {
-		    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-		    .baseMipLevel = 0,
-		    .levelCount = 1,
-		    .baseArrayLayer = 0,
-		    .layerCount = 1,
-		};
-
-		ret = vk_create_image_simple( //
-		    vk,                       // vk_bundle
-		    extent,                   // extent
-		    format,                   // format
-		    usage,                    // usage
-		    &r->mock.color.memory,    // out_mem
-		    &r->mock.color.image);    // out_image
-		VK_CHK_WITH_RET(ret, "vk_create_image_simple", false);
-
-		VK_NAME_DEVICE_MEMORY(vk, r->mock.color.memory, "render_resources mock color device memory");
-		VK_NAME_IMAGE(vk, r->mock.color.image, "render_resources mock color image");
-
-		ret = vk_create_view(           //
-		    vk,                         // vk_bundle
-		    r->mock.color.image,        // image
-		    VK_IMAGE_VIEW_TYPE_2D,      // type
-		    format,                     // format
-		    subresource_range,          // subresource_range
-		    &r->mock.color.image_view); // out_view
-		VK_CHK_WITH_RET(ret, "vk_create_view", false);
-
-		VK_NAME_IMAGE_VIEW(vk, r->mock.color.image_view, "render_resources mock color image view");
-
-
-		VkCommandBuffer cmd = VK_NULL_HANDLE;
-		ret = vk_cmd_create_and_begin_cmd_buffer_locked(vk, r->cmd_pool, 0, &cmd);
-		VK_CHK_WITH_RET(ret, "vk_cmd_create_and_begin_cmd_buffer_locked", false);
-
-		VK_NAME_COMMAND_BUFFER(vk, cmd, "render_resources mock command buffer");
-
-		ret = prepare_mock_image_locked( //
-		    vk,                          // vk_bundle
-		    cmd,                         // cmd
-		    r->mock.color.image);        // dst
-		VK_CHK_WITH_RET(ret, "prepare_mock_image_locked", false);
-
-		ret = vk_cmd_end_submit_wait_and_free_cmd_buffer_locked(vk, vk->main_queue, r->cmd_pool, cmd);
-		VK_CHK_WITH_RET(ret, "vk_cmd_end_submit_wait_and_free_cmd_buffer_locked", false);
-
-		// No need to wait, submit waits on the fence.
+void
+render_resources_save_pipeline_cache(struct render_resources *r)
+{
+#ifdef XRT_OS_OSX
+	if (r == NULL || r->vk == NULL || r->pipeline_cache == VK_NULL_HANDLE ||
+	    r->pipeline_cache_disk.path[0] == '\0') {
+		return;
 	}
 
-
-	/*
-	 * Shared
-	 */
-
-	ret = vk_create_pipeline_cache(vk, &r->pipeline_cache);
-	VK_CHK_WITH_RET(ret, "vk_create_pipeline_cache", false);
-
-	VK_NAME_PIPELINE_CACHE(vk, r->pipeline_cache, "render_resources pipeline cache");
-
-	VkCommandBufferAllocateInfo cmd_buffer_info = {
-	    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-	    .commandPool = r->cmd_pool,
-	    .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-	    .commandBufferCount = 1,
-	};
-
-	ret = vk->vkAllocateCommandBuffers( //
-	    vk->device,                     // device
-	    &cmd_buffer_info,               // pAllocateInfo
-	    &r->cmd);                       // pCommandBuffers
-	VK_CHK_WITH_RET(ret, "vkAllocateCommandBuffers", false);
-
-	VK_NAME_COMMAND_BUFFER(vk, r->cmd, "render_resources command buffer");
-
-
-	/*
-	 * Gfx.
-	 */
-
-	{
-		// Number of layer shader runs (views) times number of layers.
-		const uint32_t layer_shader_count = RENDER_MAX_LAYER_RUNS_COUNT(r) * RENDER_MAX_LAYERS;
-
-		// Two mesh distortion runs.
-		const uint32_t mesh_shader_count = RENDER_MAX_LAYER_RUNS_COUNT(r);
-
-		struct vk_descriptor_pool_info mesh_pool_info = {
-		    // The draw's UBO and its source's foveation map; the mesh also
-		    // samples a quad-view inset.
-		    .uniform_per_descriptor_count = 2,
-		    .sampler_per_descriptor_count = 2,
-		    .storage_image_per_descriptor_count = 0,
-		    .storage_buffer_per_descriptor_count = 0,
-		    .descriptor_count = layer_shader_count + mesh_shader_count,
-		    .freeable = false,
-		};
-
-		ret = vk_create_descriptor_pool(          //
-		    vk,                                   // vk_bundle
-		    &mesh_pool_info,                      // info
-		    &r->gfx.ubo_and_src_descriptor_pool); // out_descriptor_pool
-		VK_CHK_WITH_RET(ret, "vk_create_descriptor_pool", false);
-
-		VK_NAME_DESCRIPTOR_POOL(vk, r->gfx.ubo_and_src_descriptor_pool,
-		                        "render_resources ubo and src descriptor pool");
-
-		VkBufferUsageFlags usage_flags = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-		VkMemoryPropertyFlags memory_property_flags = //
-		    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |    //
-		    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;      //
-
-		uint32_t buffer_count = 0;
-
-		// One UBO per layer shader.
-		buffer_count += layer_shader_count;
-
-		// One UBO per mesh shader.
-		buffer_count += RENDER_MAX_LAYER_RUNS_COUNT(r);
-
-		// We currently use the aligmnent as max UBO size.
-		static_assert(sizeof(struct render_gfx_mesh_ubo_data) <= RENDER_ALWAYS_SAFE_UBO_ALIGNMENT, "MAX");
-
-		// Calculate size.
-		VkDeviceSize size = buffer_count * RENDER_ALWAYS_SAFE_UBO_ALIGNMENT;
-
-		// Foveation maps for the foveated draws, larger than one slot each.
-		const VkDeviceSize foveation_slot_size =
-		    (sizeof(struct render_gfx_foveation_ubo_data) + RENDER_ALWAYS_SAFE_UBO_ALIGNMENT - 1) /
-		    RENDER_ALWAYS_SAFE_UBO_ALIGNMENT * RENDER_ALWAYS_SAFE_UBO_ALIGNMENT;
-		size += RENDER_MAX_LAYER_RUNS_COUNT(r) * RENDER_GFX_MAX_FOVEATED_DRAWS_PER_VIEW * foveation_slot_size;
-
-		ret = render_buffer_init(  //
-		    vk,                    // vk_bundle
-		    &r->gfx.shared_ubo,    // buffer
-		    usage_flags,           // usage_flags
-		    memory_property_flags, // memory_property_flags
-		    size);                 // size
-		VK_CHK_WITH_RET(ret, "render_buffer_init", false);
-		VK_NAME_BUFFER(vk, r->gfx.shared_ubo.buffer, "render_resources gfx shared ubo");
-
-		ret = render_buffer_map( //
-		    vk,                  // vk_bundle
-		    &r->gfx.shared_ubo); // buffer
-		VK_CHK_WITH_RET(ret, "render_buffer_map", false);
-
-		// Bound for every draw whose source is not foveated.
-		struct render_gfx_foveation_ubo_data foveation_disabled = XRT_STRUCT_INIT;
-		ret = render_buffer_init(           //
-		    vk,                             // vk_bundle
-		    &r->gfx.foveation_disabled_ubo, // buffer
-		    usage_flags,                    // usage_flags
-		    memory_property_flags,          // memory_property_flags
-		    sizeof(foveation_disabled));    // size
-		VK_CHK_WITH_RET(ret, "render_buffer_init", false);
-
-		ret = render_buffer_write(          //
-		    vk,                             // vk_bundle
-		    &r->gfx.foveation_disabled_ubo, // buffer
-		    &foveation_disabled,            // data
-		    sizeof(foveation_disabled));    // size
-		VK_CHK_WITH_RET(ret, "render_buffer_write", false);
-		VK_NAME_BUFFER(vk, r->gfx.foveation_disabled_ubo.buffer, "render_resources gfx foveation disabled ubo");
+	struct vk_bundle *vk = r->vk;
+	PFN_vkGetPipelineCacheData get_data =
+	    (PFN_vkGetPipelineCacheData)vk->vkGetDeviceProcAddr(vk->device, "vkGetPipelineCacheData");
+	if (get_data == NULL) {
+		return;
 	}
 
-
-	/*
-	 * Gfx layer.
-	 */
-
-	ret = create_gfx_ubo_and_src_descriptor_set_layout( //
-	    vk,                                             // vk_bundle
-	    RENDER_BINDING_LAYER_SHARED_UBO,                // ubo_binding
-	    RENDER_BINDING_LAYER_SHARED_SRC,                // src_binding
-	    1,                                              // src_count
-	    RENDER_BINDING_LAYER_PROJECTION_FOVEATION,      // foveation_binding
-	    &r->gfx.layer.shared.descriptor_set_layout);    // out_descriptor_set_layout
-	VK_CHK_WITH_RET(ret, "create_gfx_ubo_and_src_descriptor_set_layout", false);
-
-	VK_NAME_DESCRIPTOR_SET_LAYOUT(vk, r->gfx.layer.shared.descriptor_set_layout,
-	                              "render_resources gfx layer shared descriptor set layout");
-
-	ret = vk_create_pipeline_layout(               //
-	    vk,                                        // vk_bundle
-	    r->gfx.layer.shared.descriptor_set_layout, // descriptor_set_layout
-	    &r->gfx.layer.shared.pipeline_layout);     // out_pipeline_layout
-	VK_CHK_WITH_RET(ret, "vk_create_pipeline_layout", false);
-
-	VK_NAME_PIPELINE_LAYOUT(vk, r->gfx.layer.shared.pipeline_layout,
-	                        "render_resources gfx layer shared pipeline layout");
-
-
-	/*
-	 * Mesh static.
-	 */
-
-	ret = create_gfx_ubo_and_src_descriptor_set_layout( //
-	    vk,                                             // vk_bundle
-	    r->mesh.ubo_binding,                            // ubo_binding
-	    r->mesh.src_binding,                            // src_binding
-	    2,                                              // src_count: source, quad-view inset
-	    r->mesh.foveation_binding,                      // foveation_binding
-	    &r->mesh.descriptor_set_layout);                // out_mesh_descriptor_set_layout
-	VK_CHK_WITH_RET(ret, "create_gfx_ubo_and_src_descriptor_set_layout", false);
-
-	VK_NAME_DESCRIPTOR_SET_LAYOUT(vk, r->mesh.descriptor_set_layout, "render_resources mesh descriptor set layout");
-
-	ret = vk_create_pipeline_layout(   //
-	    vk,                            // vk_bundle
-	    r->mesh.descriptor_set_layout, // descriptor_set_layout
-	    &r->mesh.pipeline_layout);     // out_pipeline_layout
-	VK_CHK_WITH_RET(ret, "vk_create_pipeline_layout", false);
-
-	VK_NAME_PIPELINE_LAYOUT(vk, r->mesh.pipeline_layout, "render_resources mesh pipeline layout");
-
-	bret = init_mesh_vertex_buffers(     //
-	    vk,                              //
-	    &r->mesh.vbo,                    //
-	    &r->mesh.ibo,                    //
-	    r->mesh.vertex_count,            //
-	    r->mesh.stride,                  //
-	    parts->distortion.mesh.vertices, //
-	    r->mesh.index_count_total,       //
-	    parts->distortion.mesh.indices); //
-	if (!bret) {
-		return false;
+	size_t data_size = 0;
+	if (get_data(vk->device, r->pipeline_cache, &data_size, NULL) != VK_SUCCESS) {
+		return;
+	}
+	// Skip writing empty driver headers (e.g. <= 64 bytes) or unchanged caches.
+	const size_t max_cache_bytes = 16u * 1024u * 1024u;
+	if (data_size <= 64 || data_size <= r->pipeline_cache_disk.saved_size || data_size > max_cache_bytes) {
+		return;
 	}
 
-	bret = init_mesh_ubo_buffers(     //
-	    vk,                           //
-	    r->mesh.ubos, r->view_count); //
-	if (!bret) {
-		return false;
+	void *data = malloc(data_size);
+	if (data == NULL) {
+		return;
+	}
+	if (get_data(vk->device, r->pipeline_cache, &data_size, data) != VK_SUCCESS || data_size <= 64) {
+		free(data);
+		return;
 	}
 
+	char tmp_path[560];
+	int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", r->pipeline_cache_disk.path, (long)getpid());
+	if (n <= 0 || (size_t)n >= sizeof(tmp_path)) {
+		free(data);
+		return;
+	}
 
-	/*
-	 * Compute static.
-	 */
+	FILE *f = fopen(tmp_path, "wb");
+	if (f == NULL) {
+		free(data);
+		return;
+	}
+	bool ok = fwrite(data, 1, data_size, f) == data_size;
+	if (fclose(f) != 0) {
+		ok = false;
+	}
+	free(data);
+
+	if (ok && rename(tmp_path, r->pipeline_cache_disk.path) == 0) {
+		r->pipeline_cache_disk.saved_size = data_size;
+	} else {
+		(void)unlink(tmp_path);
+	}
+#else
+	(void)r;
+#endif
+}
+
+bool
+render_resources_ensure_compute(struct render_resources *r)
+{
+	if (r->compute.initialized) {
+		return true;
+	}
+
+	struct vk_bundle *vk = r->vk;
+	VkResult ret;
+	xrt_result_t xret;
 
 	VkBufferUsageFlags ubo_usage_flags = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
 	VkMemoryPropertyFlags memory_property_flags =
@@ -1058,17 +817,12 @@ render_resources_init(struct render_resources *r,
 	    r->pipeline_cache);                       //
 	XVK_CHK_WITH_RET(xret, "render_distortion_pipeline_cache_init", false);
 
-	// For NONE-distortion devices, bypass sampled distortion textures entirely.
-	const VkBool32 use_identity_distortion = (xdev->hmd->distortion.models & XRT_DISTORTION_MODEL_NONE) != 0 &&
-	                                         (xdev->hmd->distortion.models & XRT_DISTORTION_MODEL_COMPUTE) == 0 &&
-	                                         xdev->compute_distortion == NULL;
-
 	struct render_distortion_spec distortion_variants[] = {
 	    render_make_distortion_spec(RENDER_DISTORTION_IMAGE_DIMENSIONS, VK_FALSE, r->view_count),
 	    render_make_distortion_spec(RENDER_DISTORTION_IMAGE_DIMENSIONS, VK_TRUE, r->view_count),
 	};
 	for (size_t i = 0; i < ARRAY_SIZE(distortion_variants); i++) {
-		distortion_variants[i].use_identity_distortion = use_identity_distortion;
+		distortion_variants[i].use_identity_distortion = r->compute.use_identity_distortion;
 		distortion_variants[i].source_filter = (uint32_t)r->source_filter;
 	}
 
@@ -1144,6 +898,427 @@ render_resources_init(struct render_resources *r,
 	    vk,                     // vk_bundle
 	    &r->compute.clear.ubo); // buffer
 	VK_CHK_WITH_RET(ret, "render_buffer_map", false);
+
+	r->compute.initialized = true;
+	render_resources_save_pipeline_cache(r);
+	return true;
+}
+
+bool
+render_resources_init(struct render_resources *r,
+                      struct render_shaders *shaders,
+                      struct vk_bundle *vk,
+                      struct xrt_device *xdev)
+{
+	VkResult ret;
+	bool bret;
+
+	/*
+	 * Main pointers.
+	 */
+
+	r->vk = vk;
+	r->shaders = shaders;
+
+	const char *source_filter = debug_get_option_source_filter();
+	r->source_filter = RENDER_SOURCE_FILTER_BILINEAR;
+	if (source_filter != NULL && strcmp(source_filter, "catmull-rom") == 0) {
+		r->source_filter = RENDER_SOURCE_FILTER_CATMULL_ROM;
+		U_LOG_I("Distortion source filter: Catmull-Rom");
+	} else if (source_filter != NULL && strcmp(source_filter, "catmull-rom-green") == 0) {
+		r->source_filter = RENDER_SOURCE_FILTER_CATMULL_ROM_GREEN;
+		U_LOG_I("Distortion source filter: Catmull-Rom for green");
+	} else if (source_filter != NULL && strcmp(source_filter, "bilinear") != 0) {
+		U_LOG_W("Unknown XRT_COMPOSITOR_SOURCE_FILTER '%s', using bilinear", source_filter);
+	}
+
+
+	/*
+	 * Constants
+	 */
+
+	r->view_count = xdev->hmd->view_count;
+	r->mesh.src_binding = 0;
+	r->mesh.ubo_binding = 1;
+	r->mesh.foveation_binding = 2;
+	struct xrt_hmd_parts *parts = xdev->hmd;
+	for (uint32_t i = 0; i < r->view_count; ++i) {
+		render_calc_uv_to_tangent_lengths_rect(&parts->distortion.fov[i], &r->distortion.uv_to_tanangle[i]);
+	}
+	r->mesh.vertex_count = parts->distortion.mesh.vertex_count;
+	r->mesh.stride = parts->distortion.mesh.stride;
+	r->mesh.index_count_total = parts->distortion.mesh.index_count_total;
+	for (uint32_t i = 0; i < r->view_count; ++i) {
+		r->mesh.index_counts[i] = parts->distortion.mesh.index_counts[i];
+		r->mesh.index_offsets[i] = parts->distortion.mesh.index_offsets[i];
+	}
+	r->compute.src_binding = 0;
+	r->compute.distortion_binding = 1;
+	r->compute.target_binding = 2;
+	r->compute.ubo_binding = 3;
+	r->compute.layer_foveation_binding = 4;
+
+	r->compute.layer.image_array_size =
+	    MIN(vk->limits.max_per_stage_descriptor_sampled_images, RENDER_MAX_IMAGES_SIZE);
+	r->compute.initialized = false;
+	// For NONE-distortion devices, bypass sampled distortion textures entirely.
+	r->compute.use_identity_distortion = (xdev->hmd->distortion.models & XRT_DISTORTION_MODEL_NONE) != 0 &&
+	                                     (xdev->hmd->distortion.models & XRT_DISTORTION_MODEL_COMPUTE) == 0 &&
+	                                     xdev->compute_distortion == NULL;
+
+
+	/*
+	 * Common samplers.
+	 */
+
+	ret = vk_create_sampler(                   //
+	    vk,                                    // vk_bundle
+	    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, // clamp_mode
+	    &r->samplers.mock);                    // out_sampler
+	VK_CHK_WITH_RET(ret, "vk_create_sampler", false);
+
+	VK_NAME_SAMPLER(vk, r->samplers.mock, "render_resources sampler mock");
+
+	ret = vk_create_sampler(            //
+	    vk,                             // vk_bundle
+	    VK_SAMPLER_ADDRESS_MODE_REPEAT, // clamp_mode
+	    &r->samplers.repeat);           // out_sampler
+	VK_CHK_WITH_RET(ret, "vk_create_sampler", false);
+
+	VK_NAME_SAMPLER(vk, r->samplers.repeat, "render_resources sampler repeat");
+
+	ret = vk_create_sampler(                   //
+	    vk,                                    // vk_bundle
+	    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, // clamp_mode
+	    &r->samplers.clamp_to_edge);           // out_sampler
+	VK_CHK_WITH_RET(ret, "vk_create_sampler", false);
+
+	VK_NAME_SAMPLER(vk, r->samplers.clamp_to_edge, "render_resources sampler clamp_to_edge");
+
+	ret = vk_create_sampler_with_filter(       //
+	    vk,                                    // vk_bundle
+	    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, // clamp_mode
+	    VK_FILTER_NEAREST,                     // filter
+	    &r->samplers.nearest_clamp_to_edge);   // out_sampler
+	VK_CHK_WITH_RET(ret, "vk_create_sampler_with_filter", false);
+
+	VK_NAME_SAMPLER(vk, r->samplers.nearest_clamp_to_edge, "render_resources sampler nearest_clamp_to_edge");
+
+	ret = vk_create_sampler(                     //
+	    vk,                                      // vk_bundle
+	    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, // clamp_mode
+	    &r->samplers.clamp_to_border_black);     // out_sampler
+	VK_CHK_WITH_RET(ret, "vk_create_sampler", false);
+
+	VK_NAME_SAMPLER(vk, r->samplers.clamp_to_border_black, "render_resources sampler clamp_to_border_black");
+
+
+	/*
+	 * Command buffer pool, needs to go first.
+	 */
+
+	ret = vk_cmd_pool_init(vk, &r->distortion_pool, VK_COMMAND_POOL_CREATE_TRANSIENT_BIT);
+	VK_CHK_WITH_RET(ret, "vk_cmd_pool_init", false);
+
+	VK_NAME_COMMAND_POOL(vk, r->distortion_pool.pool, "render_resources distortion command pool");
+
+	VkCommandPoolCreateInfo command_pool_info = {
+	    .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+	    .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
+	    .queueFamilyIndex = vk->main_queue->family_index,
+	};
+
+	ret = vk->vkCreateCommandPool(vk->device, &command_pool_info, NULL, &r->cmd_pool);
+	VK_CHK_WITH_RET(ret, "vkCreateCommandPool", false);
+
+	VK_NAME_COMMAND_POOL(vk, r->cmd_pool, "render_resources command pool");
+
+#ifdef XRT_OS_OSX
+	if (debug_get_bool_option_log_apple_samples()) {
+		for (uint32_t i = 0; i < r->view_count; ++i) {
+			ret = render_buffer_init(                                                          //
+			    vk,                                                                            //
+			    &r->apple_source_debug.buffers[i],                                             //
+			    VK_BUFFER_USAGE_TRANSFER_DST_BIT,                                              //
+			    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |                                          //
+			        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, //
+			    8);                                                                            //
+			VK_CHK_WITH_RET(ret, "render_buffer_init", false);
+
+			ret = render_buffer_map(vk, &r->apple_source_debug.buffers[i]);
+			VK_CHK_WITH_RET(ret, "render_buffer_map", false);
+		}
+
+		ret = render_buffer_init(                                                          //
+		    vk,                                                                            //
+		    &r->apple_target_debug.buffer,                                                 //
+		    VK_BUFFER_USAGE_TRANSFER_DST_BIT,                                              //
+		    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |                                          //
+		        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, //
+		    12);                                                                           //
+		VK_CHK_WITH_RET(ret, "render_buffer_init", false);
+
+		ret = render_buffer_map(vk, &r->apple_target_debug.buffer);
+		VK_CHK_WITH_RET(ret, "render_buffer_map", false);
+	}
+#endif
+
+
+	/*
+	 * Mock, used as a default image empty image.
+	 */
+
+	{
+		VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+		VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+		VkExtent2D extent = {1, 1};
+
+		VkImageSubresourceRange subresource_range = {
+		    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+		    .baseMipLevel = 0,
+		    .levelCount = 1,
+		    .baseArrayLayer = 0,
+		    .layerCount = 1,
+		};
+
+		ret = vk_create_image_simple( //
+		    vk,                       // vk_bundle
+		    extent,                   // extent
+		    format,                   // format
+		    usage,                    // usage
+		    &r->mock.color.memory,    // out_mem
+		    &r->mock.color.image);    // out_image
+		VK_CHK_WITH_RET(ret, "vk_create_image_simple", false);
+
+		VK_NAME_DEVICE_MEMORY(vk, r->mock.color.memory, "render_resources mock color device memory");
+		VK_NAME_IMAGE(vk, r->mock.color.image, "render_resources mock color image");
+
+		ret = vk_create_view(           //
+		    vk,                         // vk_bundle
+		    r->mock.color.image,        // image
+		    VK_IMAGE_VIEW_TYPE_2D,      // type
+		    format,                     // format
+		    subresource_range,          // subresource_range
+		    &r->mock.color.image_view); // out_view
+		VK_CHK_WITH_RET(ret, "vk_create_view", false);
+
+		VK_NAME_IMAGE_VIEW(vk, r->mock.color.image_view, "render_resources mock color image view");
+
+
+		VkCommandBuffer cmd = VK_NULL_HANDLE;
+		ret = vk_cmd_create_and_begin_cmd_buffer_locked(vk, r->cmd_pool, 0, &cmd);
+		VK_CHK_WITH_RET(ret, "vk_cmd_create_and_begin_cmd_buffer_locked", false);
+
+		VK_NAME_COMMAND_BUFFER(vk, cmd, "render_resources mock command buffer");
+
+		ret = prepare_mock_image_locked( //
+		    vk,                          // vk_bundle
+		    cmd,                         // cmd
+		    r->mock.color.image);        // dst
+		VK_CHK_WITH_RET(ret, "prepare_mock_image_locked", false);
+
+		ret = vk_cmd_end_submit_wait_and_free_cmd_buffer_locked(vk, vk->main_queue, r->cmd_pool, cmd);
+		VK_CHK_WITH_RET(ret, "vk_cmd_end_submit_wait_and_free_cmd_buffer_locked", false);
+
+		// No need to wait, submit waits on the fence.
+	}
+
+
+	/*
+	 * Shared
+	 */
+
+#ifdef XRT_OS_OSX
+	ret = macos_pipeline_cache_create(r);
+#else
+	ret = vk_create_pipeline_cache(vk, &r->pipeline_cache);
+#endif
+	VK_CHK_WITH_RET(ret, "vk_create_pipeline_cache", false);
+
+	VK_NAME_PIPELINE_CACHE(vk, r->pipeline_cache, "render_resources pipeline cache");
+
+	VkCommandBufferAllocateInfo cmd_buffer_info = {
+	    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+	    .commandPool = r->cmd_pool,
+	    .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+	    .commandBufferCount = 1,
+	};
+
+	ret = vk->vkAllocateCommandBuffers( //
+	    vk->device,                     // device
+	    &cmd_buffer_info,               // pAllocateInfo
+	    &r->cmd);                       // pCommandBuffers
+	VK_CHK_WITH_RET(ret, "vkAllocateCommandBuffers", false);
+
+	VK_NAME_COMMAND_BUFFER(vk, r->cmd, "render_resources command buffer");
+
+
+	/*
+	 * Gfx.
+	 */
+
+	{
+		// Number of layer shader runs (views) times number of layers.
+		const uint32_t layer_shader_count = RENDER_MAX_LAYER_RUNS_COUNT(r) * RENDER_MAX_LAYERS;
+
+		// Two mesh distortion runs.
+		const uint32_t mesh_shader_count = RENDER_MAX_LAYER_RUNS_COUNT(r);
+
+		struct vk_descriptor_pool_info mesh_pool_info = {
+		    // The draw's UBO and its source's foveation map; the mesh also
+		    // samples a quad-view inset.
+		    .uniform_per_descriptor_count = 2,
+		    .sampler_per_descriptor_count = 2,
+		    .storage_image_per_descriptor_count = 0,
+		    .storage_buffer_per_descriptor_count = 0,
+		    .descriptor_count = layer_shader_count + mesh_shader_count,
+		    .freeable = false,
+		};
+
+		ret = vk_create_descriptor_pool(          //
+		    vk,                                   // vk_bundle
+		    &mesh_pool_info,                      // info
+		    &r->gfx.ubo_and_src_descriptor_pool); // out_descriptor_pool
+		VK_CHK_WITH_RET(ret, "vk_create_descriptor_pool", false);
+
+		VK_NAME_DESCRIPTOR_POOL(vk, r->gfx.ubo_and_src_descriptor_pool,
+		                        "render_resources ubo and src descriptor pool");
+
+		VkBufferUsageFlags usage_flags = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+		VkMemoryPropertyFlags memory_property_flags = //
+		    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |    //
+		    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;      //
+
+		uint32_t buffer_count = 0;
+
+		// One UBO per layer shader.
+		buffer_count += layer_shader_count;
+
+		// One UBO per mesh shader.
+		buffer_count += RENDER_MAX_LAYER_RUNS_COUNT(r);
+
+		// We currently use the aligmnent as max UBO size.
+		static_assert(sizeof(struct render_gfx_mesh_ubo_data) <= RENDER_ALWAYS_SAFE_UBO_ALIGNMENT, "MAX");
+
+		// Calculate size.
+		VkDeviceSize size = buffer_count * RENDER_ALWAYS_SAFE_UBO_ALIGNMENT;
+
+		// Foveation maps for the foveated draws, larger than one slot each.
+		const VkDeviceSize foveation_slot_size =
+		    (sizeof(struct render_gfx_foveation_ubo_data) + RENDER_ALWAYS_SAFE_UBO_ALIGNMENT - 1) /
+		    RENDER_ALWAYS_SAFE_UBO_ALIGNMENT * RENDER_ALWAYS_SAFE_UBO_ALIGNMENT;
+		size += RENDER_MAX_LAYER_RUNS_COUNT(r) * RENDER_GFX_MAX_FOVEATED_DRAWS_PER_VIEW * foveation_slot_size;
+
+		ret = render_buffer_init(  //
+		    vk,                    // vk_bundle
+		    &r->gfx.shared_ubo,    // buffer
+		    usage_flags,           // usage_flags
+		    memory_property_flags, // memory_property_flags
+		    size);                 // size
+		VK_CHK_WITH_RET(ret, "render_buffer_init", false);
+		VK_NAME_BUFFER(vk, r->gfx.shared_ubo.buffer, "render_resources gfx shared ubo");
+
+		ret = render_buffer_map( //
+		    vk,                  // vk_bundle
+		    &r->gfx.shared_ubo); // buffer
+		VK_CHK_WITH_RET(ret, "render_buffer_map", false);
+
+		// Bound for every draw whose source is not foveated.
+		struct render_gfx_foveation_ubo_data foveation_disabled = XRT_STRUCT_INIT;
+		ret = render_buffer_init(           //
+		    vk,                             // vk_bundle
+		    &r->gfx.foveation_disabled_ubo, // buffer
+		    usage_flags,                    // usage_flags
+		    memory_property_flags,          // memory_property_flags
+		    sizeof(foveation_disabled));    // size
+		VK_CHK_WITH_RET(ret, "render_buffer_init", false);
+
+		ret = render_buffer_write(          //
+		    vk,                             // vk_bundle
+		    &r->gfx.foveation_disabled_ubo, // buffer
+		    &foveation_disabled,            // data
+		    sizeof(foveation_disabled));    // size
+		VK_CHK_WITH_RET(ret, "render_buffer_write", false);
+		VK_NAME_BUFFER(vk, r->gfx.foveation_disabled_ubo.buffer, "render_resources gfx foveation disabled ubo");
+	}
+
+
+	/*
+	 * Gfx layer.
+	 */
+
+	ret = create_gfx_ubo_and_src_descriptor_set_layout( //
+	    vk,                                             // vk_bundle
+	    RENDER_BINDING_LAYER_SHARED_UBO,                // ubo_binding
+	    RENDER_BINDING_LAYER_SHARED_SRC,                // src_binding
+	    1,                                              // src_count
+	    RENDER_BINDING_LAYER_PROJECTION_FOVEATION,      // foveation_binding
+	    &r->gfx.layer.shared.descriptor_set_layout);    // out_descriptor_set_layout
+	VK_CHK_WITH_RET(ret, "create_gfx_ubo_and_src_descriptor_set_layout", false);
+
+	VK_NAME_DESCRIPTOR_SET_LAYOUT(vk, r->gfx.layer.shared.descriptor_set_layout,
+	                              "render_resources gfx layer shared descriptor set layout");
+
+	ret = vk_create_pipeline_layout(               //
+	    vk,                                        // vk_bundle
+	    r->gfx.layer.shared.descriptor_set_layout, // descriptor_set_layout
+	    &r->gfx.layer.shared.pipeline_layout);     // out_pipeline_layout
+	VK_CHK_WITH_RET(ret, "vk_create_pipeline_layout", false);
+
+	VK_NAME_PIPELINE_LAYOUT(vk, r->gfx.layer.shared.pipeline_layout,
+	                        "render_resources gfx layer shared pipeline layout");
+
+
+	/*
+	 * Mesh static.
+	 */
+
+	ret = create_gfx_ubo_and_src_descriptor_set_layout( //
+	    vk,                                             // vk_bundle
+	    r->mesh.ubo_binding,                            // ubo_binding
+	    r->mesh.src_binding,                            // src_binding
+	    2,                                              // src_count: source, quad-view inset
+	    r->mesh.foveation_binding,                      // foveation_binding
+	    &r->mesh.descriptor_set_layout);                // out_mesh_descriptor_set_layout
+	VK_CHK_WITH_RET(ret, "create_gfx_ubo_and_src_descriptor_set_layout", false);
+
+	VK_NAME_DESCRIPTOR_SET_LAYOUT(vk, r->mesh.descriptor_set_layout, "render_resources mesh descriptor set layout");
+
+	ret = vk_create_pipeline_layout(   //
+	    vk,                            // vk_bundle
+	    r->mesh.descriptor_set_layout, // descriptor_set_layout
+	    &r->mesh.pipeline_layout);     // out_pipeline_layout
+	VK_CHK_WITH_RET(ret, "vk_create_pipeline_layout", false);
+
+	VK_NAME_PIPELINE_LAYOUT(vk, r->mesh.pipeline_layout, "render_resources mesh pipeline layout");
+
+	bret = init_mesh_vertex_buffers(     //
+	    vk,                              //
+	    &r->mesh.vbo,                    //
+	    &r->mesh.ibo,                    //
+	    r->mesh.vertex_count,            //
+	    r->mesh.stride,                  //
+	    parts->distortion.mesh.vertices, //
+	    r->mesh.index_count_total,       //
+	    parts->distortion.mesh.indices); //
+	if (!bret) {
+		return false;
+	}
+
+	bret = init_mesh_ubo_buffers(     //
+	    vk,                           //
+	    r->mesh.ubos, r->view_count); //
+	if (!bret) {
+		return false;
+	}
+
+
+	/*
+	 * Compute static resources & pipelines are initialized lazily on first
+	 * render_compute_init() (or eagerly via render_resources_ensure_compute()
+	 * when the compositor runs in compute mode) so graphics-only sessions do
+	 * not pay compute pipeline compilation or UBO allocation overhead.
+	 */
 
 
 	/*
@@ -1232,6 +1407,7 @@ render_resources_fini(struct render_resources *r)
 
 	D(DescriptorSetLayout, r->mesh.descriptor_set_layout);
 	D(PipelineLayout, r->mesh.pipeline_layout);
+	render_resources_save_pipeline_cache(r);
 	D(PipelineCache, r->pipeline_cache);
 	D(QueryPool, r->query_pool);
 	render_buffer_fini(vk, &r->mesh.vbo);
@@ -1269,6 +1445,7 @@ render_resources_fini(struct render_resources *r)
 		render_buffer_fini(vk, &r->compute.layer.foveation_ubos[i]);
 	}
 	render_buffer_fini(vk, &r->compute.distortion.ubo);
+	r->compute.initialized = false;
 
 	vk_cmd_pool_destroy(vk, &r->distortion_pool);
 	D(CommandPool, r->cmd_pool);

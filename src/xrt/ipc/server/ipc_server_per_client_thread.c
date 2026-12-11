@@ -283,6 +283,8 @@ static void
 client_loop(volatile struct ipc_client_state *ics)
 {
 	U_TRACE_SET_THREAD_NAME("IPC Client");
+	os_thread_name_self("IPC Client");
+	os_thread_set_qos_user_interactive_self();
 	// Call the client connected callback.
 	ics->server->callbacks->client_connected( //
 	    ics->server,                          //
@@ -418,6 +420,8 @@ static void
 client_loop(volatile struct ipc_client_state *ics)
 {
 	U_TRACE_SET_THREAD_NAME("IPC Client");
+	os_thread_name_self("IPC Client");
+	os_thread_set_qos_user_interactive_self();
 	// Call the client connected callback.
 	ics->server->callbacks->client_connected( //
 	    ics->server,                          //

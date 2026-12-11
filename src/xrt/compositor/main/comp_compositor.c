@@ -1461,6 +1461,11 @@ compositor_init_render_resources(struct comp_compositor *c)
 		return false;
 	}
 
+	if (c->settings.use_compute && !render_resources_ensure_compute(&c->nr)) {
+		render_resources_fini(&c->nr);
+		return false;
+	}
+
 	return true;
 }
 

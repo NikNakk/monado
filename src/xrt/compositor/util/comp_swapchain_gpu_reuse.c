@@ -1441,8 +1441,12 @@ comp_swapchain_gpu_reuse_submit_info_builder_prepare(struct vk_submit_info_build
 }
 
 VkResult
-comp_swapchain_gpu_reuse_vk_cmd_submit_locked(
-    struct vk_bundle *vk, struct vk_bundle_queue *queue, uint32_t count, const VkSubmitInfo *infos, VkFence fence)
+comp_swapchain_gpu_reuse_vk_cmd_submit_locked(struct vk_bundle *vk,
+                                              struct vk_bundle_queue *queue,
+                                              uint32_t count,
+                                              const VkSubmitInfo *infos,
+                                              VkFence fence,
+                                              struct vk_cmd_submit_timing *timing)
 {
 	if (vk == NULL || queue == NULL || infos == NULL) {
 		return VK_ERROR_INITIALIZATION_FAILED;
@@ -1456,10 +1460,10 @@ comp_swapchain_gpu_reuse_vk_cmd_submit_locked(
 	}
 
 	if (!g_renderer.submit_active || count != 1 || infos != g_renderer.expected_submit_info) {
-		return vk_cmd_submit_locked(vk, queue, count, infos, fence);
+		return vk_cmd_submit_locked_timed(vk, queue, count, infos, fence, timing);
 	}
 
-	VkResult ret = vk_cmd_submit_locked(vk, queue, count, infos, fence);
+	VkResult ret = vk_cmd_submit_locked_timed(vk, queue, count, infos, fence, timing);
 	if (ret == VK_SUCCESS) {
 		g_renderer.submit.context->last_submitted_value = g_renderer.submit.value;
 	} else {

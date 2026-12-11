@@ -550,6 +550,7 @@ run_func(void *ptr)
 
 	U_TRACE_SET_THREAD_NAME("Multi Client Module: Waiter");
 	os_thread_name_self("Multi Client Module: Waiter");
+	os_thread_set_qos_user_interactive_self();
 
 	os_thread_helper_lock(&mc->wait_thread.oth);
 

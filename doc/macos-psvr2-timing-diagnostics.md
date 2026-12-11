@@ -6,6 +6,69 @@ SPDX-License-Identifier: BSL-1.0
 
 # macOS PS VR2 timing diagnostics
 
+## Half-rate MoltenVK graphics WSI — 11 December 2026
+
+On the user's moving-head runs, the 26 November revision `f9920e9c6` used
+graphics WSI, FIFO, two swapchain images and MoltenVK 1.4.2. At 120 Hz its
+60.3 presents/s and 11.73 ms median queue-submit time reproduced the
+roughly 60 presents/s plateau on `5ebf8e3bd`. At 90 Hz it averaged 47.3
+presents/s, with 1,406 of 1,564 intervals spanning two refreshes. In the
+half-rate portions, queue submit rose to 14.61 ms while compositor GPU
+rendering was about 2.1 ms at both rates. Graphics ATW sampled fresh head
+poses throughout. These rates use MoltenVK presentation feedback.
+
+An earlier launch pointed `VK_DRIVER_FILES` to the nonexistent Homebrew
+`share/vulkan/icd.d` manifest and failed Vulkan initialization. Two later
+launches with MoltenVK active still delivered 60.4 and 60.3 presents/s at
+120 Hz, with 11.66 and 11.70 ms median queue-submit time.
+
+When the timing trace is enabled, `renderer_stage.csv` now brackets the
+Vulkan queue mutex and driver call separately as `queue_submit_lock` and
+`queue_submit_driver`. The existing `queue_submit` row still measures
+the wrapper. These timestamps leave queue synchronization and submission
+ordering intact.
+
+The isolated capture pair under `build/review/psvr2-mvk-submit-ab` uses the
+same instrumented binaries, headset mode, renderer and ICD. It compares
+`MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS=1` with `=0`, with MoltenVK activity
+statistics emitted at device teardown. Compare the reported present rate and
+the fence and presentation stages as well as the submit rows. A shorter
+caller duration alone can result from moving the wait to another thread.
+Both variants passed 60-frame offscreen checks with joined lock and driver
+intervals and a MoltenVK activity summary. On the headset, the synchronous
+run (PID 6971) delivered 60.46 presents/s. Median queue-lock wait was
+0.042 µs and median time inside `vkQueueSubmit` was 11.76 ms. MoltenVK
+averaged 11.18 ms to retrieve a CAMetalDrawable and 11.40 ms to encode
+the Vulkan command buffer. Metal command-buffer allocation averaged 0.014 ms.
+These measurements identify drawable retrieval during synchronous encoding
+as the dominant cost.
+
+The asynchronous arm lost the Vulkan device after Metal command-buffer
+timeouts on both headset attempts. It is unsuitable as a workaround on
+this configuration. The next isolated arm keeps synchronous submission and
+sets `XRT_COMPOSITOR_PREFERRED_IMAGE_COUNT=3`. The WSI surface reports
+support for up to three images, and the baseline logged two effective
+drawables. Check the effective count, presentation cadence and pose target
+timing together. The macOS WSI source now defaults to three, matching the
+earlier benchmark runner, and retains the existing override.
+
+The user confirmed the shimmer was resolved with the rebuilt 26 November
+development service (PID 7424, traces in `/private/tmp`). Its service log
+confirmed 120 Hz MoltenVK WSI, three swapchain images and three drawables.
+Median driver submission fell from 11.76 ms to 3.48 ms. MoltenVK reported
+117.80 presents/s across the run. Of 1,298 presentation intervals, 1,290
+spanned one refresh, seven spanned two and one spanned seventeen. The
+median interval was 8.342 ms. The rebuilt `macos-upstream-clean` revision
+`5ebf8e3bd` confirmed three swapchain images and three drawables in both a
+120-frame desktop run and a headset run, with the image-count override
+unset. The user confirmed smooth head movement on the headset. In that
+headset run (PID 9710), MoltenVK reported 119.48 presents/s over the active
+projection span. Of 1,796 intervals, 1,790 spanned one 8.342 ms refresh
+and six spanned two. During turns faster than 30°/s, 638 of 639 intervals
+spanned one refresh. Median driver submission was 3.48 ms, and MoltenVK
+reported 3.05 ms mean drawable retrieval. Including startup reduced the
+full-capture average to 118.56 presents/s.
+
 ## Native presentation feedback — 20 November 2026
 
 Implemented after the Halliday comparison, based on `0a78d70db` plus the working
