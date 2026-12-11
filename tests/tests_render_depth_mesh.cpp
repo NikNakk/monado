@@ -230,13 +230,43 @@ TEST_CASE("Depth mesh reprojection lazy activation and opposite-eye disocclusion
 	CHECK(rgb[2] > 0.7f);
 	CHECK(rgb[0] < 0.3f);
 
-	// 3. Second reused call (cached mesh) must also succeed cleanly.
+	// 3. Large +30 cm rightward translation (far beyond the 6.4 cm opposite-eye baseline):
+	//    the red foreground card shifts way left to u in [0.241, 0.491] -> x in [31, 63].
+	//    The huge disocclusion at x = 75 (where the red card used to sit in BOTH eyes!)
+	//    must be filled with BLUE background by the farthest-depth mip pyramid, never red!
+	in.eyes[0].target_pose.position.x = eye_x[0] + 0.30f;
+	in.eyes[1].target_pose.position.x = eye_x[1] + 0.30f;
 	{
 		auto cmd = f.begin();
 		bool ran = render_depth_mesh_run(&r, cmd, &in, out_views);
 		REQUIRE(ran);
+		VkImageMemoryBarrier b{};
+		b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+		b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+		b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+		b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b.image = out_img;
+		b.subresourceRange = color_range;
+		vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+		                        nullptr, 0, nullptr, 1, &b);
+		VkBufferImageCopy copy{};
+		copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+		copy.imageExtent = {W, H, 1};
+		vk.vkCmdCopyImageToBuffer(cmd, out_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, 1, &copy);
 		f.finish(cmd);
 	}
+	unpack_pixel(bytes, out_fmt, size_t(64) * W + 47, rgb);
+	INFO("Large-shift foreground center rgb=(" << rgb[0] << "," << rgb[1] << "," << rgb[2] << ")");
+	CHECK(rgb[0] > 0.7f);
+	CHECK(rgb[2] < 0.3f);
+
+	unpack_pixel(bytes, out_fmt, size_t(64) * W + 75, rgb);
+	INFO("Large-shift disocclusion (was foreground in both eyes) rgb=(" << rgb[0] << "," << rgb[1] << "," << rgb[2]
+	                                                                   << ")");
+	CHECK(rgb[2] > 0.7f);
+	CHECK(rgb[0] < 0.3f);
 
 	vk.vkUnmapMemory(vk.device, rb.memory);
 	render_buffer_fini(&vk, &rb);

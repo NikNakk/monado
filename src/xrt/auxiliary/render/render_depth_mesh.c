@@ -19,6 +19,7 @@
 #include <string.h>
 
 #define DEPTH_MESH_MERGE_LEVELS 5
+#define DEPTH_MESH_FILL_LEVELS 6
 
 DEBUG_GET_ONCE_BOOL_OPTION(depth_mesh, "XRT_COMPOSITOR_DEPTH_MESH", false)
 DEBUG_GET_ONCE_NUM_OPTION(depth_mesh_decimation, "XRT_COMPOSITOR_DEPTH_MESH_DECIMATION", 2)
@@ -97,13 +98,29 @@ struct render_depth_mesh
 	VkRenderPass render_pass;
 	VkPipeline primary_pipe;
 	VkPipeline opposite_pipe;
-	VkPipeline rotation_pipe;
+
+	VkDescriptorSetLayout fill_down_dsl;
+	VkPipelineLayout fill_down_pl;
+	VkPipeline fill_down_pipe;
+
+	VkDescriptorSetLayout fill_up_dsl;
+	VkPipelineLayout fill_up_pl;
+	VkRenderPass fill_render_pass;
+	VkPipeline fill_up_pipe;
+
+	VkSampler nearest_sampler;
 
 	VkExtent2D target_extent;
 	struct dm_image out_color[2];
 	struct dm_image depth_stencil;
+	VkImageView depth_only_view;
+	struct dm_image fill_pyr[DEPTH_MESH_FILL_LEVELS];
 	VkFramebuffer framebuffers[2];
+	VkFramebuffer fill_framebuffers[2];
 	VkDescriptorSet warp_sets[2][2]; // [target_eye][0=primary, 1=opposite]
+	VkDescriptorSet fill_down_l0_sets[2];
+	VkDescriptorSet fill_down_next_sets[DEPTH_MESH_FILL_LEVELS - 1];
+	VkDescriptorSet fill_up_set;
 
 	struct dm_eye_mesh eyes[2];
 
@@ -142,6 +159,13 @@ struct dm_warp_push
 	float target_fov[4];
 	float color_rect[4];
 	float grid[4];
+};
+
+struct dm_fill_down_push
+{
+	int32_t src_size[2];
+	int32_t dst_size[2];
+	int32_t level;
 };
 
 static void
@@ -203,8 +227,13 @@ dm_targets_fini(struct vk_bundle *vk, struct render_depth_mesh *dm)
 {
 	for (uint32_t i = 0; i < 2; ++i) {
 		D(Framebuffer, dm->framebuffers[i]);
+		D(Framebuffer, dm->fill_framebuffers[i]);
 		dm_image_fini(vk, &dm->out_color[i]);
 	}
+	for (uint32_t l = 0; l < DEPTH_MESH_FILL_LEVELS; ++l) {
+		dm_image_fini(vk, &dm->fill_pyr[l]);
+	}
+	D(ImageView, dm->depth_only_view);
 	dm_image_fini(vk, &dm->depth_stencil);
 	dm->target_extent.width = 0;
 	dm->target_extent.height = 0;
@@ -235,11 +264,20 @@ dm_destroy(struct vk_bundle *vk, struct render_depth_mesh *dm)
 
 	D(Pipeline, dm->primary_pipe);
 	D(Pipeline, dm->opposite_pipe);
-	D(Pipeline, dm->rotation_pipe);
 	D(RenderPass, dm->render_pass);
 	D(PipelineLayout, dm->warp_pl);
 	D(DescriptorSetLayout, dm->warp_dsl);
 
+	D(Pipeline, dm->fill_down_pipe);
+	D(PipelineLayout, dm->fill_down_pl);
+	D(DescriptorSetLayout, dm->fill_down_dsl);
+
+	D(Pipeline, dm->fill_up_pipe);
+	D(RenderPass, dm->fill_render_pass);
+	D(PipelineLayout, dm->fill_up_pl);
+	D(DescriptorSetLayout, dm->fill_up_dsl);
+
+	D(Sampler, dm->nearest_sampler);
 	D(DescriptorPool, dm->pool);
 	free(dm);
 }
@@ -427,20 +465,24 @@ dm_init_pipelines(struct render_resources *r, struct render_depth_mesh *dm)
 		return VK_ERROR_FEATURE_NOT_PRESENT;
 	}
 
-	// Descriptor pool: 2 ingest + 10 merge + 2 emit + 4 warp = 18 sets.
+	// Descriptor pool: 2 ingest + 10 merge + 2 emit + 4 warp + 7 fill_down + 1 fill_up = 26 sets.
 	VkDescriptorPoolSize pool_sizes[3] = {
-	    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16},
-	    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 128},
+	    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 48},
+	    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 144},
 	    {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16},
 	};
 	VkDescriptorPoolCreateInfo pool_ci = {
 	    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-	    .maxSets = 24,
+	    .maxSets = 32,
 	    .poolSizeCount = 3,
 	    .pPoolSizes = pool_sizes,
 	};
 	ret = vk->vkCreateDescriptorPool(vk->device, &pool_ci, NULL, &dm->pool);
 	VK_CHK_AND_RET(ret, "vkCreateDescriptorPool");
+
+	ret = vk_create_sampler_with_filter(vk, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_FILTER_NEAREST,
+	                                    &dm->nearest_sampler);
+	VK_CHK_AND_RET(ret, "vk_create_sampler_with_filter(depth_mesh)");
 
 	// 1. Ingest pipeline
 	VkDescriptorSetLayoutBinding ingest_b[4] = {
@@ -549,11 +591,11 @@ dm_init_pipelines(struct render_resources *r, struct render_depth_mesh *dm)
 	        .format = dm->depth_stencil_format,
 	        .samples = VK_SAMPLE_COUNT_1_BIT,
 	        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-	        .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+	        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
 	        .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-	        .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+	        .stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE,
 	        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-	        .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+	        .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
 	    },
 	};
 	VkAttachmentReference color_ref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
@@ -578,9 +620,9 @@ dm_init_pipelines(struct render_resources *r, struct render_depth_mesh *dm)
 	    {
 	        .srcSubpass = 0,
 	        .dstSubpass = VK_SUBPASS_EXTERNAL,
-	        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-	        .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-	        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+	        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+	        .dstStageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+	        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
 	        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
 	    },
 	};
@@ -604,9 +646,103 @@ dm_init_pipelines(struct render_resources *r, struct render_depth_mesh *dm)
 	                           r->shaders->depth_mesh_warp_vert, r->shaders->depth_mesh_warp_frag,
 	                           DM_STENCIL_OPPOSITE, &dm->opposite_pipe);
 	VK_CHK_AND_RET(ret, "create_warp_pipeline(opposite)");
-	ret = create_warp_pipeline(vk, r->pipeline_cache, dm->render_pass, dm->warp_pl, r->shaders->fullscreen_vert,
-	                           r->shaders->depth_mesh_rotation_frag, DM_STENCIL_ROTATION, &dm->rotation_pipe);
-	VK_CHK_AND_RET(ret, "create_warp_pipeline(rotation)");
+
+	// 5. Farthest-depth mip pyramid downsample pipeline (compute).
+	VkDescriptorSetLayoutBinding fd_b[3] = {
+	    {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	    {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	    {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	};
+	dsl_ci.bindingCount = 3;
+	dsl_ci.pBindings = fd_b;
+	ret = vk->vkCreateDescriptorSetLayout(vk->device, &dsl_ci, NULL, &dm->fill_down_dsl);
+	VK_CHK_AND_RET(ret, "vkCreateDescriptorSetLayout(fill_down)");
+
+	VkPushConstantRange fd_pc = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(struct dm_fill_down_push)};
+	pl_ci.pSetLayouts = &dm->fill_down_dsl;
+	pl_ci.pushConstantRangeCount = 1;
+	pl_ci.pPushConstantRanges = &fd_pc;
+	ret = vk->vkCreatePipelineLayout(vk->device, &pl_ci, NULL, &dm->fill_down_pl);
+	VK_CHK_AND_RET(ret, "vkCreatePipelineLayout(fill_down)");
+	ret = create_compute_pipeline(vk, r->pipeline_cache, r->shaders->depth_mesh_fill_down_comp, dm->fill_down_pl,
+	                              &dm->fill_down_pipe);
+	VK_CHK_AND_RET(ret, "create_compute_pipeline(fill_down)");
+
+	// 6. Stencil-masked O(1) background fill-up render pass & pipeline.
+	VkDescriptorSetLayoutBinding fu_b[DEPTH_MESH_FILL_LEVELS];
+	for (uint32_t l = 0; l < DEPTH_MESH_FILL_LEVELS; ++l) {
+		fu_b[l] = (VkDescriptorSetLayoutBinding){
+		    l, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
+	}
+	dsl_ci.bindingCount = DEPTH_MESH_FILL_LEVELS;
+	dsl_ci.pBindings = fu_b;
+	ret = vk->vkCreateDescriptorSetLayout(vk->device, &dsl_ci, NULL, &dm->fill_up_dsl);
+	VK_CHK_AND_RET(ret, "vkCreateDescriptorSetLayout(fill_up)");
+
+	pl_ci.pSetLayouts = &dm->fill_up_dsl;
+	pl_ci.pushConstantRangeCount = 0;
+	pl_ci.pPushConstantRanges = NULL;
+	ret = vk->vkCreatePipelineLayout(vk->device, &pl_ci, NULL, &dm->fill_up_pl);
+	VK_CHK_AND_RET(ret, "vkCreatePipelineLayout(fill_up)");
+
+	VkAttachmentDescription fill_atts[2] = {
+	    {
+	        .format = dm->color_format,
+	        .samples = VK_SAMPLE_COUNT_1_BIT,
+	        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+	        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+	        .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+	        .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+	        .initialLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+	        .finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+	    },
+	    {
+	        .format = dm->depth_stencil_format,
+	        .samples = VK_SAMPLE_COUNT_1_BIT,
+	        .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+	        .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+	        .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+	        .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+	        .initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+	        .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+	    },
+	};
+	VkSubpassDependency fill_deps[2] = {
+	    {
+	        .srcSubpass = VK_SUBPASS_EXTERNAL,
+	        .dstSubpass = 0,
+	        .srcStageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+	        .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+	                        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+	        .srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+	        .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+	                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
+	    },
+	    {
+	        .srcSubpass = 0,
+	        .dstSubpass = VK_SUBPASS_EXTERNAL,
+	        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+	        .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+	        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+	        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+	    },
+	};
+	VkRenderPassCreateInfo fill_rp_ci = {
+	    .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+	    .attachmentCount = 2,
+	    .pAttachments = fill_atts,
+	    .subpassCount = 1,
+	    .pSubpasses = &subpass,
+	    .dependencyCount = 2,
+	    .pDependencies = fill_deps,
+	};
+	ret = vk->vkCreateRenderPass(vk->device, &fill_rp_ci, NULL, &dm->fill_render_pass);
+	VK_CHK_AND_RET(ret, "vkCreateRenderPass(depth_mesh_fill)");
+
+	ret = create_warp_pipeline(vk, r->pipeline_cache, dm->fill_render_pass, dm->fill_up_pl,
+	                           r->shaders->fullscreen_vert, r->shaders->depth_mesh_fill_up_frag,
+	                           DM_STENCIL_ROTATION, &dm->fill_up_pipe);
+	VK_CHK_AND_RET(ret, "create_warp_pipeline(fill_up)");
 
 	// Allocate all descriptor sets once.
 	VkDescriptorSetAllocateInfo ai = {
@@ -631,13 +767,27 @@ dm_init_pipelines(struct render_resources *r, struct render_depth_mesh *dm)
 			ret = vk->vkAllocateDescriptorSets(vk->device, &ai, &dm->warp_sets[eye][s]);
 			VK_CHK_AND_RET(ret, "vkAllocateDescriptorSets(warp)");
 		}
+		ai.pSetLayouts = &dm->fill_down_dsl;
+		ret = vk->vkAllocateDescriptorSets(vk->device, &ai, &dm->fill_down_l0_sets[eye]);
+		VK_CHK_AND_RET(ret, "vkAllocateDescriptorSets(fill_down_l0)");
 	}
+	ai.pSetLayouts = &dm->fill_down_dsl;
+	for (uint32_t l = 0; l < DEPTH_MESH_FILL_LEVELS - 1; ++l) {
+		ret = vk->vkAllocateDescriptorSets(vk->device, &ai, &dm->fill_down_next_sets[l]);
+		VK_CHK_AND_RET(ret, "vkAllocateDescriptorSets(fill_down_next)");
+	}
+	ai.pSetLayouts = &dm->fill_up_dsl;
+	ret = vk->vkAllocateDescriptorSets(vk->device, &ai, &dm->fill_up_set);
+	VK_CHK_AND_RET(ret, "vkAllocateDescriptorSets(fill_up)");
 
 	return VK_SUCCESS;
 }
 
+static void
+cmd_transition_general(struct vk_bundle *vk, VkCommandBuffer cmd, VkImage image);
+
 static VkResult
-dm_ensure_targets(struct vk_bundle *vk, struct render_depth_mesh *dm, VkExtent2D extent)
+dm_ensure_targets(struct vk_bundle *vk, VkCommandBuffer cmd, struct render_depth_mesh *dm, VkExtent2D extent)
 {
 	if (dm->target_extent.width == extent.width && dm->target_extent.height == extent.height) {
 		return VK_SUCCESS;
@@ -645,9 +795,24 @@ dm_ensure_targets(struct vk_bundle *vk, struct render_depth_mesh *dm, VkExtent2D
 	dm_targets_fini(vk, dm);
 
 	VkResult ret = dm_image_init(vk, &dm->depth_stencil, extent, dm->depth_stencil_format,
-	                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT,
+	                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
 	                             VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
 	VK_CHK_AND_RET(ret, "dm_image_init(depth_stencil)");
+
+	VkImageSubresourceRange depth_range = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+	ret = vk_create_view(vk, dm->depth_stencil.image, VK_IMAGE_VIEW_TYPE_2D, dm->depth_stencil_format, depth_range,
+	                     &dm->depth_only_view);
+	VK_CHK_AND_RET(ret, "vk_create_view(depth_only)");
+
+	for (uint32_t l = 0; l < DEPTH_MESH_FILL_LEVELS; ++l) {
+		uint32_t pw = extent.width >> (l + 1);
+		uint32_t ph = extent.height >> (l + 1);
+		VkExtent2D pext = {pw > 0 ? pw : 1, ph > 0 ? ph : 1};
+		ret = dm_image_init(vk, &dm->fill_pyr[l], pext, VK_FORMAT_R16G16B16A16_SFLOAT,
+		                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+		VK_CHK_AND_RET(ret, "dm_image_init(fill_pyr)");
+		cmd_transition_general(vk, cmd, dm->fill_pyr[l].image);
+	}
 
 	for (uint32_t i = 0; i < 2; ++i) {
 		ret = dm_image_init(vk, &dm->out_color[i], extent, dm->color_format,
@@ -668,7 +833,63 @@ dm_ensure_targets(struct vk_bundle *vk, struct render_depth_mesh *dm, VkExtent2D
 		};
 		ret = vk->vkCreateFramebuffer(vk->device, &fb_ci, NULL, &dm->framebuffers[i]);
 		VK_CHK_AND_RET(ret, "vkCreateFramebuffer(depth_mesh)");
+
+		fb_ci.renderPass = dm->fill_render_pass;
+		ret = vk->vkCreateFramebuffer(vk->device, &fb_ci, NULL, &dm->fill_framebuffers[i]);
+		VK_CHK_AND_RET(ret, "vkCreateFramebuffer(depth_mesh_fill)");
+
+		// Bind level-0 fill downsample set for eye i: (out_color[i], depth_only_view) -> fill_pyr[0].
+		VkDescriptorImageInfo c_info = {dm->nearest_sampler, dm->out_color[i].view,
+		                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+		VkDescriptorImageInfo d_info = {dm->nearest_sampler, dm->depth_only_view,
+		                                VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+		VkDescriptorImageInfo p0_info = {VK_NULL_HANDLE, dm->fill_pyr[0].view, VK_IMAGE_LAYOUT_GENERAL};
+		VkWriteDescriptorSet fw[3] = {
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, dm->fill_down_l0_sets[i], 0, 0, 1,
+		     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &c_info, NULL, NULL},
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, dm->fill_down_l0_sets[i], 1, 0, 1,
+		     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &d_info, NULL, NULL},
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, dm->fill_down_l0_sets[i], 2, 0, 1,
+		     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &p0_info, NULL, NULL},
+		};
+		vk->vkUpdateDescriptorSets(vk->device, 3, fw, 0, NULL);
 	}
+
+	// Bind levels 1..5 fill downsample sets.
+	VkDescriptorImageInfo d_info = {dm->nearest_sampler, dm->depth_only_view,
+	                                VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+	for (uint32_t l = 1; l < DEPTH_MESH_FILL_LEVELS; ++l) {
+		VkDescriptorImageInfo src_info = {dm->nearest_sampler, dm->fill_pyr[l - 1].view,
+		                                  VK_IMAGE_LAYOUT_GENERAL};
+		VkDescriptorImageInfo dst_info = {VK_NULL_HANDLE, dm->fill_pyr[l].view, VK_IMAGE_LAYOUT_GENERAL};
+		VkWriteDescriptorSet fw[3] = {
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, dm->fill_down_next_sets[l - 1], 0, 0, 1,
+		     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &src_info, NULL, NULL},
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, dm->fill_down_next_sets[l - 1], 1, 0, 1,
+		     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &d_info, NULL, NULL},
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, dm->fill_down_next_sets[l - 1], 2, 0, 1,
+		     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dst_info, NULL, NULL},
+		};
+		vk->vkUpdateDescriptorSets(vk->device, 3, fw, 0, NULL);
+	}
+
+	// Bind fill-up set (all 6 pyramid levels).
+	VkDescriptorImageInfo pyr_infos[DEPTH_MESH_FILL_LEVELS];
+	VkWriteDescriptorSet uw[DEPTH_MESH_FILL_LEVELS];
+	for (uint32_t l = 0; l < DEPTH_MESH_FILL_LEVELS; ++l) {
+		pyr_infos[l] = (VkDescriptorImageInfo){dm->nearest_sampler, dm->fill_pyr[l].view,
+		                                       VK_IMAGE_LAYOUT_GENERAL};
+		uw[l] = (VkWriteDescriptorSet){
+		    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		    .dstSet = dm->fill_up_set,
+		    .dstBinding = l,
+		    .descriptorCount = 1,
+		    .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+		    .pImageInfo = &pyr_infos[l],
+		};
+	}
+	vk->vkUpdateDescriptorSets(vk->device, DEPTH_MESH_FILL_LEVELS, uw, 0, NULL);
+
 	dm->target_extent = extent;
 	return VK_SUCCESS;
 }
@@ -989,7 +1210,7 @@ render_depth_mesh_run(struct render_resources *r,
 
 	struct vk_bundle *vk = r->vk;
 	VkExtent2D target_ext = in->eyes[0].target_extent;
-	if (dm_ensure_targets(vk, dm, target_ext) != VK_SUCCESS) {
+	if (dm_ensure_targets(vk, cmd, dm, target_ext) != VK_SUCCESS) {
 		dm->failed = true;
 		return false;
 	}
@@ -1209,17 +1430,49 @@ render_depth_mesh_run(struct render_resources *r,
 			dm->cmd_draw_indirect(cmd, dm->eyes[opp].draw_args.buffer, 0, 1, sizeof(VkDrawIndirectCommand));
 		}
 
-		// Draw 3: Rotation-only fallback into remaining holes (stencil bits 0..1 == 0).
-		wp.grid[0] = (float)target_ext.width;
-		wp.grid[1] = (float)target_ext.height;
-		vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dm->rotation_pipe);
-		vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dm->warp_pl, 0, 1,
-		                            &dm->warp_sets[eye][0], 0, NULL);
-		vk->vkCmdPushConstants(cmd, dm->warp_pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
-		                       sizeof(wp), &wp);
-		vk->vkCmdDraw(cmd, 3, 1, 0, 0);
-
 		vk->vkCmdEndRenderPass(cmd);
+
+		// Stage 2b: O(1) 6-level farthest-depth mip pyramid (keeps only farthest background).
+		vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dm->fill_down_pipe);
+		VkExtent2D prev_ext = target_ext;
+		for (uint32_t l = 0; l < DEPTH_MESH_FILL_LEVELS; ++l) {
+			if (l > 0) {
+				cmd_mem_barrier(vk, cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+				                VK_ACCESS_SHADER_READ_BIT);
+			}
+			VkExtent2D dst_ext = dm->fill_pyr[l].extent;
+			struct dm_fill_down_push fdp = {
+			    .src_size = {(int32_t)prev_ext.width, (int32_t)prev_ext.height},
+			    .dst_size = {(int32_t)dst_ext.width, (int32_t)dst_ext.height},
+			    .level = (int32_t)l,
+			};
+			VkDescriptorSet ds = (l == 0) ? dm->fill_down_l0_sets[eye] : dm->fill_down_next_sets[l - 1];
+			vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dm->fill_down_pl, 0, 1, &ds, 0,
+			                            NULL);
+			vk->vkCmdPushConstants(cmd, dm->fill_down_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fdp), &fdp);
+			vk->vkCmdDispatch(cmd, (dst_ext.width + 15) / 16, (dst_ext.height + 15) / 16, 1);
+			prev_ext = dst_ext;
+		}
+
+		// Stage 2c: Stencil-masked O(1) background fill-up (runs ONLY where stencil & 0x03 == 0).
+		VkRenderPassBeginInfo fill_rp_bi = {
+		    .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+		    .renderPass = dm->fill_render_pass,
+		    .framebuffer = dm->fill_framebuffers[eye],
+		    .renderArea = scissor,
+		    .clearValueCount = 0,
+		    .pClearValues = NULL,
+		};
+		vk->vkCmdBeginRenderPass(cmd, &fill_rp_bi, VK_SUBPASS_CONTENTS_INLINE);
+		vk->vkCmdSetViewport(cmd, 0, 1, &vp);
+		vk->vkCmdSetScissor(cmd, 0, 1, &scissor);
+		vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dm->fill_up_pipe);
+		vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dm->fill_up_pl, 0, 1,
+		                            &dm->fill_up_set, 0, NULL);
+		vk->vkCmdDraw(cmd, 3, 1, 0, 0);
+		vk->vkCmdEndRenderPass(cmd);
+
 		out_views[eye] = dm->out_color[eye].view;
 	}
 

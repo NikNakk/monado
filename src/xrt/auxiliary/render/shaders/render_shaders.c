@@ -50,6 +50,8 @@
 #include "depth_mesh_warp.vert.h"
 #include "depth_mesh_warp.frag.h"
 #include "depth_mesh_rotation.frag.h"
+#include "depth_mesh_fill_down.comp.h"
+#include "depth_mesh_fill_up.frag.h"
 
 #if defined(__GNUC__)
 #pragma GCC diagnostic pop
@@ -142,6 +144,8 @@ render_shaders_load(struct render_shaders *s, struct vk_bundle *vk)
 	LOAD(depth_mesh_warp_vert);
 	LOAD(depth_mesh_warp_frag);
 	LOAD(depth_mesh_rotation_frag);
+	LOAD(depth_mesh_fill_down_comp);
+	LOAD(depth_mesh_fill_up_frag);
 
 	VK_DEBUG(vk, "Shaders loaded!");
 
@@ -177,6 +181,8 @@ render_shaders_fini(struct render_shaders *s, struct vk_bundle *vk)
 	D(ShaderModule, s->depth_mesh_warp_vert);
 	D(ShaderModule, s->depth_mesh_warp_frag);
 	D(ShaderModule, s->depth_mesh_rotation_frag);
+	D(ShaderModule, s->depth_mesh_fill_down_comp);
+	D(ShaderModule, s->depth_mesh_fill_up_frag);
 
 	VK_DEBUG(vk, "Shaders destroyed!");
 }

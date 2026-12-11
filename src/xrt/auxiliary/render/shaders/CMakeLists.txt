@@ -35,6 +35,8 @@ set(SHADERS
     depth_mesh_warp.vert
     depth_mesh_warp.frag
     depth_mesh_rotation.frag
+    depth_mesh_fill_down.comp
+    depth_mesh_fill_up.frag
 	)
 
 #
