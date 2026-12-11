@@ -10,5 +10,33 @@
 			{"name": "editing", "type": "bool"},
 			{"name": "confirmed", "type": "bool"}
 		]
+	},
+
+	"system_room_scan_control": {
+		"in": [
+			{"name": "action", "type": "uint32_t"}
+		],
+		"out": [
+			{"name": "active", "type": "bool"},
+			{"name": "keyframes_fused", "type": "uint32_t"},
+			{"name": "triangle_count", "type": "uint32_t"},
+			{"name": "has_floor_y", "type": "bool"},
+			{"name": "floor_y", "type": "float"},
+			{"name": "candidate_ready", "type": "bool"}
+		]
+	},
+
+	"system_sense_cal_control": {
+		"in": [
+			{"name": "action", "type": "uint32_t"}
+		],
+		"out": [
+			{"name": "active", "type": "bool"},
+			{"name": "frames", "type": "uint32_t"},
+			{"name": "cam0_obs", "type": "uint32_t"},
+			{"name": "cam1_obs", "type": "uint32_t"},
+			{"name": "cam2_obs", "type": "uint32_t"},
+			{"name": "cam3_obs", "type": "uint32_t"}
+		]
 	}
 }

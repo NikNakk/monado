@@ -10,6 +10,7 @@
 #include "math/m_vec3.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -33,13 +34,20 @@ u_room_scan_live_set_active(struct u_room_scan_live *live)
 }
 
 bool
+u_room_scan_live_available(void)
+{
+	std::lock_guard<std::mutex> lock(g_active_mutex);
+	return g_active_live != nullptr;
+}
+
+bool
 u_room_scan_live_snapshot_active(struct u_room_scan_live_mesh *out)
 {
 	if (out == nullptr) {
 		return false;
 	}
 	std::lock_guard<std::mutex> lock(g_active_mutex);
-	if (g_active_live == nullptr) {
+	if (g_active_live == nullptr || !u_room_scan_live_is_enabled(g_active_live)) {
 		std::memset(out, 0, sizeof(*out));
 		return false;
 	}
@@ -47,14 +55,56 @@ u_room_scan_live_snapshot_active(struct u_room_scan_live_mesh *out)
 	return true;
 }
 
+bool
+u_room_scan_live_control_active(enum u_room_scan_control_action action,
+                                struct u_room_scan_live_status *out_status,
+                                struct u_play_area_polygon *out_candidate)
+{
+	if (out_status != nullptr) {
+		std::memset(out_status, 0, sizeof(*out_status));
+	}
+	std::lock_guard<std::mutex> lock(g_active_mutex);
+	if (g_active_live == nullptr) {
+		return false;
+	}
+	bool ok = true;
+	if (action == U_ROOM_SCAN_START) {
+		u_room_scan_live_set_enabled(g_active_live, true);
+	} else if (action == U_ROOM_SCAN_STOP) {
+		u_room_scan_live_set_enabled(g_active_live, false);
+	}
+	struct u_room_scan_live_mesh mesh = {};
+	u_room_scan_live_snapshot(g_active_live, &mesh);
+	if (out_status != nullptr) {
+		out_status->active = u_room_scan_live_is_enabled(g_active_live);
+		out_status->keyframes_fused = mesh.keyframes_fused;
+		out_status->triangle_count = mesh.triangle_count;
+		out_status->has_floor_y = mesh.has_floor_y;
+		out_status->floor_y = mesh.floor_y;
+		out_status->candidate_ready = mesh.candidate_ready;
+	}
+	if (action == U_ROOM_SCAN_STAGE_CANDIDATE) {
+		if (!mesh.candidate_ready || out_candidate == nullptr) {
+			ok = false;
+		} else {
+			*out_candidate = mesh.candidate_polygon;
+		}
+	}
+	return ok;
+}
+
 #ifndef XRT_HAVE_OPENCV
 
 struct u_room_scan_live *
-u_room_scan_live_create(const struct u_passthrough_calibration *cal, uint32_t width, uint32_t height)
+u_room_scan_live_create(const struct u_passthrough_calibration *cal,
+                        uint32_t width,
+                        uint32_t height,
+                        bool start_enabled)
 {
 	(void)cal;
 	(void)width;
 	(void)height;
+	(void)start_enabled;
 	return nullptr;
 }
 
@@ -64,6 +114,20 @@ u_room_scan_live_destroy(struct u_room_scan_live **ptr)
 	if (ptr != nullptr) {
 		*ptr = nullptr;
 	}
+}
+
+void
+u_room_scan_live_set_enabled(struct u_room_scan_live *live, bool enabled)
+{
+	(void)live;
+	(void)enabled;
+}
+
+bool
+u_room_scan_live_is_enabled(struct u_room_scan_live *live)
+{
+	(void)live;
+	return false;
 }
 
 bool
@@ -96,6 +160,7 @@ constexpr int kGridX = 50; // 50 * 0.15m = 7.5m
 constexpr int kGridY = 28; // 28 * 0.15m = 4.2m
 constexpr int kGridZ = 50;
 constexpr float kVoxelM = 0.15f;
+constexpr float kSafetyMarginM = 0.30f;
 constexpr int64_t kMinIntervalNs = 180 * U_TIME_1MS_IN_NS;
 constexpr int64_t kMaxPairSkewNs = 5 * U_TIME_1MS_IN_NS;
 constexpr float kMinTransM = 0.10f;
@@ -176,6 +241,70 @@ frame_to_gray(const struct xrt_frame *f, cv::Mat &dst)
 	}
 }
 
+bool
+contour_fits_component(const std::vector<cv::Point> &contour, const cv::Mat &comp)
+{
+	cv::Mat filled = cv::Mat::zeros(comp.size(), CV_8UC1);
+	std::vector<std::vector<cv::Point>> polys{contour};
+	cv::fillPoly(filled, polys, cv::Scalar(1));
+	for (int r = 0; r < comp.rows; ++r) {
+		const uint8_t *fr = filled.ptr<uint8_t>(r);
+		const uint8_t *cr = comp.ptr<uint8_t>(r);
+		for (int c = 0; c < comp.cols; ++c) {
+			if (fr[c] != 0 && cr[c] == 0) {
+				return false;
+			}
+		}
+	}
+	// Check every polygon edge against unsafe cells via exact slab intersection.
+	const size_t n = contour.size();
+	for (size_t i = 0; i < n; ++i) {
+		const cv::Point a = contour[i];
+		const cv::Point b = contour[(i + 1) % n];
+		const int c0 = std::max(0, std::min(a.x, b.x));
+		const int c1 = std::min(comp.cols - 1, std::max(a.x, b.x));
+		const int r0 = std::max(0, std::min(a.y, b.y));
+		const int r1 = std::min(comp.rows - 1, std::max(a.y, b.y));
+		const double dc = static_cast<double>(b.x - a.x);
+		const double dr = static_cast<double>(b.y - a.y);
+		for (int r = r0; r <= r1; ++r) {
+			const uint8_t *cr = comp.ptr<uint8_t>(r);
+			for (int c = c0; c <= c1; ++c) {
+				if (cr[c] != 0) {
+					continue;
+				}
+				double enter = 0.0, leave = 1.0;
+				const double off_c = static_cast<double>(c - a.x);
+				const double off_r = static_cast<double>(r - a.y);
+				if (dc == 0.0) {
+					if (off_c != 0.0) {
+						leave = 0.0;
+					}
+				} else {
+					const double t1 = (off_c - 0.5) / dc;
+					const double t2 = (off_c + 0.5) / dc;
+					enter = std::max(enter, std::min(t1, t2));
+					leave = std::min(leave, std::max(t1, t2));
+				}
+				if (dr == 0.0) {
+					if (off_r != 0.0) {
+						leave = 0.0;
+					}
+				} else {
+					const double t1 = (off_r - 0.5) / dr;
+					const double t2 = (off_r + 0.5) / dr;
+					enter = std::max(enter, std::min(t1, t2));
+					leave = std::min(leave, std::max(t1, t2));
+				}
+				if (enter < leave) {
+					return false;
+				}
+			}
+		}
+	}
+	return true;
+}
+
 } // namespace
 
 struct u_room_scan_live
@@ -197,11 +326,13 @@ struct u_room_scan_live
 	// Voxel grid anchored on first keyframe.
 	bool grid_anchored = false;
 	float min_x = 0.0f, min_y = 0.0f, min_z = 0.0f;
+	struct xrt_vec3 seed_head_pos = {0, 0, 0};
 	std::vector<uint16_t> occ;
 	std::vector<uint16_t> free_vox;
 	uint32_t keyframes_fused = 0;
 
 	// Motion gating (enqueue thread).
+	std::atomic<bool> enabled{false};
 	bool has_last = false;
 	int64_t last_ns = 0;
 	struct xrt_pose last_pose = XRT_POSE_IDENTITY;
@@ -210,6 +341,7 @@ struct u_room_scan_live
 	std::mutex queue_mutex;
 	std::condition_variable queue_cv;
 	bool stopping = false;
+	bool reset_requested = false;
 	struct xrt_frame *pending_left = nullptr;
 	struct xrt_frame *pending_right = nullptr;
 	struct xrt_pose pending_pose = XRT_POSE_IDENTITY;
@@ -223,6 +355,17 @@ struct u_room_scan_live
 	vidx(int ix, int iy, int iz) const
 	{
 		return (static_cast<size_t>(ix) * kGridY + static_cast<size_t>(iy)) * kGridZ + static_cast<size_t>(iz);
+	}
+
+	void
+	reset_grid_locked_worker()
+	{
+		grid_anchored = false;
+		keyframes_fused = 0;
+		std::fill(occ.begin(), occ.end(), 0);
+		std::fill(free_vox.begin(), free_vox.end(), 0);
+		std::lock_guard<std::mutex> lock(mesh_mutex);
+		std::memset(&published, 0, sizeof(published));
 	}
 
 	void
@@ -246,6 +389,7 @@ struct u_room_scan_live
 			min_x = head_pose.position.x - 0.5f * kGridX * kVoxelM;
 			min_y = head_pose.position.y - 2.4f;
 			min_z = head_pose.position.z - 0.5f * kGridZ * kVoxelM;
+			seed_head_pos = head_pose.position;
 			grid_anchored = true;
 		}
 
@@ -288,7 +432,6 @@ struct u_room_scan_live
 				if (ix >= 0 && ix < kGridX && iy >= 0 && iy < kGridY && iz >= 0 && iz < kGridZ) {
 					seen_occ[vidx(ix, iy, iz)] = 1;
 				}
-				// Carve free space along the ray before the hit.
 				const cv::Vec3d ray = p_w - cam_orig;
 				const double dist = cv::norm(ray);
 				const double max_s = dist - 1.5 * kVoxelM;
@@ -320,6 +463,115 @@ struct u_room_scan_live
 		rebuild_mesh(head_pose.position);
 	}
 
+	bool
+	extract_candidate_polygon(float floor_y, struct u_play_area_polygon *out) const
+	{
+		const uint16_t req = keyframes_fused < 2 ? 1 : 2;
+		auto is_occ = [&](int x, int y, int z) -> bool {
+			const size_t i = vidx(x, y, z);
+			return occ[i] >= req && static_cast<float>(occ[i]) >= 0.25f * static_cast<float>(free_vox[i]);
+		};
+		auto is_free = [&](int x, int y, int z) -> bool {
+			const size_t i = vidx(x, y, z);
+			return free_vox[i] >= req && occ[i] == 0;
+		};
+		auto y_to_iy = [&](float y) -> int {
+			return std::clamp(static_cast<int>(std::floor((y - min_y) / kVoxelM)), 0, kGridY - 1);
+		};
+		const int f0 = y_to_iy(floor_y - 0.12f);
+		const int f1 = std::min(kGridY - 1, y_to_iy(floor_y + 0.12f));
+		const int o0 = y_to_iy(floor_y + 0.15f);
+		const int o1 = std::min(kGridY - 1, y_to_iy(floor_y + 2.00f));
+
+		cv::Mat clean = cv::Mat::zeros(kGridX, kGridZ, CV_8UC1);
+		for (int ix = 0; ix < kGridX; ++ix) {
+			for (int iz = 0; iz < kGridZ; ++iz) {
+				bool floor_seen = false;
+				for (int iy = f0; iy <= f1; ++iy) {
+					if (is_occ(ix, iy, iz)) {
+						floor_seen = true;
+						break;
+					}
+				}
+				if (!floor_seen) {
+					continue;
+				}
+				bool all_free = true;
+				for (int iy = o0; iy <= o1; ++iy) {
+					if (!is_free(ix, iy, iz)) {
+						all_free = false;
+						break;
+					}
+				}
+				if (all_free) {
+					clean.at<uint8_t>(ix, iz) = 1;
+				}
+			}
+		}
+
+		const int margin_vox = std::max(1, static_cast<int>(std::ceil(kSafetyMarginM / kVoxelM)));
+		cv::Mat kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE,
+		                                           cv::Size(2 * margin_vox + 1, 2 * margin_vox + 1));
+		cv::Mat safe;
+		cv::erode(clean, safe, kernel, cv::Point(-1, -1), 1, cv::BORDER_CONSTANT, cv::Scalar(0));
+
+		cv::Mat labels, stats, centroids;
+		int num_labels = cv::connectedComponentsWithStats(safe, labels, stats, centroids, 4, CV_32S);
+		if (num_labels <= 1) {
+			return false;
+		}
+		const int sx = std::clamp(static_cast<int>(std::floor((seed_head_pos.x - min_x) / kVoxelM)), 0, kGridX - 1);
+		const int sz = std::clamp(static_cast<int>(std::floor((seed_head_pos.z - min_z) / kVoxelM)), 0, kGridZ - 1);
+		int seed_label = labels.at<int>(sx, sz);
+		if (seed_label == 0) {
+			int best_area = 0;
+			for (int l = 1; l < num_labels; ++l) {
+				int area = stats.at<int>(l, cv::CC_STAT_AREA);
+				if (area > best_area) {
+					best_area = area;
+					seed_label = l;
+				}
+			}
+		}
+		if (seed_label == 0) {
+			return false;
+		}
+
+		cv::Mat comp = (labels == seed_label);
+		comp.convertTo(comp, CV_8UC1, 1.0 / 255.0);
+		std::vector<std::vector<cv::Point>> contours;
+		cv::findContours(comp, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+		if (contours.empty()) {
+			return false;
+		}
+		auto best_it = std::max_element(contours.begin(), contours.end(),
+		                                [](const auto &a, const auto &b) { return cv::contourArea(a) < cv::contourArea(b); });
+
+		static const double kEpsilons[] = {0.0, 0.8, 1.5, 2.5, 4.0, 6.0};
+		for (double eps : kEpsilons) {
+			std::vector<cv::Point> approx;
+			cv::approxPolyDP(*best_it, approx, eps, true);
+			if (approx.size() < 3 || approx.size() > U_PLAY_AREA_MAX_POINTS) {
+				continue;
+			}
+			if (!contour_fits_component(approx, comp)) {
+				continue;
+			}
+			struct u_play_area_polygon poly = {};
+			poly.floor_y = floor_y;
+			poly.count = static_cast<uint32_t>(approx.size());
+			for (size_t i = 0; i < approx.size(); ++i) {
+				poly.points[i].x = min_x + (static_cast<float>(approx[i].y) + 0.5f) * kVoxelM;
+				poly.points[i].y = min_z + (static_cast<float>(approx[i].x) + 0.5f) * kVoxelM;
+			}
+			if (u_play_area_valid(&poly)) {
+				*out = poly;
+				return true;
+			}
+		}
+		return false;
+	}
+
 	void
 	rebuild_mesh(const struct xrt_vec3 &head_pos)
 	{
@@ -332,7 +584,6 @@ struct u_room_scan_live
 			return occ[i] >= req && static_cast<float>(occ[i]) >= 0.25f * static_cast<float>(free_vox[i]);
 		};
 
-		// 1. Estimate floor_y as the lowest strong upward-facing horizontal surface below the head.
 		int slice_counts[kGridY] = {0};
 		for (int ix = 0; ix < kGridX; ++ix) {
 			for (int iy = 0; iy < kGridY - 1; ++iy) {
@@ -373,7 +624,6 @@ struct u_room_scan_live
 			}
 		}
 
-		// 2. Extract exposed surface quads -> triangles, prioritized by distance to head.
 		struct ScoredTri
 		{
 			float dist_sq;
@@ -409,14 +659,13 @@ struct u_room_scan_live
 					const float ddy = cy_w - head_pos.y;
 					const float ddz = cz_w - head_pos.z;
 					const float d2 = ddx * ddx + ddy * ddy + ddz * ddz;
-					if (d2 > 12.25f) { // > 3.5 m
+					if (d2 > 12.25f) {
 						continue;
 					}
 					for (const auto &f : kFaces) {
 						if (is_occ(ix + f.dx, iy + f.dy, iz + f.dz)) {
 							continue;
 						}
-						// Only emit faces oriented roughly toward the head.
 						const float facing = f.dx * (-ddx) + f.dy * (-ddy) + f.dz * (-ddz);
 						if (facing <= 0.0f) {
 							continue;
@@ -440,6 +689,9 @@ struct u_room_scan_live
 			tris.resize(U_ROOM_SCAN_LIVE_MAX_TRIANGLES);
 		}
 
+		struct u_play_area_polygon candidate = {};
+		const bool has_candidate = has_floor && extract_candidate_polygon(est_floor, &candidate);
+
 		std::lock_guard<std::mutex> lock(mesh_mutex);
 		published.triangle_count = static_cast<uint32_t>(tris.size());
 		for (size_t i = 0; i < tris.size(); ++i) {
@@ -448,6 +700,10 @@ struct u_room_scan_live
 		published.has_floor_y = has_floor;
 		published.floor_y = est_floor;
 		published.keyframes_fused = keyframes_fused;
+		published.candidate_ready = has_candidate;
+		if (has_candidate) {
+			published.candidate_polygon = candidate;
+		}
 	}
 
 	void
@@ -457,27 +713,41 @@ struct u_room_scan_live
 			struct xrt_frame *lf = nullptr;
 			struct xrt_frame *rf = nullptr;
 			struct xrt_pose pose = XRT_POSE_IDENTITY;
+			bool do_reset = false;
 			{
 				std::unique_lock<std::mutex> lock(queue_mutex);
-				queue_cv.wait(lock, [&]() { return stopping || pending_left != nullptr; });
-				if (pending_left == nullptr) {
+				queue_cv.wait(lock, [&]() { return stopping || reset_requested || pending_left != nullptr; });
+				if (reset_requested) {
+					do_reset = true;
+					reset_requested = false;
+				}
+				if (pending_left != nullptr) {
+					lf = pending_left;
+					rf = pending_right;
+					pose = pending_pose;
+					pending_left = nullptr;
+					pending_right = nullptr;
+				} else if (stopping && !do_reset) {
 					break;
 				}
-				lf = pending_left;
-				rf = pending_right;
-				pose = pending_pose;
-				pending_left = nullptr;
-				pending_right = nullptr;
 			}
-			process_keyframe(lf, rf, pose);
-			xrt_frame_reference(&lf, nullptr);
-			xrt_frame_reference(&rf, nullptr);
+			if (do_reset) {
+				reset_grid_locked_worker();
+			}
+			if (lf != nullptr) {
+				process_keyframe(lf, rf, pose);
+				xrt_frame_reference(&lf, nullptr);
+				xrt_frame_reference(&rf, nullptr);
+			}
 		}
 	}
 };
 
 struct u_room_scan_live *
-u_room_scan_live_create(const struct u_passthrough_calibration *cal, uint32_t width, uint32_t height)
+u_room_scan_live_create(const struct u_passthrough_calibration *cal,
+                        uint32_t width,
+                        uint32_t height,
+                        bool start_enabled)
 {
 	if (cal == nullptr || width < 64 || height < 64) {
 		return nullptr;
@@ -540,8 +810,38 @@ u_room_scan_live_create(const struct u_passthrough_calibration *cal, uint32_t wi
 	live->occ.assign(total_vox, 0);
 	live->free_vox.assign(total_vox, 0);
 
-	live->worker = std::thread(&u_room_scan_live::worker_loop, live);
+	if (start_enabled) {
+		u_room_scan_live_set_enabled(live, true);
+	}
 	return live;
+}
+
+void
+u_room_scan_live_set_enabled(struct u_room_scan_live *live, bool enabled)
+{
+	if (live == nullptr) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(live->queue_mutex);
+	if (live->stopping) {
+		return;
+	}
+	const bool was_enabled = live->enabled.load(std::memory_order_acquire);
+	live->enabled.store(enabled, std::memory_order_release);
+	if (enabled && !was_enabled) {
+		live->has_last = false;
+		live->reset_requested = true;
+		if (!live->worker.joinable()) {
+			live->worker = std::thread(&u_room_scan_live::worker_loop, live);
+		}
+		live->queue_cv.notify_one();
+	}
+}
+
+bool
+u_room_scan_live_is_enabled(struct u_room_scan_live *live)
+{
+	return live != nullptr && live->enabled.load(std::memory_order_acquire);
 }
 
 void
@@ -560,6 +860,7 @@ u_room_scan_live_destroy(struct u_room_scan_live **ptr)
 	}
 	{
 		std::lock_guard<std::mutex> lock(live->queue_mutex);
+		live->enabled.store(false, std::memory_order_release);
 		live->stopping = true;
 		xrt_frame_reference(&live->pending_left, nullptr);
 		xrt_frame_reference(&live->pending_right, nullptr);
@@ -577,7 +878,8 @@ u_room_scan_live_enqueue(struct u_room_scan_live *live,
                          struct xrt_frame *right,
                          const struct xrt_space_relation *head_relation)
 {
-	if (live == nullptr || left == nullptr || right == nullptr || head_relation == nullptr) {
+	if (live == nullptr || !live->enabled.load(std::memory_order_acquire) || left == nullptr || right == nullptr ||
+	    head_relation == nullptr) {
 		return false;
 	}
 	if (left->width != static_cast<uint32_t>(live->src_w) || left->height != static_cast<uint32_t>(live->src_h) ||
@@ -610,7 +912,7 @@ u_room_scan_live_enqueue(struct u_room_scan_live *live,
 	}
 
 	std::lock_guard<std::mutex> lock(live->queue_mutex);
-	if (live->stopping || live->pending_left != nullptr) {
+	if (live->stopping || !live->enabled.load(std::memory_order_acquire) || live->pending_left != nullptr) {
 		return false;
 	}
 	xrt_frame_reference(&live->pending_left, left);

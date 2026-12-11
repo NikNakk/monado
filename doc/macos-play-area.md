@@ -122,24 +122,32 @@ Pass `--auto-floor` to estimate `floor_y` from the lowest horizontal surface
 cluster below the head, and `--out-mesh-obj /path/to/room.obj` to export a
 triangulated surface mesh.
 
-### Live room-mesh preview and guided Sense self-calibration
+### Live room-mesh preview, IPC controls, and native Sense self-calibration
 
-* Set `XRT_MACOS_ROOM_SCAN_LIVE=1` alongside `PSVR2_CAMERA_STREAMS=1`,
-  `XRT_MACOS_WSI_PASSTHROUGH=1`, and `XRT_MACOS_PLAY_AREA=1` to run the
-  background stereo room-mesh scanner while editing the play area. It projects
-  world-space surface triangles over passthrough as you look around and
-  continuously estimates the floor elevation.
-* `scripts/psvr2_sense_self_calibrate.py` refines a 4-camera mode-4 Sense
-  calibration (`head_from_cam1..3` extrinsics and `cx/cy`, holding `k1..k4`
-  fixed to the nominal Sony lens profile) from multi-camera IF8 LED ring
-  observations starting from a nominal PS VR2 calibration. Record observations
-  with `PSVR2_SENSE_CAL_DUMP=/path/to/sense-cal.jsonl` while waving the Sense
-  controllers across all 4 cameras (the file stores numeric 2D LED centroids
-  only, with zero camera images). Verify without a second headset using
-  `.venv/bin/python scripts/psvr2_sense_self_calibrate.py --self-test`.
-* Before sharing any capture, inspect every frame with
-  `.venv/bin/python scripts/psvr2_scan_preview.py <scan-dir-or-jsonl> --open`.
-  For room scans, this generates a local HTML gallery of contrast-enhanced
-  stereo pairs and supports `--drop <indices> --export-redacted <dir>` to
-  remove sensitive frames before sharing. For Sense calibration dumps, it
-  renders a 4-camera LED dot-coverage plot confirming zero images are present.
+* **Zero-restart IPC control (`monado-ctl`):** Threshold XR and end users do
+  not need to edit LaunchAgent plists, pre-calibrate the floor, or install a
+  Python `.venv`:
+  * `monado-ctl [--json] --room-scan <start|stop|status|stage|setup>`: toggles
+    the live background stereo room-mesh scanner at runtime (paused with zero
+    CPU overhead until started), streams live triangle/floor/candidate status,
+    and can stage a validated play-area polygon natively from the live voxel
+    grid. `setup` holds the IPC connection open (safe with
+    `IPC_EXIT_WHEN_IDLE=1`) and cancels cleanly on `SIGINT`/`SIGTERM`.
+  * When live room scanning is available, `monado-ctl --play-area setup` opens
+    without prior manual floor calibration, continuously refines the preview
+    floor grid from the scanned floor plane, and applies the confirmed
+    `floor_y` directly to `STAGE` on confirmation.
+  * `monado-ctl [--json] --sense-cal <start|stop|status|capture>`: starts/stops
+    the privacy-safe LED centroid dump (`<config_dir>/psvr2/sense-cal-observations.jsonl`,
+    mode `0600`, zero camera images) and reports live per-camera observation
+    counts (`cam0..cam3`).
+  * `monado-sense-calibrate` (installed into `<prefix>/bin/` alongside
+    `monado-ctl`): native C++/Eigen/OpenCV 4-camera Sense self-calibrator that
+    refines `head_from_cam1..3` extrinsics and `cx/cy` from a nominal PS VR2
+    calibration and prints a machine-readable JSON report.
+* **Scripted / dev tools:** `XRT_MACOS_ROOM_SCAN_LIVE=1` and
+  `PSVR2_SENSE_CAL_DUMP=<path>` remain available for headless/dev runs;
+  `scripts/psvr2_sense_self_calibrate.py --self-test` verifies the optimizer
+  without a second headset, and `scripts/psvr2_scan_preview.py <target> --open`
+  generates a local privacy review gallery (with `--drop` / `--export-redacted`)
+  for room scans or a 4-camera dot-coverage plot for Sense dumps.

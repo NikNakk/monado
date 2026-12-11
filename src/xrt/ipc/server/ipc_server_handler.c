@@ -30,6 +30,8 @@
 
 #include "math/m_api.h"
 #include "util/u_play_area.h"
+#include "util/u_room_scan_live.h"
+#include "util/u_sense_cal_control.h"
 
 #include "server/ipc_server.h"
 #include "server/ipc_server_handle_helpers.h"
@@ -1798,6 +1800,30 @@ ipc_server_play_area_update_pointer(struct ipc_server *s, float floor_y)
 	u_play_area_set_pointer(valid ? &point : NULL);
 }
 
+static void
+play_area_apply_floor_to_stage(struct ipc_server *s, struct xrt_device *head, float floor_y)
+{
+	if (s->xso == NULL || head == NULL || !isfinite(floor_y)) {
+		return;
+	}
+	struct xrt_pose root_from_head, head_from_root, stage;
+	if (xrt_space_overseer_get_reference_space_offset(s->xso, XRT_SPACE_REFERENCE_TYPE_STAGE, &stage) !=
+	        XRT_SUCCESS ||
+	    xrt_space_overseer_get_tracking_origin_offset(s->xso, head->tracking_origin, &root_from_head) !=
+	        XRT_SUCCESS) {
+		return;
+	}
+	math_pose_invert(&root_from_head, &head_from_root);
+	struct xrt_vec3 stage_in_head;
+	math_pose_transform_point(&head_from_root, &stage.position, &stage_in_head);
+	if (fabsf(stage_in_head.y - floor_y) <= 0.005f) {
+		return;
+	}
+	stage_in_head.y = floor_y;
+	math_pose_transform_point(&root_from_head, &stage_in_head, &stage.position);
+	(void)xrt_space_overseer_set_reference_space_offset(s->xso, XRT_SPACE_REFERENCE_TYPE_STAGE, &stage);
+}
+
 xrt_result_t
 ipc_server_play_area_edit(struct ipc_server *s, uint32_t action)
 {
@@ -1807,19 +1833,29 @@ ipc_server_play_area_edit(struct ipc_server *s, uint32_t action)
 	struct xrt_device *head = s->xsysd->static_roles.head;
 	struct xrt_vec3 value = {0};
 	if (action == U_PLAY_AREA_BEGIN) {
-		struct xrt_pose root_from_head, head_from_root, stage;
-		if (xrt_space_overseer_get_reference_space_offset(s->xso, XRT_SPACE_REFERENCE_TYPE_STAGE, &stage) !=
-		        XRT_SUCCESS ||
-		    xrt_space_overseer_get_tracking_origin_offset(s->xso, head->tracking_origin, &root_from_head) !=
-		        XRT_SUCCESS) {
+		struct xrt_pose tracked_head;
+		if (!play_area_tracked_pose(head, XRT_INPUT_GENERIC_HEAD_POSE, &tracked_head)) {
 			return XRT_ERROR_INVALID_ARGUMENT;
 		}
-		math_pose_invert(&root_from_head, &head_from_root);
-		math_pose_transform_point(&head_from_root, &stage.position, &value);
-		struct xrt_pose tracked_head;
-		if (!play_area_tracked_pose(head, XRT_INPUT_GENERIC_HEAD_POSE, &tracked_head) ||
-		    !(tracked_head.position.y - value.y >= 0.4f && tracked_head.position.y - value.y <= 2.6f)) {
-			return XRT_ERROR_INVALID_ARGUMENT;
+		bool have_calibrated_floor = false;
+		struct xrt_pose root_from_head, head_from_root, stage;
+		if (xrt_space_overseer_get_reference_space_offset(s->xso, XRT_SPACE_REFERENCE_TYPE_STAGE, &stage) ==
+		        XRT_SUCCESS &&
+		    xrt_space_overseer_get_tracking_origin_offset(s->xso, head->tracking_origin, &root_from_head) ==
+		        XRT_SUCCESS) {
+			math_pose_invert(&root_from_head, &head_from_root);
+			math_pose_transform_point(&head_from_root, &stage.position, &value);
+			const float eye_h = tracked_head.position.y - value.y;
+			have_calibrated_floor = (eye_h >= 0.4f && eye_h <= 2.6f);
+		}
+		if (!have_calibrated_floor) {
+			if (!u_room_scan_live_available()) {
+				return XRT_ERROR_INVALID_ARGUMENT;
+			}
+			// Derive floor automatically from live stereo scan (seed 1.6 m below head until plane locks).
+			struct u_room_scan_live_status status = {0};
+			u_room_scan_live_control_active(U_ROOM_SCAN_START, &status, NULL);
+			value.y = status.has_floor_y ? status.floor_y : (tracked_head.position.y - 1.6f);
 		}
 	} else if (action == U_PLAY_AREA_ADD || action == U_PLAY_AREA_ADD_HEAD) {
 		struct u_play_area_view view;
@@ -1835,7 +1871,17 @@ ipc_server_play_area_edit(struct ipc_server *s, uint32_t action)
 			return XRT_ERROR_INVALID_ARGUMENT;
 		}
 	}
-	return u_play_area_update((enum u_play_area_action)action, value) ? XRT_SUCCESS : XRT_ERROR_INVALID_ARGUMENT;
+	if (!u_play_area_update((enum u_play_area_action)action, value)) {
+		return XRT_ERROR_INVALID_ARGUMENT;
+	}
+	if (action == U_PLAY_AREA_CONFIRM) {
+		struct u_play_area_view view;
+		u_play_area_snapshot(&view);
+		if (view.confirmed) {
+			play_area_apply_floor_to_stage(s, head, view.polygon.floor_y);
+		}
+	}
+	return XRT_SUCCESS;
 }
 #endif
 
@@ -1859,6 +1905,67 @@ ipc_handle_system_play_area_edit(
 	(void)confirmed;
 	return XRT_ERROR_FEATURE_NOT_SUPPORTED;
 #endif
+}
+
+xrt_result_t
+ipc_handle_system_room_scan_control(volatile struct ipc_client_state *ics,
+                                    uint32_t action,
+                                    bool *active,
+                                    uint32_t *keyframes_fused,
+                                    uint32_t *triangle_count,
+                                    bool *has_floor_y,
+                                    float *floor_y,
+                                    bool *candidate_ready)
+{
+#ifdef XRT_OS_OSX
+	(void)ics;
+	struct u_room_scan_live_status status = {0};
+	struct u_play_area_polygon candidate = {0};
+	bool ok = u_room_scan_live_control_active((enum u_room_scan_control_action)action, &status,
+	                                          action == U_ROOM_SCAN_STAGE_CANDIDATE ? &candidate : NULL);
+	if (ok && action == U_ROOM_SCAN_STAGE_CANDIDATE) {
+		ok = u_play_area_stage_polygon(&candidate);
+	}
+	*active = status.active;
+	*keyframes_fused = status.keyframes_fused;
+	*triangle_count = status.triangle_count;
+	*has_floor_y = status.has_floor_y;
+	*floor_y = status.floor_y;
+	*candidate_ready = status.candidate_ready;
+	return ok ? XRT_SUCCESS : XRT_ERROR_INVALID_ARGUMENT;
+#else
+	(void)ics;
+	(void)action;
+	(void)active;
+	(void)keyframes_fused;
+	(void)triangle_count;
+	(void)has_floor_y;
+	(void)floor_y;
+	(void)candidate_ready;
+	return XRT_ERROR_FEATURE_NOT_SUPPORTED;
+#endif
+}
+
+xrt_result_t
+ipc_handle_system_sense_cal_control(volatile struct ipc_client_state *ics,
+                                    uint32_t action,
+                                    bool *active,
+                                    uint32_t *frames,
+                                    uint32_t *cam0_obs,
+                                    uint32_t *cam1_obs,
+                                    uint32_t *cam2_obs,
+                                    uint32_t *cam3_obs)
+{
+	(void)ics;
+	struct u_sense_cal_status status = {0};
+	bool ok = u_sense_cal_control((enum u_sense_cal_action)action, &status);
+	*active = status.active;
+	*frames = status.frames;
+	*cam0_obs = status.cam_obs[0];
+	*cam1_obs = status.cam_obs[1];
+	*cam2_obs = status.cam_obs[2];
+	*cam3_obs = status.cam_obs[3];
+	return ok ? XRT_SUCCESS : XRT_ERROR_INVALID_ARGUMENT;
 }
 
 xrt_result_t

@@ -305,12 +305,16 @@ comp_psvr2_passthrough_create(struct comp_compositor *c, bool is_service)
 				          pt->room_scan_capture.dir, pt->room_scan_capture.max_keyframes);
 			}
 		}
-		if (debug_get_bool_option_macos_room_scan_live() && pt->passthrough_calibration.cameras[0].fx > 0.0) {
+		if (pt->passthrough_calibration.cameras[0].fx > 0.0) {
+			const bool start_live = debug_get_bool_option_macos_room_scan_live();
 			pt->room_scan_live = u_room_scan_live_create(
-			    &pt->passthrough_calibration, PSVR2_PASSTHROUGH_WIDTH, PSVR2_PASSTHROUGH_HEIGHT);
+			    &pt->passthrough_calibration, PSVR2_PASSTHROUGH_WIDTH, PSVR2_PASSTHROUGH_HEIGHT,
+			    start_live);
 			if (pt->room_scan_live != NULL) {
 				u_room_scan_live_set_active(pt->room_scan_live);
-				COMP_INFO(pt->c, "Opt-in live stereo room-mesh scanner enabled");
+				if (start_live) {
+					COMP_INFO(pt->c, "Opt-in live stereo room-mesh scanner enabled");
+				}
 			}
 		}
 	}

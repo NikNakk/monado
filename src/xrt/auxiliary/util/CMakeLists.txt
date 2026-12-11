@@ -58,6 +58,8 @@ add_library(
 	u_play_area.h
 	u_room_scan_capture.c
 	u_room_scan_capture.h
+	u_sense_cal_control.c
+	u_sense_cal_control.h
 	u_floor_calibration.c
 	u_session_mark.c
 	u_session_mark.h

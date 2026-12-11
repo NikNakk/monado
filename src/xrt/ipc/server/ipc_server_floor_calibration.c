@@ -17,6 +17,7 @@
 #include "util/u_logging.h"
 #include "util/u_misc.h"
 #include "util/u_play_area.h"
+#include "util/u_room_scan_live.h"
 #include "util/u_time.h"
 
 #include "server/ipc_server.h"
@@ -195,6 +196,13 @@ run_floor_calibration(void *ptr)
 			u_play_area_snapshot(&view);
 			editing = view.editing;
 			if (editing) {
+				if (view.polygon.count == 0) {
+					struct u_room_scan_live_mesh live_mesh;
+					if (u_room_scan_live_snapshot_active(&live_mesh) && live_mesh.has_floor_y) {
+						u_play_area_set_draft_floor(live_mesh.floor_y);
+						view.polygon.floor_y = live_mesh.floor_y;
+					}
+				}
 				ipc_server_play_area_update_pointer(fcal->server, view.polygon.floor_y);
 			}
 			const bool publish_bounds = view.confirmed && !view.editing;

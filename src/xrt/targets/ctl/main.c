@@ -12,6 +12,8 @@
 #include "util/u_misc.h"
 #include "util/u_time.h"
 #include "util/u_play_area.h"
+#include "util/u_room_scan_live.h"
+#include "util/u_sense_cal_control.h"
 #include "os/os_time.h"
 #include "math/m_api.h"
 
@@ -45,6 +47,8 @@ typedef enum op_mode
 	MODE_SET_BRIGHTNESS,
 	MODE_CALIBRATE_FLOOR,
 	MODE_PLAY_AREA,
+	MODE_ROOM_SCAN,
+	MODE_SENSE_CAL,
 } op_mode_t;
 
 
@@ -500,6 +504,9 @@ enum LongOptions
 	OPTION_GET_BRIGHTNESS,
 	OPTION_SET_BRIGHTNESS,
 	OPTION_PLAY_AREA,
+	OPTION_ROOM_SCAN,
+	OPTION_SENSE_CAL,
+	OPTION_JSON,
 	OPTION_FLOOR_EYE_HEIGHT,
 	OPTION_FLOOR_DEVICE,
 	OPTION_FLOOR_DEVICE_HEIGHT,
@@ -515,7 +522,7 @@ on_play_area_signal(int sig)
 }
 
 static int
-edit_play_area(struct ipc_connection *ipc, const char *command)
+edit_play_area(struct ipc_connection *ipc, const char *command, bool json_out)
 {
 	const bool setup = strcmp(command, "setup") == 0;
 	const bool scan_review = strcmp(command, "review-scan") == 0;
@@ -539,8 +546,10 @@ edit_play_area(struct ipc_connection *ipc, const char *command)
 		play_area_interrupted = 0;
 		signal(SIGINT, on_play_area_signal);
 		signal(SIGTERM, on_play_area_signal);
-		P("Right Sense: aim at the floor and pull Trigger to add a corner. Circle undoes, Cross confirms, "
-		  "Options cancels.\n");
+		if (!json_out) {
+			P("Right Sense: aim at the floor and pull Trigger to add a corner. Circle undoes, Cross confirms, "
+			  "Options cancels.\n");
+		}
 		while (editing && !play_area_interrupted) {
 			os_nanosleep(100 * U_TIME_1MS_IN_NS);
 			if (play_area_interrupted) {
@@ -553,15 +562,24 @@ edit_play_area(struct ipc_connection *ipc, const char *command)
 		}
 		if (play_area_interrupted) {
 			(void)ipc_call_system_play_area_edit(ipc, U_PLAY_AREA_CANCEL, &points, &editing, &confirmed);
-			PE("Play area setup cancelled.\n");
+			if (json_out) {
+				P("{\"points\":%u,\"editing\":false,\"confirmed\":%s,\"cancelled\":true}\n", points,
+				  confirmed ? "true" : "false");
+			} else {
+				PE("Play area setup cancelled.\n");
+			}
 			return 130;
 		}
-		if (scan_review) {
+		if (json_out) {
+			P("{\"points\":%u,\"editing\":%s,\"confirmed\":%s}\n", points, editing ? "true" : "false",
+			  confirmed ? "true" : "false");
+		} else if (scan_review) {
 			P("Scan preview closed. Saved play area: %s\n", confirmed ? "confirmed" : "unconfirmed");
 			return 0;
+		} else {
+			P("Play area: %u points, %s\n", points, confirmed ? "confirmed" : "unconfirmed");
 		}
-		P("Play area: %u points, %s\n", points, confirmed ? "confirmed" : "unconfirmed");
-		return confirmed ? 0 : 1;
+		return (scan_review || confirmed) ? 0 : 1;
 	}
 
 	static const char *commands[] = {"begin", "review", "mark", "undo", "confirm", "cancel", "status", "mark-head"};
@@ -578,11 +596,21 @@ edit_play_area(struct ipc_connection *ipc, const char *command)
 			   ret);
 			return 1;
 		}
-		P("Play area: %u points, %s\n", points, editing ? "editing" : confirmed ? "confirmed" : "unconfirmed");
+		bool has_bounds = false;
+		struct xrt_vec2 bounds = {0, 0};
 		if (action == U_PLAY_AREA_STATUS && confirmed && !editing) {
-			struct xrt_vec2 bounds;
-			if (ipc_call_compositor_get_reference_bounds_rect(ipc, XRT_SPACE_REFERENCE_TYPE_STAGE,
-			                                                  &bounds) == XRT_SUCCESS) {
+			has_bounds = ipc_call_compositor_get_reference_bounds_rect(ipc, XRT_SPACE_REFERENCE_TYPE_STAGE,
+			                                                           &bounds) == XRT_SUCCESS;
+		}
+		if (json_out) {
+			P("{\"points\":%u,\"editing\":%s,\"confirmed\":%s,\"has_bounds\":%s,\"bounds_x\":%.4f,"
+			  "\"bounds_y\":%.4f}\n",
+			  points, editing ? "true" : "false", confirmed ? "true" : "false",
+			  has_bounds ? "true" : "false", bounds.x, bounds.y);
+		} else {
+			P("Play area: %u points, %s\n", points,
+			  editing ? "editing" : confirmed ? "confirmed" : "unconfirmed");
+			if (has_bounds) {
 				P("STAGE bounds: %.2f by %.2f m\n", bounds.x, bounds.y);
 			}
 		}
@@ -590,6 +618,171 @@ edit_play_area(struct ipc_connection *ipc, const char *command)
 	}
 	PE("Play area commands: setup, review-live, review-scan, begin, review, mark, mark-head, undo, confirm, cancel, status.\n");
 	return 1;
+}
+
+static void
+print_room_scan_status(bool json_out,
+                       bool active,
+                       uint32_t keyframes_fused,
+                       uint32_t triangle_count,
+                       bool has_floor_y,
+                       float floor_y,
+                       bool candidate_ready)
+{
+	if (json_out) {
+		P("{\"active\":%s,\"keyframes_fused\":%u,\"triangle_count\":%u,\"has_floor_y\":%s,\"floor_y\":%.4f,"
+		  "\"candidate_ready\":%s}\n",
+		  active ? "true" : "false", keyframes_fused, triangle_count, has_floor_y ? "true" : "false",
+		  has_floor_y ? floor_y : 0.0f, candidate_ready ? "true" : "false");
+		fflush(stdout);
+	} else {
+		P("Room scan: %s, %u keyframes, %u triangles, floor=%s (%.3f m), candidate=%s\n",
+		  active ? "active" : "stopped", keyframes_fused, triangle_count, has_floor_y ? "detected" : "pending",
+		  floor_y, candidate_ready ? "ready" : "pending");
+	}
+}
+
+static int
+control_room_scan(struct ipc_connection *ipc, const char *command, bool json_out)
+{
+	bool active = false, has_floor_y = false, candidate_ready = false;
+	uint32_t keyframes_fused = 0, triangle_count = 0;
+	float floor_y = 0.0f;
+
+	if (strcmp(command, "setup") == 0) {
+		// Interactive live room-scan + play-area setup (holds IPC connection open).
+		if (ipc_call_system_room_scan_control(ipc, U_ROOM_SCAN_START, &active, &keyframes_fused,
+		                                      &triangle_count, &has_floor_y, &floor_y,
+		                                      &candidate_ready) != XRT_SUCCESS) {
+			PE("Cannot start live room scan. Ensure passthrough calibration and OpenCV support are enabled.\n");
+			return 1;
+		}
+		uint32_t points = 0;
+		bool editing = false, confirmed = false;
+		if (ipc_call_system_play_area_edit(ipc, U_PLAY_AREA_BEGIN, &points, &editing, &confirmed) !=
+		    XRT_SUCCESS) {
+			(void)ipc_call_system_room_scan_control(ipc, U_ROOM_SCAN_STOP, &active, &keyframes_fused,
+			                                        &triangle_count, &has_floor_y, &floor_y,
+			                                        &candidate_ready);
+			PE("Cannot open play-area editor for live room scan.\n");
+			return 1;
+		}
+		play_area_interrupted = 0;
+		signal(SIGINT, on_play_area_signal);
+		signal(SIGTERM, on_play_area_signal);
+		bool staged = false;
+		while (editing && !play_area_interrupted) {
+			os_nanosleep(200 * U_TIME_1MS_IN_NS);
+			if (play_area_interrupted) {
+				break;
+			}
+			if (ipc_call_system_room_scan_control(ipc, U_ROOM_SCAN_STATUS, &active, &keyframes_fused,
+			                                      &triangle_count, &has_floor_y, &floor_y,
+			                                      &candidate_ready) != XRT_SUCCESS ||
+			    ipc_call_system_play_area_edit(ipc, U_PLAY_AREA_STATUS, &points, &editing, &confirmed) !=
+			        XRT_SUCCESS) {
+				return 1;
+			}
+			if (candidate_ready && !staged && points == 0) {
+				if (ipc_call_system_room_scan_control(ipc, U_ROOM_SCAN_STAGE_CANDIDATE, &active,
+				                                      &keyframes_fused, &triangle_count, &has_floor_y,
+				                                      &floor_y, &candidate_ready) == XRT_SUCCESS) {
+					staged = true;
+				}
+			}
+			print_room_scan_status(json_out, active, keyframes_fused, triangle_count, has_floor_y, floor_y,
+			                       candidate_ready);
+		}
+		(void)ipc_call_system_room_scan_control(ipc, U_ROOM_SCAN_STOP, &active, &keyframes_fused,
+		                                        &triangle_count, &has_floor_y, &floor_y, &candidate_ready);
+		if (play_area_interrupted) {
+			(void)ipc_call_system_play_area_edit(ipc, U_PLAY_AREA_CANCEL, &points, &editing, &confirmed);
+			return 130;
+		}
+		return confirmed ? 0 : 1;
+	}
+
+	uint32_t action = U_ROOM_SCAN_STATUS;
+	if (strcmp(command, "start") == 0) {
+		action = U_ROOM_SCAN_START;
+	} else if (strcmp(command, "stop") == 0) {
+		action = U_ROOM_SCAN_STOP;
+	} else if (strcmp(command, "stage") == 0) {
+		action = U_ROOM_SCAN_STAGE_CANDIDATE;
+	} else if (strcmp(command, "status") != 0) {
+		PE("Room scan commands: start, stop, status, stage, setup.\n");
+		return 1;
+	}
+	xrt_result_t ret = ipc_call_system_room_scan_control(ipc, action, &active, &keyframes_fused, &triangle_count,
+	                                                     &has_floor_y, &floor_y, &candidate_ready);
+	print_room_scan_status(json_out, active, keyframes_fused, triangle_count, has_floor_y, floor_y,
+	                       candidate_ready);
+	return ret == XRT_SUCCESS ? 0 : 1;
+}
+
+static void
+print_sense_cal_status(bool json_out, bool active, uint32_t frames, const uint32_t cam[4])
+{
+	char path[4096] = "";
+	(void)u_sense_cal_default_path(path, sizeof(path));
+	if (json_out) {
+		P("{\"active\":%s,\"frames\":%u,\"observations\":[%u,%u,%u,%u],\"path\":\"%s\"}\n",
+		  active ? "true" : "false", frames, cam[0], cam[1], cam[2], cam[3], path);
+		fflush(stdout);
+	} else {
+		P("Sense cal capture: %s, %u frames, obs=[%u, %u, %u, %u] (%s)\n", active ? "active" : "stopped",
+		  frames, cam[0], cam[1], cam[2], cam[3], path);
+	}
+}
+
+static int
+control_sense_cal(struct ipc_connection *ipc, const char *command, bool json_out)
+{
+	bool active = false;
+	uint32_t frames = 0, cam[4] = {0};
+
+	if (strcmp(command, "capture") == 0) {
+		if (ipc_call_system_sense_cal_control(ipc, U_SENSE_CAL_START, &active, &frames, &cam[0], &cam[1],
+		                                      &cam[2], &cam[3]) != XRT_SUCCESS) {
+			PE("Cannot start Sense calibration capture.\n");
+			return 1;
+		}
+		play_area_interrupted = 0;
+		signal(SIGINT, on_play_area_signal);
+		signal(SIGTERM, on_play_area_signal);
+		while (active && !play_area_interrupted) {
+			os_nanosleep(200 * U_TIME_1MS_IN_NS);
+			if (play_area_interrupted) {
+				break;
+			}
+			if (ipc_call_system_sense_cal_control(ipc, U_SENSE_CAL_STATUS, &active, &frames, &cam[0],
+			                                      &cam[1], &cam[2], &cam[3]) != XRT_SUCCESS) {
+				return 1;
+			}
+			print_sense_cal_status(json_out, active, frames, cam);
+			if (frames >= 12 && cam[0] >= 30 && cam[1] >= 30 && cam[2] >= 30 && cam[3] >= 30) {
+				break;
+			}
+		}
+		(void)ipc_call_system_sense_cal_control(ipc, U_SENSE_CAL_STOP, &active, &frames, &cam[0], &cam[1],
+		                                        &cam[2], &cam[3]);
+		print_sense_cal_status(json_out, active, frames, cam);
+		return play_area_interrupted ? 130 : 0;
+	}
+
+	uint32_t action = U_SENSE_CAL_STATUS;
+	if (strcmp(command, "start") == 0) {
+		action = U_SENSE_CAL_START;
+	} else if (strcmp(command, "stop") == 0) {
+		action = U_SENSE_CAL_STOP;
+	} else if (strcmp(command, "status") != 0) {
+		PE("Sense cal commands: start, stop, status, capture.\n");
+		return 1;
+	}
+	xrt_result_t ret = ipc_call_system_sense_cal_control(ipc, action, &active, &frames, &cam[0], &cam[1], &cam[2],
+	                                                     &cam[3]);
+	print_sense_cal_status(json_out, active, frames, cam);
+	return ret == XRT_SUCCESS ? 0 : 1;
 }
 
 int
@@ -604,6 +797,9 @@ main(int argc, char *argv[])
 	char *brightness;
 	float floor_eye_height = 0;
 	const char *play_area_action = NULL;
+	const char *room_scan_action = NULL;
+	const char *sense_cal_action = NULL;
+	bool json_out = false;
 	const char *floor_device = NULL;
 	float floor_device_height = FLOOR_DEFAULT_DEVICE_HEIGHT_M;
 
@@ -612,6 +808,9 @@ main(int argc, char *argv[])
 	    {"get-brightness", no_argument, NULL, OPTION_GET_BRIGHTNESS},
 	    {"set-brightness", required_argument, NULL, OPTION_SET_BRIGHTNESS},
 	    {"play-area", required_argument, NULL, OPTION_PLAY_AREA},
+	    {"room-scan", required_argument, NULL, OPTION_ROOM_SCAN},
+	    {"sense-cal", required_argument, NULL, OPTION_SENSE_CAL},
+	    {"json", no_argument, NULL, OPTION_JSON},
 	    {"floor-eye-height", required_argument, NULL, OPTION_FLOOR_EYE_HEIGHT},
 	    {"floor-device", required_argument, NULL, OPTION_FLOOR_DEVICE},
 	    {"floor-device-height", required_argument, NULL, OPTION_FLOOR_DEVICE_HEIGHT},
@@ -652,6 +851,15 @@ main(int argc, char *argv[])
 			play_area_action = optarg;
 			op_mode = MODE_PLAY_AREA;
 			break;
+		case OPTION_ROOM_SCAN:
+			room_scan_action = optarg;
+			op_mode = MODE_ROOM_SCAN;
+			break;
+		case OPTION_SENSE_CAL:
+			sense_cal_action = optarg;
+			op_mode = MODE_SENSE_CAL;
+			break;
+		case OPTION_JSON: json_out = true; break;
 		case OPTION_FLOOR_EYE_HEIGHT: {
 			floor_eye_height = strtof(optarg, NULL);
 			if (!(floor_eye_height >= 0.5f && floor_eye_height <= 2.5f)) {
@@ -689,6 +897,9 @@ main(int argc, char *argv[])
 				PE("    --set-brightness <[+-]brightness[%%]>: Set display brightness\n");
 				PE("    --play-area "
 				   "<setup|review-live|review-scan|begin|review|mark|mark-head|undo|confirm|cancel|status>\n");
+				PE("    --room-scan <start|stop|status|stage|setup>: Control live stereo room scanning\n");
+				PE("    --sense-cal <start|stop|status|capture>: Control privacy-safe Sense calibration dump\n");
+				PE("    --json: Output machine-readable JSON for play-area, room-scan, and sense-cal\n");
 				PE("    --floor-eye-height <m>: Set the STAGE floor this far below the head; stand "
 				   "upright\n");
 				PE("    --floor-device <left|right|id>: Set the STAGE floor from a controller resting "
@@ -740,7 +951,9 @@ main(int argc, char *argv[])
 	case MODE_RECENTER: exit(recenter_local_spaces(&ipc_c)); break;
 	case MODE_GET_BRIGHTNESS: exit(get_brightness(&ipc_c, device_val)); break;
 	case MODE_SET_BRIGHTNESS: exit(set_brightness(&ipc_c, device_val, brightness)); break;
-	case MODE_PLAY_AREA: exit(edit_play_area(&ipc_c, play_area_action)); break;
+	case MODE_PLAY_AREA: exit(edit_play_area(&ipc_c, play_area_action, json_out)); break;
+	case MODE_ROOM_SCAN: exit(control_room_scan(&ipc_c, room_scan_action, json_out)); break;
+	case MODE_SENSE_CAL: exit(control_sense_cal(&ipc_c, sense_cal_action, json_out)); break;
 	case MODE_CALIBRATE_FLOOR:
 		if ((floor_eye_height > 0) == (floor_device != NULL)) {
 			PE("Use either --floor-eye-height or --floor-device.\n");

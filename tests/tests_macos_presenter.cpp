@@ -6,6 +6,7 @@
 #include "util/u_play_area.h"
 #include "util/u_room_scan_capture.h"
 #include "util/u_room_scan_live.h"
+#include "util/u_sense_cal_control.h"
 #include "catch_amalgamated.hpp"
 #include <cmath>
 #include <cstdlib>
@@ -223,8 +224,15 @@ TEST_CASE("Live stereo room scanner produces world-space triangles on a backgrou
 		cal.cameras[i].head_from_camera.orientation = {0, 0, 0, 1};
 		cal.cameras[i].head_from_camera.position = {i == 0 ? -0.07f : 0.07f, 0.0f, 0.0f};
 	}
-	u_room_scan_live *live = u_room_scan_live_create(&cal, 256, 254);
+	u_room_scan_live *live = u_room_scan_live_create(&cal, 256, 254, false);
 	REQUIRE(live != nullptr);
+	CHECK_FALSE(u_room_scan_live_is_enabled(live));
+	u_room_scan_live_set_active(live);
+	CHECK(u_room_scan_live_available());
+
+	u_room_scan_live_status status{};
+	REQUIRE(u_room_scan_live_control_active(U_ROOM_SCAN_START, &status, nullptr));
+	CHECK(status.active);
 
 	xrt_frame *left = nullptr;
 	xrt_frame *right = nullptr;
@@ -267,6 +275,69 @@ TEST_CASE("Live stereo room scanner produces world-space triangles on a backgrou
 	}
 	CHECK(mesh.keyframes_fused == 1);
 	CHECK(mesh.triangle_count > 0);
+	REQUIRE(u_room_scan_live_control_active(U_ROOM_SCAN_STOP, &status, nullptr));
+	CHECK_FALSE(status.active);
 	u_room_scan_live_destroy(&live);
 	CHECK(live == nullptr);
+	CHECK_FALSE(u_room_scan_live_available());
+}
+
+TEST_CASE("Live draft floor update, direct polygon staging, and Sense cal IPC control", "[macos][play-area][sense-cal]")
+{
+	u_play_area_enable();
+	u_play_area_polygon poly{};
+	poly.floor_y = -1.62f;
+	poly.count = 4;
+	poly.points[0] = {-1.0f, -1.0f};
+	poly.points[1] = {1.0f, -1.0f};
+	poly.points[2] = {1.0f, 1.0f};
+	poly.points[3] = {-1.0f, 1.0f};
+	REQUIRE(u_play_area_stage_polygon(&poly));
+	u_play_area_view view{};
+	u_play_area_snapshot(&view);
+	CHECK(view.editing);
+	CHECK(view.polygon.count == 4);
+	CHECK(view.polygon.floor_y == Catch::Approx(-1.62f));
+	CHECK(u_play_area_update(U_PLAY_AREA_CANCEL, {}));
+
+	REQUIRE(u_play_area_update(U_PLAY_AREA_BEGIN, {0.0f, -1.50f, 0.0f}));
+	u_play_area_set_draft_floor(-1.68f);
+	u_play_area_snapshot(&view);
+	CHECK(view.polygon.floor_y == Catch::Approx(-1.68f));
+	CHECK(u_play_area_update(U_PLAY_AREA_CANCEL, {}));
+
+	char tmpl[] = "/tmp/monado_sense_cal_test_XXXXXX";
+	char *dir = mkdtemp(tmpl);
+	REQUIRE(dir != nullptr);
+	std::string dump_path = std::string(dir) + "/obs.jsonl";
+	const char *orig_env = getenv("PSVR2_SENSE_CAL_DUMP");
+	std::string orig = orig_env ? orig_env : "";
+	REQUIRE(setenv("PSVR2_SENSE_CAL_DUMP", dump_path.c_str(), 1) == 0);
+
+	u_sense_cal_status sc{};
+	REQUIRE(u_sense_cal_control(U_SENSE_CAL_START, &sc));
+	CHECK(sc.active);
+	CHECK(u_sense_cal_is_active());
+	const uint32_t delta[4] = {4, 5, 0, 3};
+	const char *sample_line = "{\"frame\":0,\"observations\":[]}\n";
+	u_sense_cal_write_line(sample_line, strlen(sample_line), delta);
+	REQUIRE(u_sense_cal_control(U_SENSE_CAL_STATUS, &sc));
+	CHECK(sc.frames == 1);
+	CHECK(sc.cam_obs[0] == 4);
+	CHECK(sc.cam_obs[1] == 5);
+	CHECK(sc.cam_obs[2] == 0);
+	CHECK(sc.cam_obs[3] == 3);
+	REQUIRE(u_sense_cal_control(U_SENSE_CAL_STOP, &sc));
+	CHECK_FALSE(sc.active);
+
+	struct stat st{};
+	REQUIRE(stat(dump_path.c_str(), &st) == 0);
+	CHECK((st.st_mode & 0777) == 0600);
+	unlink(dump_path.c_str());
+	rmdir(dir);
+	if (orig_env != nullptr) {
+		setenv("PSVR2_SENSE_CAL_DUMP", orig.c_str(), 1);
+	} else {
+		unsetenv("PSVR2_SENSE_CAL_DUMP");
+	}
 }

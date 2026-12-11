@@ -14,6 +14,7 @@
 #include "oriented_bootstrap.hpp"
 
 #include "util/u_time.h"
+#include "util/u_sense_cal_control.h"
 #include "os/os_time.h"
 
 #include <algorithm>
@@ -107,20 +108,9 @@ cameras_in_view(const std::vector<JointSolveCamera> &cameras, const xrt_vec3 &p_
 //! Opt-in privacy-safe dump of matched multi-camera LED centroids (no images) for self-calibration.
 struct SenseCalDumper
 {
-	bool checked = false;
-	FILE *file = nullptr;
 	uint32_t frames = 0;
 	int64_t last_ns = 0;
-	static constexpr uint32_t kMaxFrames = 300;
 	static constexpr int64_t kMinIntervalNs = 150 * U_TIME_1MS_IN_NS;
-
-	~SenseCalDumper()
-	{
-		if (file != nullptr) {
-			fclose(file);
-			file = nullptr;
-		}
-	}
 
 	void
 	maybe_record(int64_t timestamp_ns,
@@ -130,46 +120,38 @@ struct SenseCalDumper
 	             const std::vector<Camera *> &camera_of,
 	             const JointSolveResult &result)
 	{
-		if (!checked) {
-			checked = true;
-			const char *path = getenv("PSVR2_SENSE_CAL_DUMP");
-			if (path != nullptr && path[0] != '\0') {
-#ifdef XRT_OS_UNIX
-				int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-				if (fd >= 0) {
-					file = fdopen(fd, "w");
-					if (file == nullptr) {
-						close(fd);
-					}
-				}
-#else
-				file = fopen(path, "w");
-#endif
-			}
-		}
-		if (file == nullptr || frames >= kMaxFrames || result.cameras_used < 2 ||
-		    result.correspondences.size() < 5) {
+		if (!u_sense_cal_is_active() || result.cameras_used < 2 || result.correspondences.size() < 5) {
 			return;
 		}
 		if (last_ns != 0 && timestamp_ns - last_ns < kMinIntervalNs) {
 			return;
 		}
-		fprintf(file,
-		        "{\"frame\":%u,\"timestamp_ns\":%" PRId64 ",\"device_id\":%u,\"cameras_used\":%u,"
-		        "\"rms_px\":%.4f,\"observations\":[",
-		        frames, timestamp_ns, (unsigned)device_id, (unsigned)result.cameras_used, result.rms_px);
+		std::string line;
+		line.reserve(1024);
+		char buf[256];
+		snprintf(buf, sizeof(buf),
+		         "{\"frame\":%u,\"timestamp_ns\":%" PRId64 ",\"device_id\":%u,\"cameras_used\":%u,"
+		         "\"rms_px\":%.4f,\"observations\":[",
+		         frames, timestamp_ns, (unsigned)device_id, (unsigned)result.cameras_used, result.rms_px);
+		line += buf;
+		uint32_t cam_delta[4] = {0, 0, 0, 0};
 		for (size_t i = 0; i < result.correspondences.size(); ++i) {
 			const JointSolveMatch &m = result.correspondences[i];
 			const t_blob &b = cameras[m.camera].blobs[m.blob];
 			const t_constellation_tracker_led &led = model.leds[m.led];
-			fprintf(file,
-			        "%s{\"camera\":%u,\"led_id\":%u,\"u\":%.3f,\"v\":%.3f,"
-			        "\"led_pos\":[%.6f,%.6f,%.6f]}",
-			        i == 0 ? "" : ",", (unsigned)camera_of[m.camera]->index, (unsigned)led.id, b.center.x,
-			        b.center.y, led.position.x, led.position.y, led.position.z);
+			const uint32_t cam_idx = static_cast<uint32_t>(camera_of[m.camera]->index);
+			if (cam_idx < 4) {
+				cam_delta[cam_idx]++;
+			}
+			snprintf(buf, sizeof(buf),
+			         "%s{\"camera\":%u,\"led_id\":%u,\"u\":%.3f,\"v\":%.3f,"
+			         "\"led_pos\":[%.6f,%.6f,%.6f]}",
+			         i == 0 ? "" : ",", (unsigned)cam_idx, (unsigned)led.id, b.center.x, b.center.y,
+			         led.position.x, led.position.y, led.position.z);
+			line += buf;
 		}
-		fprintf(file, "]}\n");
-		fflush(file);
+		line += "]}\n";
+		u_sense_cal_write_line(line.data(), line.size(), cam_delta);
 		frames++;
 		last_ns = timestamp_ns;
 	}

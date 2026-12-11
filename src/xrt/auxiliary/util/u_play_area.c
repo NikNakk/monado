@@ -349,6 +349,37 @@ u_play_area_set_pointer(const struct xrt_vec3 *point)
 }
 
 void
+u_play_area_set_draft_floor(float floor_y)
+{
+	if (!isfinite(floor_y)) {
+		return;
+	}
+	pthread_mutex_lock(&play_area_lock);
+	if (editing && draft.count == 0) {
+		draft.floor_y = floor_y;
+	}
+	pthread_mutex_unlock(&play_area_lock);
+}
+
+bool
+u_play_area_stage_polygon(const struct u_play_area_polygon *polygon)
+{
+	if (polygon == NULL || !u_play_area_valid(polygon)) {
+		return false;
+	}
+	pthread_mutex_lock(&play_area_lock);
+	const bool ok = enabled;
+	if (ok) {
+		has_pointer = false;
+		draft = *polygon;
+		editing = true;
+		reviewing_scan = true;
+	}
+	pthread_mutex_unlock(&play_area_lock);
+	return ok;
+}
+
+void
 u_play_area_invalidate(void)
 {
 	pthread_mutex_lock(&play_area_lock);

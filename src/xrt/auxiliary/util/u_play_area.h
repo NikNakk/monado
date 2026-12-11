@@ -76,6 +76,14 @@ u_play_area_invalidate(void);
 void
 u_play_area_set_pointer(const struct xrt_vec3 *point);
 
+//! Update the draft floor Y while editing with no corners placed yet.
+void
+u_play_area_set_draft_floor(float floor_y);
+
+//! Stage a validated polygon directly into the editor draft for live preview.
+bool
+u_play_area_stage_polygon(const struct u_play_area_polygon *polygon);
+
 #endif
 #ifdef __cplusplus
 }
