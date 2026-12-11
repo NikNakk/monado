@@ -2,7 +2,7 @@ name: Threshold release
 on:
   push:
     tags: ['threshold-*']
-    branches: ['codex/threshold-releases']
+    branches: ['codex/threshold-release-xcode27']
   workflow_dispatch:
     inputs:
       version:
@@ -92,12 +92,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: [{"platform": "macos-arm64", "extra_platform": "macos-x86_64", "os": "macos-15", "role": "service", "extra_role": "wine-client"}]
+        include: [{"platform": "macos-arm64", "extra_platform": "macos-x86_64", "os": "xcode-27", "role": "service", "extra_role": "wine-client"}]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     env:
       COMPONENT: 'monado'
-      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
       PLATFORM: ${{ matrix.platform }}
       EXTRA_PLATFORM: ${{ matrix.extra_platform }}
       DISPATCH_VERSION: ${{ inputs.version }}
