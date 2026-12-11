@@ -332,6 +332,77 @@ class VoxelRoomGrid:
         clear = floor_seen & np.all(free_vox[:, o0:o1, :], axis=1)
         return clear, obstacle
 
+    def estimate_floor_y(self, median_head_y: float, min_hits: int = 2, min_cells: int = 60) -> float | None:
+        """Estimate floor elevation as the lowest strong horizontal surface below the head."""
+        req = 1 if self.keyframes_fused < 2 else min_hits
+        occupied = (self.occ >= req) & (self.occ.astype(np.float32) >= 0.25 * self.free.astype(np.float32))
+        # Upward-facing surface voxels: occupied with non-occupied cell immediately above.
+        top_exposed = occupied.copy()
+        top_exposed[:, :-1, :] &= ~occupied[:, 1:, :]
+        counts = top_exposed.sum(axis=(0, 2)).astype(np.float64)
+
+        y_min = median_head_y - 2.30
+        y_max = median_head_y - 0.70
+        lo = max(1, int(math.floor((y_min - self.min_bound[1]) / self.voxel_m)))
+        hi = min(self.shape[1] - 2, int(math.ceil((y_max - self.min_bound[1]) / self.voxel_m)))
+        if hi <= lo:
+            return None
+
+        # 3-slice (+/-1 voxel) horizontal support per elevation.
+        support = np.array([counts[iy - 1 : iy + 2].sum() for iy in range(lo, hi + 1)], dtype=np.float64)
+        peak = float(support.max()) if support.size > 0 else 0.0
+        threshold = max(float(min_cells), 0.25 * peak)
+        candidates = np.nonzero(support >= threshold)[0]
+        if candidates.size == 0:
+            return None
+
+        # Pick the lowest qualifying local peak (avoids desktops/beds winning over the floor).
+        best_rel = int(candidates[0])
+        while best_rel + 1 < support.size and support[best_rel + 1] >= support[best_rel]:
+            best_rel += 1
+        best_iy = lo + best_rel
+        w_slice = counts[best_iy - 1 : best_iy + 2]
+        ys = self.min_bound[1] + (np.arange(best_iy - 1, best_iy + 2) + 0.5) * self.voxel_m
+        return float(np.sum(w_slice * ys) / np.sum(w_slice))
+
+    def export_mesh_obj(self, path: Path, min_hits: int = 2) -> int:
+        """Export exposed faces of occupied voxels as a triangulated Wavefront OBJ mesh."""
+        req = 1 if self.keyframes_fused < 2 else min_hits
+        occupied = (self.occ >= req) & (self.occ.astype(np.float32) >= 0.25 * self.free.astype(np.float32))
+        nx, ny, nz = self.shape
+        v_size = self.voxel_m
+        ox, oy, oz = self.min_bound
+
+        # Face definitions: (dx, dy, dz, 4 corner offsets in (x,y,z) CCW from outside).
+        faces = [
+            (1, 0, 0, ((1, 0, 0), (1, 1, 0), (1, 1, 1), (1, 0, 1))),
+            (-1, 0, 0, ((0, 0, 1), (0, 1, 1), (0, 1, 0), (0, 0, 0))),
+            (0, 1, 0, ((0, 1, 0), (0, 1, 1), (1, 1, 1), (1, 1, 0))),
+            (0, -1, 0, ((0, 0, 1), (0, 0, 0), (1, 0, 0), (1, 0, 1))),
+            (0, 0, 1, ((0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1))),
+            (0, 0, -1, ((1, 0, 0), (0, 0, 0), (0, 1, 0), (1, 1, 0))),
+        ]
+        lines = ["# PS VR2 stereo room scan surface mesh\n"]
+        vert_idx = 1
+        tri_count = 0
+        for dx, dy, dz, corners in faces:
+            neighbor = np.zeros_like(occupied)
+            sx0, sx1 = max(0, -dx), min(nx, nx - dx)
+            sy0, sy1 = max(0, -dy), min(ny, ny - dy)
+            sz0, sz1 = max(0, -dz), min(nz, nz - dz)
+            neighbor[sx0:sx1, sy0:sy1, sz0:sz1] = occupied[sx0 + dx : sx1 + dx, sy0 + dy : sy1 + dy, sz0 + dz : sz1 + dz]
+            exposed = occupied & (~neighbor)
+            ixs, iys, izs = np.nonzero(exposed)
+            for ix, iy, iz in zip(ixs.tolist(), iys.tolist(), izs.tolist()):
+                for cx, cy, cz in corners:
+                    lines.append(f"v {ox + (ix + cx) * v_size:.4f} {oy + (iy + cy) * v_size:.4f} {oz + (iz + cz) * v_size:.4f}\n")
+                lines.append(f"f {vert_idx} {vert_idx + 1} {vert_idx + 2}\n")
+                lines.append(f"f {vert_idx} {vert_idx + 2} {vert_idx + 3}\n")
+                vert_idx += 4
+                tri_count += 2
+        path.write_text("".join(lines))
+        return tri_count
+
 
 def polygon_valid(points: list[tuple[float, float]]) -> bool:
     """Matches u_play_area_valid() in src/xrt/auxiliary/util/u_play_area.c."""
@@ -503,6 +574,7 @@ def run_scan(
     calibration_path: Path,
     capture_dir: Path,
     floor_y_override: float | None = None,
+    auto_floor: bool = False,
     margin_m: float = 0.30,
     voxel_m: float = 0.05,
     rect_scale: float = 0.5,
@@ -526,14 +598,15 @@ def run_scan(
         raise ValueError("Invalid capture session identifier")
 
     head_positions = [(float(r["head_pose"]["position"]["x"]), float(r["head_pose"]["position"]["z"])) for r in records]
+    median_head_y = float(np.median([float(r["head_pose"]["position"]["y"]) for r in records]))
     floor_samples = [float(r["floor_y"]) for r in records if r.get("floor_y") is not None]
     if floor_y_override is not None:
         floor_y = float(floor_y_override)
-    elif floor_samples:
+    elif floor_samples and not auto_floor:
         floor_y = float(np.median(floor_samples))
     else:
-        # Conservative fallback: 1.6 m below median head height.
-        floor_y = float(np.median([float(r["head_pose"]["position"]["y"]) for r in records]) - 1.6)
+        # Initial grid anchor 1.6 m below median head height; refined below if auto_floor finds a plane.
+        floor_y = median_head_y - 1.6
 
     center_xz = (float(np.mean([p[0] for p in head_positions])), float(np.mean([p[1] for p in head_positions])))
     if not all(math.isfinite(v) for v in (floor_y, *center_xz)):
@@ -551,14 +624,20 @@ def run_scan(
         t_wh = np.array([rec["head_pose"]["position"][a] for a in "xyz"], dtype=np.float64)
         total_points += grid.fuse_depth(rig, depth, R_wh, t_wh)
 
+    estimated_floor_y = grid.estimate_floor_y(median_head_y)
+    if (auto_floor or (floor_y_override is None and not floor_samples)) and estimated_floor_y is not None:
+        floor_y = estimated_floor_y
+        grid.floor_y = floor_y
+
     clear, obstacle = grid.build_clearance_map()
     polygon = extract_play_area_polygon(grid, clear, obstacle, seed_xz=head_positions[0], margin_m=margin_m)
     return {
         "capture_session": session,
-        "has_measured_floor": floor_y_override is not None or bool(floor_samples),
+        "has_measured_floor": floor_y_override is not None or bool(floor_samples) or (estimated_floor_y is not None),
         "keyframes": len(records),
         "fused_points": total_points,
         "floor_y": floor_y,
+        "estimated_floor_y": estimated_floor_y,
         "polygon": polygon,
         "valid_polygon": polygon_valid(polygon),
         "grid": grid,
@@ -710,10 +789,15 @@ def run_self_test() -> int:
             )
         (tmp_dir / "keyframes.jsonl").write_text("\n".join(manifest_lines) + "\n")
 
-        res = run_scan(calib_path, tmp_dir, floor_y_override=0.0, margin_m=0.25, voxel_m=0.05, rect_scale=1.0)
+        res = run_scan(calib_path, tmp_dir, auto_floor=True, margin_m=0.25, voxel_m=0.05, rect_scale=1.0)
         assert res["fused_points"] > 10000
+        assert res["estimated_floor_y"] is not None
+        assert abs(res["estimated_floor_y"] - 0.0) < 0.08, f"Auto floor error: {res['estimated_floor_y']}"
         assert np.any(res["obstacle"])
         assert not res["valid_polygon"], "Sparse clearance observations should withhold export"
+        mesh_path = tmp_dir / "room_mesh.obj"
+        tri_count = res["grid"].export_mesh_obj(mesh_path)
+        assert tri_count > 500 and mesh_path.stat().st_size > 1000
 
         # Use dense, known geometry to exercise successful export and enclosed holes.
         grid = VoxelRoomGrid(center_xz=(0, 0), floor_y=0, half_extent_m=2.0, voxel_m=0.05)
@@ -753,6 +837,8 @@ def run_self_test() -> int:
                     "self_test": "PASS",
                     "keyframes": res["keyframes"],
                     "fused_points": res["fused_points"],
+                    "estimated_floor_y": round(res["estimated_floor_y"], 4),
+                    "mesh_triangles": tri_count,
                     "sparse_capture_exported": res["valid_polygon"],
                     "fully_observed_polygon_vertices": len(poly),
                 },
@@ -768,6 +854,7 @@ def main() -> int:
     parser.add_argument("calibration", nargs="?", type=Path, help="Path to passthrough.json")
     parser.add_argument("capture_dir", nargs="?", type=Path, help="Directory with keyframes.jsonl and stereo frames")
     parser.add_argument("--floor-y", type=float, default=None, help="Override floor Y in tracking-origin metres")
+    parser.add_argument("--auto-floor", action="store_true", help="Estimate floor Y from lowest horizontal scan surface")
     parser.add_argument("--margin-m", type=float, default=0.30, help="Safety erosion margin in metres (default: 0.30)")
     parser.add_argument("--voxel-m", type=float, default=0.05, help="Voxel size in metres (default: 0.05)")
     parser.add_argument("--rect-scale", type=float, default=0.5, help="Rectified stereo scale factor (default: 0.5)")
@@ -775,6 +862,7 @@ def main() -> int:
         "--stage-candidate", action="store_true", help="Stage a draft inside the active capture directory"
     )
     parser.add_argument("--out-debug-png", type=Path, default=None, help="Write top-down clearance debug PNG")
+    parser.add_argument("--out-mesh-obj", type=Path, default=None, help="Write triangulated surface mesh (.obj)")
     parser.add_argument("--out-json", type=Path, default=None, help="Write summary JSON")
     args = parser.parse_args()
 
@@ -787,6 +875,7 @@ def main() -> int:
         args.calibration,
         args.capture_dir,
         floor_y_override=args.floor_y,
+        auto_floor=args.auto_floor,
         margin_m=args.margin_m,
         voxel_m=args.voxel_m,
         rect_scale=args.rect_scale,
@@ -795,10 +884,13 @@ def main() -> int:
         "keyframes": res["keyframes"],
         "fused_points": res["fused_points"],
         "floor_y": res["floor_y"],
+        "estimated_floor_y": res["estimated_floor_y"],
         "valid_polygon": res["valid_polygon"],
         "polygon_vertices": len(res["polygon"]),
         "polygon": res["polygon"],
     }
+    if args.out_mesh_obj is not None:
+        summary["mesh_triangles"] = res["grid"].export_mesh_obj(args.out_mesh_obj)
     if args.out_debug_png is not None:
         save_debug_png(
             args.out_debug_png,
