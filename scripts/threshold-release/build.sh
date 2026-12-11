@@ -123,6 +123,7 @@ monado)
   opts=(-DCMAKE_PREFIX_PATH="$tf" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_RPATH='@loader_path/../lib'
     -DBUILD_TESTING=OFF -DGIT_DESC="$build_tag" -DXRT_FEATURE_SERVICE=ON
     -DXRT_HAVE_OPENGLES=OFF -DXRT_HAVE_SDL2=OFF -DXRT_MODULE_MONADO_GUI=OFF
+    -DXRT_HAVE_OPENCV=OFF -DXRT_HAVE_BIGCERES=OFF
     -DXRT_FEATURE_WINDOW_PEEK=OFF -DXRT_FEATURE_DEBUG_GUI=OFF -DXRT_FEATURE_CLIENT_DEBUG_GUI=OFF
     -DXRT_FEATURE_OPENXR_INTERACTION_KHR_GENERIC=ON
     # Foveation extensions default off in Monado. The bridge and KosmicKrisp take the
@@ -170,7 +171,8 @@ monado)
   # Supply the client loaders as runtime files, independent of developer prefixes.
   clone_input https://github.com/KhronosGroup/OpenXR-SDK.git f2448a8797c85814aa892efc1ab8707900fbcc78 "$work/OpenXR-SDK"
   cmake -S "$work/OpenXR-SDK" -B "$work/openxr-build" -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release -DBUILD_LOADER=ON -DDYNAMIC_LOADER=ON -DBUILD_API_LAYERS=OFF -DBUILD_TESTS=OFF
+    -DCMAKE_BUILD_TYPE=Release -DBUILD_LOADER=ON -DDYNAMIC_LOADER=ON -DBUILD_API_LAYERS=OFF -DBUILD_TESTS=OFF \
+    -DBUILD_WITH_SYSTEM_JSONCPP=OFF -DVulkan_INCLUDE_DIR="$(brew --prefix vulkan-headers)/include"
   cmake --build "$work/openxr-build" --target openxr_loader --parallel 3
   cp "$work/openxr-build/src/loader/libopenxr_loader.dylib" "$PREFIX/lib/"
   cp "$(brew --prefix vulkan-loader)/lib/libvulkan.1.dylib" "$PREFIX/lib/"
@@ -218,7 +220,8 @@ monado)
 
     clone_input https://github.com/KhronosGroup/OpenXR-SDK.git f2448a8797c85814aa892efc1ab8707900fbcc78 "$work/OpenXR-SDK" "$PREFIX_EXTRA"
     cmake -S "$work/OpenXR-SDK" -B "$work/openxr-build-x86_64" -G Ninja \
-      -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=x86_64 -DBUILD_LOADER=ON -DDYNAMIC_LOADER=ON -DBUILD_API_LAYERS=OFF -DBUILD_TESTS=OFF
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=x86_64 -DBUILD_LOADER=ON -DDYNAMIC_LOADER=ON -DBUILD_API_LAYERS=OFF -DBUILD_TESTS=OFF \
+      -DBUILD_WITH_SYSTEM_JSONCPP=OFF -DVulkan_INCLUDE_DIR="$(brew --prefix vulkan-headers)/include"
     cmake --build "$work/openxr-build-x86_64" --target openxr_loader --parallel 3
     cp "$work/openxr-build-x86_64/src/loader/libopenxr_loader.dylib" "$PREFIX_EXTRA/lib/"
   fi
