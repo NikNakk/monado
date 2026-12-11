@@ -826,7 +826,7 @@ poll_play_area(struct comp_window_macos_wsi *w)
 	}
 	struct u_play_area_view view;
 	u_play_area_snapshot(&view);
-	if (!view.editing && !view.confirmed) {
+	if (!view.editing && !view.confirmed && !view.scan_session_active) {
 		w->play_area_had_tracking = false;
 		goto hide;
 	}
@@ -855,7 +855,7 @@ poll_play_area(struct comp_window_macos_wsi *w)
 	w->play_area_had_tracking = true;
 	w->play_area_last_tracking_ns = now;
 	w->play_area_last_position = pose.pose.position;
-	if ((view.editing && !w->system_view_visible) ||
+	if ((!view.editing && !view.confirmed) || (view.editing && !w->system_view_visible) ||
 	    (!view.editing && u_play_area_distance(&view.polygon, (struct xrt_vec2){pose.pose.position.x,
 	                                                                            pose.pose.position.z}) > 0.5f)) {
 		goto hide;

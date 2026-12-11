@@ -28,6 +28,7 @@ enum u_play_area_action
 	U_PLAY_AREA_CANCEL,
 	U_PLAY_AREA_STATUS,
 	U_PLAY_AREA_ADD_HEAD,
+	U_PLAY_AREA_REVIEW_SCAN,
 };
 
 struct u_play_area_view
@@ -35,6 +36,7 @@ struct u_play_area_view
 	struct u_play_area_polygon polygon;
 	bool editing;
 	bool confirmed;
+	bool scan_session_active;
 	bool has_pointer;
 	struct xrt_vec3 pointer;
 };
@@ -60,6 +62,13 @@ u_play_area_snapshot(struct u_play_area_view *out);
 //! Apply an editor action. `value` is a new point or the floor Y for BEGIN.
 bool
 u_play_area_update(enum u_play_area_action action, struct xrt_vec3 value);
+
+//! Bind scan previews to the live recorder and its tracking origin.
+void
+u_play_area_set_scan_session(const char *dir, const char *session_id);
+
+void
+u_play_area_clear_scan_session(const char *session_id);
 
 void
 u_play_area_invalidate(void);

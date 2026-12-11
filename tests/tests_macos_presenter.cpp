@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSL-1.0
 #include "../src/xrt/compositor/main/comp_macos_presenter.h"
 #include "../src/xrt/drivers/psvr2/psvr2_function_button.h"
+#include "util/u_frame.h"
 #include "util/u_play_area.h"
 #include "util/u_room_scan_capture.h"
 #include "catch_amalgamated.hpp"
@@ -86,25 +87,20 @@ TEST_CASE("The room perimeter supports concave outlines and rejects crossings", 
 	CHECK_FALSE(u_play_area_valid(&outline));
 }
 
-TEST_CASE("Room scan keyframe capture gates motion, velocity, and writes private files", "[macos][room-scan]")
+TEST_CASE("Room scan keyframe capture gates motion, drains frames and protects prior sessions", "[macos][room-scan]")
 {
 	char tmpl[] = "/tmp/monado_room_scan_test_XXXXXX";
-	char *dir = mkdtemp(tmpl);
-	REQUIRE(dir != nullptr);
+	char *parent = mkdtemp(tmpl);
+	REQUIRE(parent != nullptr);
+	const std::string dir = std::string(parent) + "/capture";
 
 	u_room_scan_capture cap{};
-	u_room_scan_capture_init(&cap, dir, 4);
-	REQUIRE(cap.enabled);
+	u_room_scan_capture_init(&cap, dir.c_str(), 4);
+	REQUIRE(cap.writer != nullptr);
 
-	uint8_t buf[64] = {42};
-	xrt_frame left{};
-	left.width = 8;
-	left.height = 8;
-	left.format = XRT_FORMAT_L8;
-	left.data = buf;
-	left.size = sizeof(buf);
-	left.timestamp = 1000000000LL;
-	xrt_frame right = left;
+	u_room_scan_capture other{};
+	u_room_scan_capture_init(&other, dir.c_str(), 4);
+	REQUIRE(other.writer == nullptr);
 
 	xrt_space_relation rel{};
 	rel.relation_flags = static_cast<xrt_space_relation_flags>(
@@ -114,44 +110,102 @@ TEST_CASE("Room scan keyframe capture gates motion, velocity, and writes private
 	rel.pose.orientation = {0, 0, 0, 1};
 	rel.pose.position = {0, 1.6f, 0};
 
-	// High angular speed is rejected.
+	xrt_frame *left = nullptr, *right = nullptr;
+	u_frame_create_one_off(XRT_FORMAT_L8, 8, 8, &left);
+	u_frame_create_one_off(XRT_FORMAT_L8, 8, 8, &right);
+	REQUIRE(left != nullptr);
+	REQUIRE(right != nullptr);
+	left->data[0] = 42;
+	left->timestamp = right->timestamp = 1000000000LL;
+
 	rel.angular_velocity = {0, 2.0f, 0};
-	CHECK_FALSE(u_room_scan_capture_write(&cap, &left, &right, &rel, true, 0.0f));
-
-	// Stationary first keyframe succeeds.
+	CHECK_FALSE(u_room_scan_capture_enqueue(&cap, left, right, &rel, true, 0.0f));
 	rel.angular_velocity = {0, 0.1f, 0};
-	CHECK(u_room_scan_capture_write(&cap, &left, &right, &rel, true, 0.0f));
-	CHECK(cap.captured_count == 1);
+	bool queued = false;
+	for (int i = 0; i < 100 && !queued; i++) {
+		queued = u_room_scan_capture_enqueue(&cap, left, right, &rel, true, 0.0f);
+		if (!queued) {
+			usleep(1000);
+		}
+	}
+	REQUIRE(queued);
+	CHECK(cap.queued_count == 1);
+	xrt_frame_reference(&left, nullptr);
+	xrt_frame_reference(&right, nullptr);
 
-	// Too little motion after interval is rejected.
-	left.timestamp = right.timestamp = 1500000000LL;
 	rel.pose.position.x = 0.05f;
-	CHECK_FALSE(u_room_scan_capture_write(&cap, &left, &right, &rel, true, 0.0f));
-
-	// Sufficient translation records second keyframe.
+	CHECK_FALSE(u_room_scan_capture_should_record(&cap, 1500000000LL, &rel));
 	rel.pose.position.x = 0.25f;
-	CHECK(u_room_scan_capture_write(&cap, &left, &right, &rel, true, 0.0f));
-	CHECK(cap.captured_count == 2);
+	CHECK(u_room_scan_capture_should_record(&cap, 1500000000LL, &rel));
 
-	// Verify private permissions and manifest lines.
-	std::string manifest_path = std::string(dir) + "/keyframes.jsonl";
+	u_room_scan_capture_destroy(&cap);
+	u_room_scan_capture_init(&other, dir.c_str(), 4);
+	CHECK(other.writer == nullptr);
+
+	const std::string manifest_path = dir + "/keyframes.jsonl";
 	struct stat st{};
 	REQUIRE(stat(manifest_path.c_str(), &st) == 0);
 	CHECK((st.st_mode & 0777) == 0600);
-	std::ifstream mf(manifest_path);
+	std::ifstream manifest(manifest_path);
 	std::string line;
-	int lines = 0;
-	while (std::getline(mf, line)) {
-		if (!line.empty())
-			lines++;
-	}
-	CHECK(lines == 2);
+	REQUIRE(std::getline(manifest, line));
+	CHECK(line.find(cap.session_id) != std::string::npos);
+	CHECK_FALSE(std::getline(manifest, line));
+	std::ifstream left_file(dir + "/kf_0000_left.raw", std::ios::binary);
+	CHECK(left_file.get() == 42);
 
-	// Clean up temp files.
-	unlink((std::string(dir) + "/kf_0000_left.raw").c_str());
-	unlink((std::string(dir) + "/kf_0000_right.raw").c_str());
-	unlink((std::string(dir) + "/kf_0001_left.raw").c_str());
-	unlink((std::string(dir) + "/kf_0001_right.raw").c_str());
+	unlink((dir + "/kf_0000_left.raw").c_str());
+	unlink((dir + "/kf_0000_right.raw").c_str());
 	unlink(manifest_path.c_str());
+	rmdir(dir.c_str());
+	rmdir(parent);
+}
+
+TEST_CASE("A live scan preview saves its polygon only on confirmation", "[macos][play-area][room-scan]")
+{
+	char tmpl[] = "/tmp/monado_scan_preview_test_XXXXXX";
+	const char *dir = mkdtemp(tmpl);
+	REQUIRE(dir != nullptr);
+	const std::string saved_path = std::string(dir) + "/saved.txt";
+	const std::string candidate_path = std::string(dir) + "/" U_ROOM_SCAN_CANDIDATE_NAME;
+	const char *old_outline = "4 0\n-1 -1\n1 -1\n1 1\n-1 1\n";
+	const char *new_outline = "4 0\n-2 -2\n2 -2\n2 2\n-2 2\n";
+	const char *id = "0123456789abcdef0123456789abcdef";
+	std::ofstream(saved_path) << old_outline;
+	std::ofstream(candidate_path) << "room-scan-v1 " << id << "\n" << new_outline;
+
+	const char *override_path = getenv("XRT_MACOS_PLAY_AREA_FILE");
+	const std::string original_path = override_path != nullptr ? override_path : "";
+	REQUIRE(setenv("XRT_MACOS_PLAY_AREA_FILE", saved_path.c_str(), 1) == 0);
+	u_play_area_enable();
+	u_play_area_set_scan_session(dir, "11111111111111111111111111111111");
+	CHECK_FALSE(u_play_area_update(U_PLAY_AREA_REVIEW_SCAN, {}));
+
+	u_play_area_set_scan_session(dir, id);
+	REQUIRE(u_play_area_update(U_PLAY_AREA_REVIEW_SCAN, {}));
+	u_play_area_view view{};
+	u_play_area_snapshot(&view);
+	CHECK(view.editing);
+	CHECK(view.polygon.points[0].x == -2.0f);
+	CHECK(u_play_area_update(U_PLAY_AREA_CANCEL, {}));
+	u_play_area_snapshot(&view);
+	CHECK(view.polygon.points[0].x == -1.0f);
+	std::ifstream saved_before(saved_path);
+	CHECK(std::string(std::istreambuf_iterator<char>(saved_before), {}) == old_outline);
+
+	REQUIRE(u_play_area_update(U_PLAY_AREA_REVIEW_SCAN, {}));
+	CHECK(u_play_area_update(U_PLAY_AREA_CONFIRM, {}));
+	std::ifstream saved_after(saved_path);
+	CHECK(std::string(std::istreambuf_iterator<char>(saved_after), {}) == new_outline);
+	u_play_area_invalidate();
+	CHECK_FALSE(u_play_area_update(U_PLAY_AREA_REVIEW_SCAN, {}));
+
+	if (override_path != nullptr) {
+		setenv("XRT_MACOS_PLAY_AREA_FILE", original_path.c_str(), 1);
+	} else {
+		unsetenv("XRT_MACOS_PLAY_AREA_FILE");
+	}
+	unlink(candidate_path.c_str());
+	unlink(saved_path.c_str());
 	rmdir(dir);
 }

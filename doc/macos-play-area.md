@@ -82,25 +82,35 @@ Once `scripts/psvr2_room_validate.py` confirms tight stereo alignment on
 generate an unconfirmed play-area candidate offline:
 
 1. Start `monado-service` with `PSVR2_CAMERA_STREAMS=1`,
-   `XRT_MACOS_WSI_PASSTHROUGH=1`, and `XRT_MACOS_ROOM_SCAN_DIR=/path/to/scan`.
-   Open passthrough (for example via `monado-ctl --play-area setup` or the
-   system passthrough toggle) and slowly look around the room while standing in
-   the clear area. The service saves private (`0600`) synchronized `bc4` pairs
-   and 6DoF head poses to `keyframes.jsonl` whenever head rotation changes by
-   ≥ 10° or translation by ≥ 15 cm at low angular speed.
-2. Run the offline stereo scanner:
+   `XRT_MACOS_WSI_PASSTHROUGH=1`, `XRT_MACOS_PLAY_AREA=1`, and
+   `XRT_MACOS_ROOM_SCAN_DIR=/path/to/new-scan`. Use a fresh directory name
+   under an existing parent for each capture. The recorder creates it with
+   private permissions.
+2. Calibrate the floor and open `monado-ctl --play-area setup`. Slowly look
+   around the room while standing in the clear area, then cancel the editor
+   with Options. The service queues a stereo pair and its 6DoF head pose
+   after a rotation of at least 10° or a translation of at least 15 cm at low
+   angular speed. If the writer is busy, the compositor can drop a keyframe.
+   Each manifest update publishes only completed image pairs.
+3. Keep the same service running and generate a candidate:
 
 ```sh
 .venv/bin/python scripts/psvr2_room_scan.py \
   "$HOME/Library/Application Support/monado/psvr2/passthrough.json" \
-  /path/to/scan \
-  --out-play-area "$HOME/Library/Application Support/monado/play-area-v1.txt" \
-  --out-debug-png /path/to/scan/clearance.png
+  /path/to/new-scan --stage-candidate \
+  --out-debug-png /path/to/new-scan/clearance.png
 ```
 
-3. Review the top-down `clearance.png` (green = verified clear floor, red =
-   obstacle, dark gray = unknown) and inspect/confirm the outline in-headset
-   with `monado-ctl --play-area review-live`.
+4. Inspect `clearance.png`. Green indicates observed clearance through the
+   required height, red indicates an obstacle, and dark grey is unknown.
+   An outline is staged only when its whole interior fits the eroded clear
+   region and a measured floor is available. Use `--floor-y` with a measured
+   height in tracking-origin metres if the capture did not record one.
+5. After the scanner succeeds, run `monado-ctl --play-area review-scan`.
+   This previews the candidate over passthrough in the capture session.
+   Cross saves it as the play area, and Options closes the preview and keeps
+   the previous outline. If the service restarts or detects tracking loss
+   after acquiring tracking, start a new scan before previewing.
 
 You can verify the scanner without hardware using:
 

@@ -83,6 +83,7 @@ u_play_area_distance(const struct u_play_area_polygon *polygon, struct xrt_vec2 
 
 #ifdef XRT_OS_OSX
 #include "util/u_file.h"
+#include "util/u_room_scan_capture.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -94,11 +95,14 @@ u_play_area_distance(const struct u_play_area_polygon *polygon, struct xrt_vec2 
 static pthread_mutex_t play_area_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool enabled;
 static bool editing;
+static bool reviewing_scan;
 static bool confirmed;
 static bool has_pointer;
 static struct xrt_vec3 pointer;
 static struct u_play_area_polygon saved;
 static struct u_play_area_polygon draft;
+static char scan_session[U_ROOM_SCAN_SESSION_ID_SIZE];
+static char scan_candidate_path[4096];
 
 static bool
 play_area_path(char path[4096])
@@ -110,13 +114,8 @@ play_area_path(char path[4096])
 }
 
 static bool
-load_polygon(struct u_play_area_polygon *polygon)
+read_polygon(FILE *file, struct u_play_area_polygon *polygon)
 {
-	char path[4096];
-	FILE *file = play_area_path(path) ? fopen(path, "r") : NULL;
-	if (file == NULL) {
-		return false;
-	}
 	struct u_play_area_polygon result = {0};
 	unsigned count = 0;
 	bool ok = fscanf(file, "%u %f", &count, &result.floor_y) == 2 && count <= U_PLAY_AREA_MAX_POINTS;
@@ -125,13 +124,31 @@ load_polygon(struct u_play_area_polygon *polygon)
 	}
 	char extra;
 	ok = ok && fscanf(file, " %c", &extra) == EOF;
-	fclose(file);
 	result.count = count;
 	if (!ok || !u_play_area_valid(&result)) {
 		return false;
 	}
 	*polygon = result;
 	return true;
+}
+
+static bool
+load_polygon(const char *path, const char *session_id, struct u_play_area_polygon *polygon)
+{
+	FILE *file = fopen(path, "r");
+	if (file == NULL) {
+		return false;
+	}
+	bool ok = true;
+	if (session_id != NULL) {
+		char expected[sizeof("room-scan-v1 \n") + U_ROOM_SCAN_SESSION_ID_SIZE];
+		char header[sizeof(expected)];
+		snprintf(expected, sizeof(expected), "room-scan-v1 %s\n", session_id);
+		ok = fgets(header, sizeof(header), file) != NULL && strcmp(header, expected) == 0;
+	}
+	ok = ok && read_polygon(file, polygon);
+	fclose(file);
+	return ok;
 }
 
 static bool
@@ -170,7 +187,10 @@ u_play_area_enable(void)
 	pthread_mutex_lock(&play_area_lock);
 	if (!enabled) {
 		// Saved coordinates need a preview and a new confirmation after restart.
-		load_polygon(&saved);
+		char path[4096];
+		if (play_area_path(path)) {
+			load_polygon(path, NULL, &saved);
+		}
 		enabled = true;
 	}
 	pthread_mutex_unlock(&play_area_lock);
@@ -193,15 +213,73 @@ u_play_area_snapshot(struct u_play_area_view *out)
 	    .polygon = editing ? draft : saved,
 	    .editing = editing,
 	    .confirmed = confirmed,
+	    .scan_session_active = scan_session[0] != '\0',
 	    .has_pointer = editing && has_pointer,
 	    .pointer = pointer,
 	};
 	pthread_mutex_unlock(&play_area_lock);
 }
 
+void
+u_play_area_set_scan_session(const char *dir, const char *session_id)
+{
+	pthread_mutex_lock(&play_area_lock);
+	int size = snprintf(scan_candidate_path, sizeof(scan_candidate_path), "%s/%s", dir, U_ROOM_SCAN_CANDIDATE_NAME);
+	scan_session[0] = '\0';
+	if (size > 0 && (size_t)size < sizeof(scan_candidate_path)) {
+		snprintf(scan_session, sizeof(scan_session), "%s", session_id);
+	}
+	pthread_mutex_unlock(&play_area_lock);
+}
+
+void
+u_play_area_clear_scan_session(const char *session_id)
+{
+	pthread_mutex_lock(&play_area_lock);
+	if (strcmp(scan_session, session_id) == 0) {
+		scan_session[0] = '\0';
+		if (reviewing_scan) {
+			reviewing_scan = false;
+			editing = false;
+			has_pointer = false;
+		}
+	}
+	pthread_mutex_unlock(&play_area_lock);
+}
+
+static bool
+review_scan(void)
+{
+	char path[sizeof(scan_candidate_path)];
+	char session_id[sizeof(scan_session)];
+	pthread_mutex_lock(&play_area_lock);
+	const bool available = enabled && !editing && scan_session[0] != '\0';
+	memcpy(path, scan_candidate_path, sizeof(path));
+	memcpy(session_id, scan_session, sizeof(session_id));
+	pthread_mutex_unlock(&play_area_lock);
+
+	struct u_play_area_polygon candidate;
+	if (!available || !load_polygon(path, session_id, &candidate)) {
+		return false;
+	}
+	pthread_mutex_lock(&play_area_lock);
+	const bool ok = !editing && strcmp(scan_session, session_id) == 0;
+	if (ok) {
+		draft = candidate;
+		reviewing_scan = true;
+		has_pointer = false;
+		editing = true;
+	}
+	pthread_mutex_unlock(&play_area_lock);
+	return ok;
+}
+
 bool
 u_play_area_update(enum u_play_area_action action, struct xrt_vec3 value)
 {
+	if (action == U_PLAY_AREA_REVIEW_SCAN) {
+		return review_scan();
+	}
 	pthread_mutex_lock(&play_area_lock);
 	bool ok = enabled;
 	if (!ok) {
@@ -242,11 +320,13 @@ u_play_area_update(enum u_play_area_action action, struct xrt_vec3 value)
 		ok = editing && u_play_area_valid(&draft) && save_polygon(&draft);
 		if (ok) {
 			saved = draft;
+			reviewing_scan = false;
 			confirmed = true;
 			editing = false;
 		}
 		break;
 	case U_PLAY_AREA_CANCEL:
+		reviewing_scan = false;
 		editing = false;
 		has_pointer = false;
 		break;
@@ -272,6 +352,8 @@ void
 u_play_area_invalidate(void)
 {
 	pthread_mutex_lock(&play_area_lock);
+	scan_session[0] = '\0';
+	reviewing_scan = false;
 	confirmed = false;
 	editing = false;
 	has_pointer = false;

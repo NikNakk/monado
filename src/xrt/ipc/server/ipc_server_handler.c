@@ -1829,7 +1829,7 @@ ipc_server_play_area_edit(struct ipc_server *s, uint32_t action)
 			return XRT_ERROR_INVALID_ARGUMENT;
 		}
 		action = U_PLAY_AREA_ADD;
-	} else if (action == U_PLAY_AREA_CONFIRM) {
+	} else if (action == U_PLAY_AREA_CONFIRM || action == U_PLAY_AREA_REVIEW_SCAN) {
 		struct xrt_pose head_pose;
 		if (!play_area_tracked_pose(head, XRT_INPUT_GENERIC_HEAD_POSE, &head_pose)) {
 			return XRT_ERROR_INVALID_ARGUMENT;

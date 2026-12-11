@@ -517,14 +517,23 @@ on_play_area_signal(int sig)
 static int
 edit_play_area(struct ipc_connection *ipc, const char *command)
 {
-	const bool setup = strcmp(command, "setup") == 0 || strcmp(command, "review-live") == 0;
-	if (setup) {
+	const bool setup = strcmp(command, "setup") == 0;
+	const bool scan_review = strcmp(command, "review-scan") == 0;
+	if (setup || scan_review || strcmp(command, "review-live") == 0) {
 		uint32_t points;
 		bool editing, confirmed;
-		const uint32_t action = strcmp(command, "setup") == 0 ? U_PLAY_AREA_BEGIN : U_PLAY_AREA_REVIEW;
+		uint32_t action = setup ? U_PLAY_AREA_BEGIN : U_PLAY_AREA_REVIEW;
+		if (scan_review) {
+			action = U_PLAY_AREA_REVIEW_SCAN;
+		}
 		if (ipc_call_system_play_area_edit(ipc, action, &points, &editing, &confirmed) != XRT_SUCCESS) {
-			PE("Cannot open the play-area editor. Check the floor calibration and WSI passthrough "
-			   "settings.\n");
+			if (scan_review) {
+				PE("Cannot preview a scan. Stage a candidate from the active capture and close any open "
+				   "play-area editor.\n");
+			} else {
+				PE("Cannot open the play-area editor. Check the floor calibration and WSI passthrough "
+				   "settings.\n");
+			}
 			return 1;
 		}
 		play_area_interrupted = 0;
@@ -546,6 +555,10 @@ edit_play_area(struct ipc_connection *ipc, const char *command)
 			(void)ipc_call_system_play_area_edit(ipc, U_PLAY_AREA_CANCEL, &points, &editing, &confirmed);
 			PE("Play area setup cancelled.\n");
 			return 130;
+		}
+		if (scan_review) {
+			P("Scan preview closed. Saved play area: %s\n", confirmed ? "confirmed" : "unconfirmed");
+			return 0;
 		}
 		P("Play area: %u points, %s\n", points, confirmed ? "confirmed" : "unconfirmed");
 		return confirmed ? 0 : 1;
@@ -575,7 +588,7 @@ edit_play_area(struct ipc_connection *ipc, const char *command)
 		}
 		return 0;
 	}
-	PE("Play area commands: begin, review, mark, mark-head, undo, confirm, cancel, status.\n");
+	PE("Play area commands: setup, review-live, review-scan, begin, review, mark, mark-head, undo, confirm, cancel, status.\n");
 	return 1;
 }
 
@@ -675,7 +688,7 @@ main(int argc, char *argv[])
 				PE("    --get-brightness: Get current display brightness in percent\n");
 				PE("    --set-brightness <[+-]brightness[%%]>: Set display brightness\n");
 				PE("    --play-area "
-				   "<setup|review-live|begin|review|mark|mark-head|undo|confirm|cancel|status>\n");
+				   "<setup|review-live|review-scan|begin|review|mark|mark-head|undo|confirm|cancel|status>\n");
 				PE("    --floor-eye-height <m>: Set the STAGE floor this far below the head; stand "
 				   "upright\n");
 				PE("    --floor-device <left|right|id>: Set the STAGE floor from a controller resting "

@@ -12,7 +12,7 @@ Pipeline:
   2. StereoSGBM with left-right consistency check -> metric 3D points
   3. Multi-view 3D occupancy fusion keeping free, occupied, and unknown distinct
   4. 2D floor-clearance projection, safety erosion, and conservative polygon export
-     in `play-area-v1.txt` format for review via `monado-ctl --play-area review-live`.
+     for live preview via `monado-ctl --play-area review-scan`.
 
 Run `--self-test` to verify the full pipeline on a synthetic textured 3D room.
 """
@@ -22,6 +22,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import re
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -302,19 +305,17 @@ class VoxelRoomGrid:
         """Return (clear_mask, obstacle_mask) as 2D (nx, nz) boolean arrays."""
         req = 1 if self.keyframes_fused < 2 else min_hits
         occupied = (self.occ >= req) & (self.occ.astype(np.float32) >= 0.25 * self.free.astype(np.float32))
-        free_vox = (self.free >= req) & (~occupied)
+        free_vox = (self.free >= req) & (self.occ == 0)
 
         def y_to_iy(y: float) -> int:
-            return int(np.clip(round((y - self.min_bound[1]) / self.voxel_m), 0, self.shape[1] - 1))
+            return int(np.clip(math.floor((y - self.min_bound[1]) / self.voxel_m), 0, self.shape[1] - 1))
 
         f0, f1 = y_to_iy(self.floor_y - 0.10), y_to_iy(self.floor_y + 0.10) + 1
         o0, o1 = y_to_iy(self.floor_y + 0.12), y_to_iy(self.floor_y + 2.00) + 1
-        c0, c1 = y_to_iy(self.floor_y + 0.15), y_to_iy(self.floor_y + 1.40) + 1
 
         floor_seen = np.any(occupied[:, f0:f1, :], axis=1)
         obstacle = np.any(occupied[:, o0:o1, :], axis=1)
-        air_free_frac = np.mean(free_vox[:, c0:c1, :], axis=1)
-        clear = floor_seen & (~obstacle) & (air_free_frac >= 0.35)
+        clear = floor_seen & np.all(free_vox[:, o0:o1, :], axis=1)
         return clear, obstacle
 
 
@@ -358,6 +359,34 @@ def polygon_valid(points: list[tuple[float, float]]) -> bool:
     return abs(twice_area) >= 0.2
 
 
+def contour_fits_component(contour: np.ndarray, component: np.ndarray) -> bool:
+    filled = np.zeros_like(component)
+    cv2.fillPoly(filled, [contour], 1)
+    if np.any(filled & (component == 0)):
+        return False
+
+    # Rasterization can miss an edge that clips an unsafe cell without covering its centre.
+    points = contour[:, 0, :]
+    for start, end in zip(points, np.roll(points, -1, axis=0)):
+        z0, x0 = np.minimum(start, end)
+        z1, x1 = np.maximum(start, end)
+        rows, cols = np.where(component[x0 : x1 + 1, z0 : z1 + 1] == 0)
+        offsets = (cols + z0 - start[0], rows + x0 - start[1])
+        enter = np.zeros(rows.size)
+        leave = np.ones(rows.size)
+        for delta, offset in zip(end - start, offsets):
+            if delta == 0:
+                leave[offset != 0] = 0
+                continue
+            first = (offset - 0.5) / delta
+            second = (offset + 0.5) / delta
+            enter = np.maximum(enter, np.minimum(first, second))
+            leave = np.minimum(leave, np.maximum(first, second))
+        if np.any(enter < leave):
+            return False
+    return True
+
+
 def extract_play_area_polygon(
     grid: VoxelRoomGrid,
     clear: np.ndarray,
@@ -365,21 +394,18 @@ def extract_play_area_polygon(
     seed_xz: tuple[float, float],
     margin_m: float = 0.30,
 ) -> list[tuple[float, float]]:
-    # Fill tiny 1-voxel floor holes strictly outside obstacles, then erode by safety margin.
-    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    clean = cv2.morphologyEx(clear.astype(np.uint8), cv2.MORPH_CLOSE, k_close)
-    clean[obstacle] = 0
+    clean = (clear & ~obstacle).astype(np.uint8)
 
     margin_vox = max(1, int(math.ceil(margin_m / grid.voxel_m)))
     k_erode = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * margin_vox + 1, 2 * margin_vox + 1))
-    safe = cv2.erode(clean, k_erode)
+    safe = cv2.erode(clean, k_erode, borderType=cv2.BORDER_CONSTANT, borderValue=0)
 
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(safe, connectivity=4)
     if num_labels <= 1:
         return []
 
-    sx = int(np.clip(round((seed_xz[0] - grid.min_bound[0]) / grid.voxel_m), 0, grid.shape[0] - 1))
-    sz = int(np.clip(round((seed_xz[1] - grid.min_bound[2]) / grid.voxel_m), 0, grid.shape[2] - 1))
+    sx = int(np.clip(math.floor((seed_xz[0] - grid.min_bound[0]) / grid.voxel_m), 0, grid.shape[0] - 1))
+    sz = int(np.clip(math.floor((seed_xz[1] - grid.min_bound[2]) / grid.voxel_m), 0, grid.shape[2] - 1))
     seed_label = int(labels[sx, sz])
     if seed_label == 0:
         # Fallback to largest safe connected component.
@@ -393,8 +419,10 @@ def extract_play_area_polygon(
     contour = max(contours, key=cv2.contourArea)
 
     # Try increasing Douglas-Peucker epsilon until we get a valid polygon with <= 32 vertices.
-    for eps in (0.8, 1.5, 2.5, 4.0, 6.0, 9.0):
+    for eps in (0.0, 0.8, 1.5, 2.5, 4.0, 6.0, 9.0):
         approx = cv2.approxPolyDP(contour, eps, closed=True)
+        if not contour_fits_component(approx, comp):
+            continue
         pts = []
         for pt in approx[:, 0, :]:
             # OpenCV contour coords are (col=iz, row=ix) on our (nx, nz) array.
@@ -407,11 +435,19 @@ def extract_play_area_polygon(
     return []
 
 
-def write_play_area_file(path: Path, floor_y: float, points: list[tuple[float, float]]) -> None:
-    lines = [f"{len(points)} {floor_y:.9g}\n"]
+def write_play_area_candidate(path: Path, session: str, floor_y: float, points: list[tuple[float, float]]) -> None:
+    lines = [f"room-scan-v1 {session}\n", f"{len(points)} {floor_y:.9g}\n"]
     for x, z in points:
         lines.append(f"{x:.9g} {z:.9g}\n")
-    path.write_text("".join(lines))
+    fd, temp_path = tempfile.mkstemp(dir=path.parent, prefix=".play-area-candidate-")
+    try:
+        with os.fdopen(fd, "w") as output:
+            output.writelines(lines)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temp_path, path)
+    finally:
+        Path(temp_path).unlink(missing_ok=True)
 
 
 def save_debug_png(
@@ -465,6 +501,16 @@ def run_scan(
     if not records:
         raise ValueError(f"No keyframes in {manifest_path}")
 
+    images = {r[eye] for r in records for eye in ("left", "right")}
+    if len(images) != 2 * len(records):
+        raise ValueError("Capture manifest reuses keyframe image paths")
+    sessions = {r.get("capture_session") for r in records}
+    if len(sessions) != 1:
+        raise ValueError("Capture manifest contains multiple sessions")
+    session = sessions.pop()
+    if session is not None and (not isinstance(session, str) or re.fullmatch(r"[0-9a-f]{32}", session) is None):
+        raise ValueError("Invalid capture session identifier")
+
     head_positions = [(float(r["head_pose"]["position"]["x"]), float(r["head_pose"]["position"]["z"])) for r in records]
     floor_samples = [float(r["floor_y"]) for r in records if r.get("floor_y") is not None]
     if floor_y_override is not None:
@@ -476,6 +522,8 @@ def run_scan(
         floor_y = float(np.median([float(r["head_pose"]["position"]["y"]) for r in records]) - 1.6)
 
     center_xz = (float(np.mean([p[0] for p in head_positions])), float(np.mean([p[1] for p in head_positions])))
+    if not all(math.isfinite(v) for v in (floor_y, *center_xz)):
+        raise ValueError("Floor and capture positions must be finite")
     grid = VoxelRoomGrid(center_xz=center_xz, floor_y=floor_y, half_extent_m=4.0, voxel_m=voxel_m)
 
     total_points = 0
@@ -492,6 +540,8 @@ def run_scan(
     clear, obstacle = grid.build_clearance_map()
     polygon = extract_play_area_polygon(grid, clear, obstacle, seed_xz=head_positions[0], margin_m=margin_m)
     return {
+        "capture_session": session,
+        "has_measured_floor": floor_y_override is not None or bool(floor_samples),
         "keyframes": len(records),
         "fused_points": total_points,
         "floor_y": floor_y,
@@ -567,8 +617,6 @@ def _render_synthetic_fisheye(
 
 
 def run_self_test() -> int:
-    import tempfile
-
     size = (512, 508)
     K = np.array([[240.0, 0.0, 256.0], [0.0, 240.0, 254.0], [0.0, 0.0, 1.0]], dtype=np.float64)
     D = np.array([-0.04, 0.008, -0.002, 0.0], dtype=np.float64)
@@ -649,14 +697,36 @@ def run_self_test() -> int:
         (tmp_dir / "keyframes.jsonl").write_text("\n".join(manifest_lines) + "\n")
 
         res = run_scan(calib_path, tmp_dir, floor_y_override=0.0, margin_m=0.25, voxel_m=0.05, rect_scale=1.0)
-        poly = res["polygon"]
-        assert res["valid_polygon"], f"Expected a valid play-area polygon, got {poly}"
+        assert res["fused_points"] > 10000
+        assert np.any(res["obstacle"])
+        assert not res["valid_polygon"], "Sparse clearance observations should withhold export"
 
-        # Verify no polygon vertex lies inside the obstacle box or outside the 4m x 4m room.
-        for x, z in poly:
-            assert -2.0 < x < 2.0 and -2.0 < z < 2.0, f"Vertex ({x}, {z}) outside room bounds"
-            in_box = (box_min[0] <= x <= box_max[0]) and (box_min[2] <= z <= box_max[2])
-            assert not in_box, f"Vertex ({x}, {z}) intruded into obstacle box"
+        # Use dense, known geometry to exercise successful export and enclosed holes.
+        grid = VoxelRoomGrid(center_xz=(0, 0), floor_y=0, half_extent_m=2.0, voxel_m=0.05)
+        grid.keyframes_fused = 2
+        floor_index = int((0.0 - grid.min_bound[1]) / grid.voxel_m)
+        air_start = int((0.12 - grid.min_bound[1]) / grid.voxel_m)
+        air_end = int((2.0 - grid.min_bound[1]) / grid.voxel_m) + 1
+        grid.occ[5:75, floor_index, 5:75] = 2
+        grid.free[5:75, air_start:air_end, 5:75] = 2
+        clear, obstacle = grid.build_clearance_map()
+        poly = extract_play_area_polygon(grid, clear, obstacle, seed_xz=(1, 1))
+        assert polygon_valid(poly)
+
+        grid.free[40, air_end - 1, 40] = 0
+        clear, obstacle = grid.build_clearance_map()
+        assert not clear[40, 40] and not obstacle[40, 40]
+        assert not extract_play_area_polygon(grid, clear, obstacle, seed_xz=(1, 1))
+        grid.occ[40, air_end - 1, 40] = 2
+        clear, obstacle = grid.build_clearance_map()
+        assert not clear[40, 40] and obstacle[40, 40]
+        assert not extract_play_area_polygon(grid, clear, obstacle, seed_xz=(1, 1))
+
+        candidate = tmp_dir / "play-area-candidate-v1.txt"
+        session = "00" * 16
+        write_play_area_candidate(candidate, session, 0.0, poly)
+        assert candidate.read_text().splitlines()[0] == f"room-scan-v1 {session}"
+        assert candidate.stat().st_mode & 0o777 == 0o600
 
         # Verify BC4 decoder round-trip on a synthetic gradient block.
         test_block = bytes([200, 50, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88])
@@ -669,8 +739,8 @@ def run_self_test() -> int:
                     "self_test": "PASS",
                     "keyframes": res["keyframes"],
                     "fused_points": res["fused_points"],
-                    "polygon_vertices": len(poly),
-                    "polygon": poly,
+                    "sparse_capture_exported": res["valid_polygon"],
+                    "fully_observed_polygon_vertices": len(poly),
                 },
                 indent=2,
             )
@@ -687,7 +757,9 @@ def main() -> int:
     parser.add_argument("--margin-m", type=float, default=0.30, help="Safety erosion margin in metres (default: 0.30)")
     parser.add_argument("--voxel-m", type=float, default=0.05, help="Voxel size in metres (default: 0.05)")
     parser.add_argument("--rect-scale", type=float, default=0.5, help="Rectified stereo scale factor (default: 0.5)")
-    parser.add_argument("--out-play-area", type=Path, default=None, help="Write candidate play-area-v1.txt")
+    parser.add_argument(
+        "--stage-candidate", action="store_true", help="Stage a draft inside the active capture directory"
+    )
     parser.add_argument("--out-debug-png", type=Path, default=None, help="Write top-down clearance debug PNG")
     parser.add_argument("--out-json", type=Path, default=None, help="Write summary JSON")
     args = parser.parse_args()
@@ -713,8 +785,6 @@ def main() -> int:
         "polygon_vertices": len(res["polygon"]),
         "polygon": res["polygon"],
     }
-    if args.out_play_area is not None and res["valid_polygon"]:
-        write_play_area_file(args.out_play_area, res["floor_y"], res["polygon"])
     if args.out_debug_png is not None:
         save_debug_png(
             args.out_debug_png,
@@ -727,7 +797,17 @@ def main() -> int:
     if args.out_json is not None:
         args.out_json.write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
-    return 0 if res["valid_polygon"] else 2
+    if not res["valid_polygon"]:
+        return 2
+    if args.stage_candidate:
+        if res["capture_session"] is None:
+            parser.exit(2, "This capture has no session identifier. Start a new capture to stage a candidate.\n")
+        if not res["has_measured_floor"]:
+            parser.exit(2, "Provide a measured floor in tracking-origin metres with --floor-y.\n")
+        write_play_area_candidate(
+            args.capture_dir / "play-area-candidate-v1.txt", res["capture_session"], res["floor_y"], res["polygon"]
+        )
+    return 0
 
 
 if __name__ == "__main__":
