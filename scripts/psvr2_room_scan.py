@@ -139,8 +139,10 @@ class StereoRig:
         rh = max(128, int(round(size[1] * rect_scale)) & ~3)
         self.rect_size = (rw, rh)
 
-        # Rectify to a clean pinhole view (balance=0 avoids stretched fisheye corners).
-        R0, R1, P0, P1, Q = cv2.fisheye.stereoRectify(
+        # Use fisheye.stereoRectify for the exact epipolar rotations R0/R1, then construct a
+        # centered pinhole projection matrix. OpenCV's automatic P0/P1 can place cx outside
+        # the output image on wide-angle outward-toed fisheye rigs like PS VR2.
+        R0, R1, _, P1_cv, Q = cv2.fisheye.stereoRectify(
             c0["K"],
             c0["D"],
             c1["K"],
@@ -153,24 +155,33 @@ class StereoRig:
             balance=0.0,
             fov_scale=1.0,
         )
+        tx_sign = -1.0 if float(P1_cv[0, 3]) < 0.0 else 1.0
+        f_rect = 0.43 * float(rw)
+        cx_rect = 0.5 * float(rw)
+        cy_rect = 0.5 * float(rh)
+        P0 = np.array([[f_rect, 0.0, cx_rect, 0.0], [0.0, f_rect, cy_rect, 0.0], [0.0, 0.0, 1.0, 0.0]], dtype=np.float64)
+        P1 = np.array(
+            [[f_rect, 0.0, cx_rect, tx_sign * f_rect * self.baseline], [0.0, f_rect, cy_rect, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            dtype=np.float64,
+        )
         self.R0 = R0
         self.P0 = P0
         self.P1 = P1
         self.Q = Q
-        self.fx = float(P0[0, 0])
-        self.fy = float(P0[1, 1])
-        self.cx = float(P0[0, 2])
-        self.cy = float(P0[1, 2])
-        # Effective baseline from rectified projection matrices (in metres).
-        self.rect_baseline = abs(float(P1[0, 3])) / self.fx if self.fx > 0 else self.baseline
+        self.fx = f_rect
+        self.fy = f_rect
+        self.cx = cx_rect
+        self.cy = cy_rect
+        self.rect_baseline = self.baseline
         self.map0 = cv2.fisheye.initUndistortRectifyMap(c0["K"], c0["D"], R0, P0, self.rect_size, cv2.CV_32FC1)
         self.map1 = cv2.fisheye.initUndistortRectifyMap(c1["K"], c1["D"], R1, P1, self.rect_size, cv2.CV_32FC1)
+        self.clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
 
         # Head-from-rectified-left-camera rotation.
         self.R_head_from_rect0 = c0["R_head_from_cv"] @ R0.T
         self.t_head_from_cam0 = c0["t_head_from_cam"]
 
-        num_disp = 128
+        num_disp = 64
         block = 7
         self.sgbm = cv2.StereoSGBM_create(
             minDisparity=0,
@@ -188,10 +199,13 @@ class StereoRig:
     def depth_map(self, left: np.ndarray, right: np.ndarray, min_z: float = 0.35, max_z: float = 4.5) -> np.ndarray:
         rect_l = cv2.remap(left, self.map0[0], self.map0[1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
         rect_r = cv2.remap(right, self.map1[0], self.map1[1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+        # Enhance dark linear IR images locally before stereo matching.
+        eq_l = self.clahe.apply(rect_l)
+        eq_r = self.clahe.apply(rect_r)
 
-        disp_l = self.sgbm.compute(rect_l, rect_r).astype(np.float32) / 16.0
+        disp_l = self.sgbm.compute(eq_l, eq_r).astype(np.float32) / 16.0
         # Reverse pass on horizontally flipped images for strict left-right consistency check.
-        disp_r_flip = self.sgbm.compute(rect_r[:, ::-1], rect_l[:, ::-1]).astype(np.float32) / 16.0
+        disp_r_flip = self.sgbm.compute(eq_r[:, ::-1], eq_l[:, ::-1]).astype(np.float32) / 16.0
         disp_r = disp_r_flip[:, ::-1]
 
         h, w = disp_l.shape
