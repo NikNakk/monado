@@ -53,8 +53,12 @@ comp_swapchain_gpu_reuse_submit_info_builder_prepare(struct vk_submit_info_build
                                                      const void *next);
 
 VkResult
-comp_swapchain_gpu_reuse_vk_cmd_submit_locked(
-    struct vk_bundle *vk, struct vk_bundle_queue *queue, uint32_t count, const VkSubmitInfo *infos, VkFence fence);
+comp_swapchain_gpu_reuse_vk_cmd_submit_locked(struct vk_bundle *vk,
+                                              struct vk_bundle_queue *queue,
+                                              uint32_t count,
+                                              const VkSubmitInfo *infos,
+                                              VkFence fence,
+                                              struct vk_cmd_submit_timing *timing);
 
 #else
 
@@ -104,10 +108,14 @@ comp_swapchain_gpu_reuse_submit_info_builder_prepare(struct vk_submit_info_build
 }
 
 static inline VkResult
-comp_swapchain_gpu_reuse_vk_cmd_submit_locked(
-    struct vk_bundle *vk, struct vk_bundle_queue *queue, uint32_t count, const VkSubmitInfo *infos, VkFence fence)
+comp_swapchain_gpu_reuse_vk_cmd_submit_locked(struct vk_bundle *vk,
+                                              struct vk_bundle_queue *queue,
+                                              uint32_t count,
+                                              const VkSubmitInfo *infos,
+                                              VkFence fence,
+                                              struct vk_cmd_submit_timing *timing)
 {
-	return vk_cmd_submit_locked(vk, queue, count, infos, fence);
+	return vk_cmd_submit_locked_timed(vk, queue, count, infos, fence, timing);
 }
 
 #endif

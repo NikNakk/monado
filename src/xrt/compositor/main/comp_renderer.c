@@ -608,15 +608,8 @@ renderer_stage_begin(struct comp_renderer *r, const char *stage)
 }
 
 static void
-renderer_stage_end(struct comp_renderer *r, const char *stage, struct u_gpu_trace_cpu_interval interval, int32_t result)
+renderer_stage_record(struct comp_renderer *r, const char *stage, uint64_t begin_ns, uint64_t end_ns, int32_t result)
 {
-	uint64_t begin_ns = interval.begin_ns;
-	if (begin_ns == 0) {
-		return;
-	}
-	// Sample before formatting or opening the trace, so logging is outside the duration.
-	uint64_t end_ns = os_monotonic_get_ns();
-	u_gpu_trace_cpu_end("renderer", stage, interval.native_id, result);
 	int64_t frame_id = r->c->frame.rendering.id >= 0 ? r->c->frame.rendering.id : r->c->frame.waited.id;
 	u_gpu_trace_event("renderer", stage, r->gpu_trace_id, frame_id, UINT32_MAX,
 	                  frame_id >= 0 ? (uint64_t)frame_id : 0, end_ns, end_ns - begin_ns);
@@ -639,6 +632,18 @@ renderer_stage_end(struct comp_renderer *r, const char *stage, struct u_gpu_trac
 #else
 	(void)result;
 #endif
+}
+
+static void
+renderer_stage_end(struct comp_renderer *r, const char *stage, struct u_gpu_trace_cpu_interval interval, int32_t result)
+{
+	if (interval.begin_ns == 0) {
+		return;
+	}
+	// Sample before formatting or opening the trace, so logging is outside the duration.
+	uint64_t end_ns = os_monotonic_get_ns();
+	u_gpu_trace_cpu_end("renderer", stage, interval.native_id, result);
+	renderer_stage_record(r, stage, interval.begin_ns, end_ns, result);
 }
 #else
 static inline struct u_gpu_trace_cpu_interval
@@ -1475,10 +1480,18 @@ renderer_submit_queue(struct comp_renderer *r, VkCommandBuffer cmd, VkPipelineSt
 	 * @ref vk_cmd_submit_locked tho.
 	 */
 	struct u_gpu_trace_cpu_interval submit_begin_ns = renderer_stage_begin(r, "queue_submit");
+	struct vk_cmd_submit_timing timing = {0};
 	ret = comp_swapchain_gpu_reuse_vk_cmd_submit_locked(vk, vk->main_queue, 1, &builder.submit_info,
-	                                                    r->fences[r->acquired_buffer]);
+	                                                    r->fences[r->acquired_buffer],
+	                                                    submit_begin_ns.begin_ns != 0 ? &timing : NULL);
 
 	renderer_stage_end(r, "queue_submit", submit_begin_ns, ret);
+#ifdef XRT_OS_OSX
+	if (timing.lock_begin_ns != 0) {
+		renderer_stage_record(r, "queue_submit_lock", timing.lock_begin_ns, timing.driver_begin_ns, VK_SUCCESS);
+		renderer_stage_record(r, "queue_submit_driver", timing.driver_begin_ns, timing.driver_end_ns, ret);
+	}
+#endif
 
 	// We have now completed the submit, even if we failed.
 	comp_target_mark_submit_end(ct, frame_id, os_monotonic_get_ns());

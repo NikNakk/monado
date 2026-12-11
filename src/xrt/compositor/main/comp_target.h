@@ -93,6 +93,9 @@ struct comp_target_create_images_info
 	//! Preferred extent, can be ignored by the target.
 	VkExtent2D extent;
 
+	//! Preferred minimum swapchain image count. Zero uses the swapchain default.
+	uint32_t preferred_image_count;
+
 	//! Preferred color space, can be ignored by the target.
 	VkColorSpaceKHR color_space;
 

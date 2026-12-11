@@ -8,6 +8,7 @@
  * @ingroup aux_vk
  */
 
+#include "os/os_time.h"
 #include "vk/vk_pretty_print.h"
 #include "vk/vk_cmd.h"
 
@@ -82,10 +83,30 @@ XRT_CHECK_RESULT VkResult
 vk_cmd_submit_locked(
     struct vk_bundle *vk, struct vk_bundle_queue *queue, uint32_t count, const VkSubmitInfo *infos, VkFence fence)
 {
+	return vk_cmd_submit_locked_timed(vk, queue, count, infos, fence, NULL);
+}
+
+XRT_CHECK_RESULT VkResult
+vk_cmd_submit_locked_timed(struct vk_bundle *vk,
+                           struct vk_bundle_queue *queue,
+                           uint32_t count,
+                           const VkSubmitInfo *infos,
+                           VkFence fence,
+                           struct vk_cmd_submit_timing *timing)
+{
 	VkResult ret;
 
+	if (timing != NULL) {
+		timing->lock_begin_ns = os_monotonic_get_ns();
+	}
 	vk_queue_lock(queue);
+	if (timing != NULL) {
+		timing->driver_begin_ns = os_monotonic_get_ns();
+	}
 	ret = vk->vkQueueSubmit(queue->queue, count, infos, fence);
+	if (timing != NULL) {
+		timing->driver_end_ns = os_monotonic_get_ns();
+	}
 	vk_queue_unlock(queue);
 
 	if (ret != VK_SUCCESS) {

@@ -37,6 +37,7 @@
 #include <stdio.h>
 
 DEBUG_GET_ONCE_NUM_OPTION(macos_generic_refresh, "XRT_MACOS_REFRESH_RATE_HZ", 0)
+DEBUG_GET_ONCE_NUM_OPTION(macos_wsi_image_count, "XRT_COMPOSITOR_PREFERRED_IMAGE_COUNT", 3)
 
 DEBUG_GET_ONCE_BOOL_OPTION(macos_wsi_passthrough, "XRT_MACOS_WSI_PASSTHROUGH", false)
 
@@ -690,6 +691,8 @@ create_images(struct comp_target *ct, const struct comp_target_create_images_inf
 		fifo.image_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 	}
 	fifo.present_mode = VK_PRESENT_MODE_FIFO_KHR;
+	// MoltenVK sets the layer's drawable count from the Vulkan swapchain.
+	fifo.preferred_image_count = debug_get_num_option_macos_wsi_image_count();
 	w->ops.create_images(ct, &fifo, queue);
 	if (w->base.swapchain.handle == VK_NULL_HANDLE) {
 		return;
