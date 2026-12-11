@@ -107,7 +107,10 @@ def _init_frame_pose(
         ci = intr[cam_id]
         K = np.array([[ci["fx"], 0.0, ci["cx"]], [0.0, ci["fy"], ci["cy"]], [0.0, 0.0, 1.0]], dtype=np.float64)
         D = ci["k"].reshape(4, 1)
-        pts_3d = np.array([led_points[int(o["led_id"])] for o in cam_obs], dtype=np.float64)
+        pts_3d = np.array(
+            [o["led_pos"] if "led_pos" in o else led_points[int(o["led_id"])] for o in cam_obs],
+            dtype=np.float64,
+        )
         pts_2d = np.array([[float(o["u"]), float(o["v"])] for o in cam_obs], dtype=np.float64).reshape(-1, 1, 2)
         undist = cv2.fisheye.undistortPoints(pts_2d, K, D).reshape(-1, 2)
         ok, rvec_c, tvec_c, _ = cv2.solvePnPRansac(
@@ -153,7 +156,7 @@ def self_calibrate(
     # Pack flat observation arrays for vectorized residual evaluation.
     obs_frame = []
     obs_cam = []
-    obs_led = []
+    obs_pts3d_list = []
     obs_uv = []
     cam_counts = [0, 0, 0, 0]
     for fi, f in enumerate(usable_frames):
@@ -161,13 +164,13 @@ def self_calibrate(
             c = int(o["camera"])
             obs_frame.append(fi)
             obs_cam.append(c)
-            obs_led.append(int(o["led_id"]))
+            obs_pts3d_list.append(o["led_pos"] if "led_pos" in o else led_points[int(o["led_id"])])
             obs_uv.append([float(o["u"]), float(o["v"])])
             cam_counts[c] += 1
 
     obs_frame_arr = np.asarray(obs_frame, dtype=np.int32)
     obs_cam_arr = np.asarray(obs_cam, dtype=np.int32)
-    obs_pts3d = led_points[np.asarray(obs_led, dtype=np.int32)]
+    obs_pts3d = np.asarray(obs_pts3d_list, dtype=np.float64)
     obs_uv_arr = np.asarray(obs_uv, dtype=np.float64)
 
     # Parameter vector:
