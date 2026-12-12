@@ -5,7 +5,7 @@ name: Android NDK build
 on:
   push:
     branches-ignore:
-      - 'codex/threshold-releases'
+      - 'codex/threshold-release*'
   pull_request:
   workflow_dispatch:
 
