@@ -53,6 +53,8 @@ struct comp_psvr2_passthrough
 	pthread_mutex_t passthrough_mutex;
 	atomic_bool passthrough_shutdown;
 	bool passthrough_sinks_attached;
+	bool passthrough_demand_active;
+	bool passthrough_demand_initialized;
 	struct u_room_scan_capture room_scan_capture;
 	struct u_room_scan_live *room_scan_live;
 	int64_t room_scan_last_seen_ns;
@@ -318,6 +320,7 @@ comp_psvr2_passthrough_create(struct comp_compositor *c, bool is_service)
 			}
 		}
 	}
+	comp_psvr2_passthrough_set_active(pt, false);
 	return pt;
 fail:
 	comp_psvr2_passthrough_destroy(&pt);
@@ -335,6 +338,25 @@ comp_psvr2_passthrough_sample_release(struct comp_psvr2_passthrough_sample *samp
 {
 	for (uint32_t eye = 0; eye < 2; eye++)
 		xrt_frame_reference(&sample->frames[eye], NULL);
+}
+
+void
+comp_psvr2_passthrough_set_active(struct comp_psvr2_passthrough *pt, bool active)
+{
+	if (pt == NULL || !pt->passthrough_sinks_attached) {
+		return;
+	}
+	const bool effective = active || (pt->room_scan_capture.writer != NULL) ||
+	                       (pt->room_scan_live != NULL && u_room_scan_live_is_enabled(pt->room_scan_live));
+	if (pt->passthrough_demand_initialized && pt->passthrough_demand_active == effective) {
+		return;
+	}
+	pt->passthrough_demand_initialized = true;
+	pt->passthrough_demand_active = effective;
+	struct xrt_device *xdev = pt->c->xdev;
+	if (xdev != NULL && xdev->set_passthrough_active != NULL) {
+		(void)xdev->set_passthrough_active(xdev, effective);
+	}
 }
 
 bool
@@ -468,6 +490,10 @@ comp_psvr2_passthrough_stop(struct comp_psvr2_passthrough *pt)
 	}
 	atomic_store_explicit(&pt->passthrough_shutdown, true, memory_order_release);
 	struct xrt_device *xdev = pt->c->xdev;
+	if (pt->passthrough_sinks_attached && xdev != NULL && xdev->set_passthrough_active != NULL) {
+		(void)xdev->set_passthrough_active(xdev, false);
+		pt->passthrough_demand_active = false;
+	}
 	if (pt->passthrough_sinks_attached && xdev != NULL && xdev->set_passthrough_sinks != NULL) {
 		(void)xdev->set_passthrough_sinks(xdev, NULL, NULL);
 		pt->passthrough_sinks_attached = false;

@@ -838,6 +838,13 @@ struct xrt_device
 	                                      struct xrt_frame_sink *left,
 	                                      struct xrt_frame_sink *right);
 
+	/*!
+	 * Notify the driver whether a passthrough consumer is actively displaying
+	 * camera frames, so drivers with dedicated passthrough camera modes can
+	 * pause USB camera streaming when passthrough is idle.
+	 */
+	xrt_result_t (*set_passthrough_active)(struct xrt_device *xdev, bool active);
+
 	//! Optional monotonic count of headset-specific system passthrough gestures.
 	uint64_t (*get_system_passthrough_toggle_count)(struct xrt_device *xdev);
 

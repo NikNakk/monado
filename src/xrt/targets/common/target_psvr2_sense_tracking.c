@@ -297,10 +297,30 @@ bool
 psvr2_sense_tracking_start(struct xrt_device *head, struct xrt_device *left, struct xrt_device *right)
 {
 	const char *calibration = debug_get_option_psvr2_sense_6dof_calibration();
-	if (calibration == NULL) {
-		U_LOG_E(
-		    "PSVR2_SENSE_6DOF is set but PSVR2_SENSE_6DOF_CALIBRATION is not: controllers stay "
-		    "orientation-only.");
+	char default_calibration[1024] = {0};
+	if (calibration == NULL || calibration[0] == '\0') {
+		static const char *const candidates[] = {
+		    "psvr2/calibration.json",
+		    "psvr2/sense_nominal_calibration.json",
+		};
+		for (size_t i = 0; i < ARRAY_SIZE(candidates); i++) {
+			if (u_file_get_path_in_config_dir(candidates[i], default_calibration,
+			                                  sizeof(default_calibration)) > 0) {
+				FILE *probe = fopen(default_calibration, "rb");
+				if (probe != NULL) {
+					fclose(probe);
+					calibration = default_calibration;
+					U_LOG_I("PS Sense optical tracking using default calibration '%s'.",
+					        calibration);
+					break;
+				}
+			}
+		}
+	}
+	if (calibration == NULL || calibration[0] == '\0') {
+		U_LOG_W(
+		    "PSVR2_SENSE_6DOF is set but no calibration file was found (set PSVR2_SENSE_6DOF_CALIBRATION "
+		    "or install psvr2/calibration.json): controllers stay orientation-only.");
 		return false;
 	}
 	// The headset's own LED detections replace blob detection on the camera images, which then need not stream.

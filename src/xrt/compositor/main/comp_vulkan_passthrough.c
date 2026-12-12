@@ -166,3 +166,11 @@ comp_vulkan_passthrough_destroy(struct comp_vulkan_passthrough **ptr)
 	*ptr = NULL;
 	return true;
 }
+
+void
+comp_vulkan_passthrough_set_active(struct comp_vulkan_passthrough *pt, bool active)
+{
+	if (pt != NULL && pt->camera != NULL) {
+		comp_psvr2_passthrough_set_active(pt->camera, active);
+	}
+}
