@@ -15,6 +15,7 @@
 #include <cstring>
 #include <mutex>
 #include <map>
+#include <unordered_map>
 #include <tuple>
 #include <vector>
 
@@ -750,51 +751,186 @@ struct u_room_scan_live
 		struct u_play_area_polygon candidate = {};
 		const bool has_candidate = has_floor && extract_candidate_polygon(floor_y, &candidate);
 
-		// Allocate the display budget across the scanned volume. A dense nearby
-		// wall must not consume the entire budget.
-		using Region = std::tuple<int, int, int>;
-		std::map<Region, std::vector<const SurfacePatch *> > regions;
-		for (const auto &[key, patch] : patches) {
-			if (!has_surface_support(patch)) {
-				continue;
+		// Build a uniform, connected triangle blanket on the shared 3D voxel lattice
+		// over confidently measured occupied/free boundaries. Unmeasured regions stay
+		// open gaps, and separate obstacles (walls, table, sofa) form distinct blankets.
+		const uint16_t req = keyframes_fused < 2 ? 1 : 2;
+		auto is_conf_occ = [&](int x, int y, int z) -> bool {
+			const size_t i = vidx(x, y, z);
+			return occ[i] >= req && occ[i] >= free_vox[i];
+		};
+		auto is_conf_free = [&](int x, int y, int z) -> bool {
+			const size_t i = vidx(x, y, z);
+			return free_vox[i] >= req && occ[i] < free_vox[i];
+		};
+
+		struct BlanketQuad
+		{
+			uint32_t v[4];
+			int parity;
+			float dist2;
+		};
+		struct LatticeVertex
+		{
+			struct xrt_vec3 origin;
+			struct xrt_vec3 pos;
+			std::vector<uint32_t> neighbors;
+		};
+
+		std::unordered_map<uint32_t, uint32_t> vert_map;
+		std::vector<LatticeVertex> verts;
+		std::vector<BlanketQuad> quads;
+		auto vert_key = [](int vx, int vy, int vz) -> uint32_t {
+			return static_cast<uint32_t>(((vx * (kGridY + 1) + vy) * (kGridZ + 1)) + vz);
+		};
+		auto get_vert = [&](int vx, int vy, int vz) -> uint32_t {
+			const uint32_t key = vert_key(vx, vy, vz);
+			auto [it, inserted] = vert_map.emplace(key, static_cast<uint32_t>(verts.size()));
+			if (inserted) {
+				struct xrt_vec3 p = {min_x + static_cast<float>(vx) * kVoxelM,
+				                     min_y + static_cast<float>(vy) * kVoxelM,
+				                     min_z + static_cast<float>(vz) * kVoxelM};
+				verts.push_back({p, p, {}});
 			}
-			const auto [x, y, z, axis] = key;
-			// Horizontal patches should join neighbours along x/z. Vertical
-			// patches should join along the wall, rather than along its normal.
-			bool connected = false;
-			for (int direction : {-1, 1}) {
-				for (int tangent = 0; tangent < 3; ++tangent) {
-					if (tangent == axis) {
+			return it->second;
+		};
+
+		// 6 cardinal faces: normal direction (dx, dy, dz) and 4 corner offsets in lattice coordinates.
+		static const int kDirs[6][3] = {
+		    {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1},
+		};
+		static const int kFaceCorners[6][4][3] = {
+		    {{1, 0, 0}, {1, 1, 0}, {1, 1, 1}, {1, 0, 1}}, // +X
+		    {{0, 0, 1}, {0, 1, 1}, {0, 1, 0}, {0, 0, 0}}, // -X
+		    {{0, 1, 0}, {0, 1, 1}, {1, 1, 1}, {1, 1, 0}}, // +Y
+		    {{0, 0, 1}, {0, 0, 0}, {1, 0, 0}, {1, 0, 1}}, // -Y
+		    {{0, 0, 1}, {1, 0, 1}, {1, 1, 1}, {0, 1, 1}}, // +Z
+		    {{1, 0, 0}, {0, 0, 0}, {0, 1, 0}, {1, 1, 0}}, // -Z
+		};
+
+		for (int x = 1; x < kGridX - 1; ++x) {
+			for (int y = 1; y < kGridY - 1; ++y) {
+				for (int z = 1; z < kGridZ - 1; ++z) {
+					if (!is_conf_occ(x, y, z)) {
 						continue;
 					}
-					auto it = patches.find({x + (tangent == 0 ? direction : 0),
-					                        y + (tangent == 1 ? direction : 0),
-					                        z + (tangent == 2 ? direction : 0), axis});
-					connected |= it != patches.end() && has_surface_support(it->second);
+					const float cx = min_x + (static_cast<float>(x) + 0.5f) * kVoxelM - seed_head_pos.x;
+					const float cy = min_y + (static_cast<float>(y) + 0.5f) * kVoxelM - seed_head_pos.y;
+					const float cz = min_z + (static_cast<float>(z) + 0.5f) * kVoxelM - seed_head_pos.z;
+					const float d2 = cx * cx + cy * cy + cz * cz;
+					for (int f = 0; f < 6; ++f) {
+						if (!is_conf_free(x + kDirs[f][0], y + kDirs[f][1], z + kDirs[f][2])) {
+							continue;
+						}
+						BlanketQuad q = {};
+						q.parity = (x + y + z) & 1;
+						q.dist2 = d2;
+						for (int c = 0; c < 4; ++c) {
+							q.v[c] = get_vert(x + kFaceCorners[f][c][0], y + kFaceCorners[f][c][1],
+							                  z + kFaceCorners[f][c][2]);
+						}
+						quads.push_back(q);
+					}
 				}
-			}
-			if (connected) {
-				const auto &p = patch.center;
-				regions[{surface_cell(p[0], 0.75), surface_cell(p[1], 0.75), surface_cell(p[2], 0.75)}]
-				    .push_back(&patch);
 			}
 		}
 
-		struct u_room_scan_live_mesh mesh = {};
-		bool added = true;
-		for (size_t rank = 0; added && mesh.triangle_count < U_ROOM_SCAN_LIVE_MAX_TRIANGLES; ++rank) {
-			added = false;
-			for (const auto &[region, surfaces] : regions) {
-				if (rank >= surfaces.size()) {
+		// Build vertex adjacency and connected components so stray 1-2 voxel specks are
+		// filtered out while real blankets (walls, tables, sofas) stay intact.
+		std::vector<std::vector<uint32_t>> vert_quads(verts.size());
+		for (uint32_t qi = 0; qi < quads.size(); ++qi) {
+			const auto &q = quads[qi];
+			for (int c = 0; c < 4; ++c) {
+				const uint32_t a = q.v[c];
+				const uint32_t b = q.v[(c + 1) & 3];
+				verts[a].neighbors.push_back(b);
+				verts[b].neighbors.push_back(a);
+				vert_quads[a].push_back(qi);
+			}
+		}
+		for (auto &v : verts) {
+			std::sort(v.neighbors.begin(), v.neighbors.end());
+			v.neighbors.erase(std::unique(v.neighbors.begin(), v.neighbors.end()), v.neighbors.end());
+		}
+
+		// 2-pass clamped Laplacian smoothing drapes the lattice smoothly over obstacles.
+		const float max_shift = 0.42f * kVoxelM;
+		std::vector<struct xrt_vec3> next_pos(verts.size());
+		for (int iter = 0; iter < 2; ++iter) {
+			for (size_t i = 0; i < verts.size(); ++i) {
+				const auto &v = verts[i];
+				if (v.neighbors.empty()) {
+					next_pos[i] = v.pos;
 					continue;
 				}
-				const auto *patch = surfaces[rank];
-				mesh.triangles[mesh.triangle_count++] = patch->triangles[0];
-				mesh.triangles[mesh.triangle_count++] = patch->triangles[1];
-				added = true;
-				if (mesh.triangle_count == U_ROOM_SCAN_LIVE_MAX_TRIANGLES) {
-					break;
+				float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+				for (uint32_t nb : v.neighbors) {
+					sx += verts[nb].pos.x;
+					sy += verts[nb].pos.y;
+					sz += verts[nb].pos.z;
 				}
+				const float inv = 1.0f / static_cast<float>(v.neighbors.size());
+				float nx = 0.5f * (v.pos.x + sx * inv);
+				float ny = 0.5f * (v.pos.y + sy * inv);
+				float nz = 0.5f * (v.pos.z + sz * inv);
+				next_pos[i].x = std::clamp(nx, v.origin.x - max_shift, v.origin.x + max_shift);
+				next_pos[i].y = std::clamp(ny, v.origin.y - max_shift, v.origin.y + max_shift);
+				next_pos[i].z = std::clamp(nz, v.origin.z - max_shift, v.origin.z + max_shift);
+			}
+			for (size_t i = 0; i < verts.size(); ++i) {
+				verts[i].pos = next_pos[i];
+			}
+		}
+
+		// Keep connected blanket components with at least 4 quads (8 triangles).
+		std::vector<uint8_t> visited(quads.size(), 0);
+		std::vector<uint32_t> kept_quads;
+		std::vector<uint32_t> stack;
+		std::vector<uint32_t> component;
+		for (uint32_t qi = 0; qi < quads.size(); ++qi) {
+			if (visited[qi]) {
+				continue;
+			}
+			component.clear();
+			stack.push_back(qi);
+			visited[qi] = 1;
+			while (!stack.empty()) {
+				const uint32_t cur = stack.back();
+				stack.pop_back();
+				component.push_back(cur);
+				for (int c = 0; c < 4; ++c) {
+					for (uint32_t nq : vert_quads[quads[cur].v[c]]) {
+						if (!visited[nq]) {
+							visited[nq] = 1;
+							stack.push_back(nq);
+						}
+					}
+				}
+			}
+			if (component.size() >= 4) {
+				kept_quads.insert(kept_quads.end(), component.begin(), component.end());
+			}
+		}
+
+		std::sort(kept_quads.begin(), kept_quads.end(),
+		          [&](uint32_t a, uint32_t b) { return quads[a].dist2 < quads[b].dist2; });
+
+		struct u_room_scan_live_mesh mesh = {};
+		for (uint32_t qi : kept_quads) {
+			if (mesh.triangle_count + 2 > U_ROOM_SCAN_LIVE_MAX_TRIANGLES) {
+				break;
+			}
+			const auto &q = quads[qi];
+			const struct xrt_vec3 &p0 = verts[q.v[0]].pos;
+			const struct xrt_vec3 &p1 = verts[q.v[1]].pos;
+			const struct xrt_vec3 &p2 = verts[q.v[2]].pos;
+			const struct xrt_vec3 &p3 = verts[q.v[3]].pos;
+			if (q.parity == 0) {
+				mesh.triangles[mesh.triangle_count++] = {{p0, p1, p2}};
+				mesh.triangles[mesh.triangle_count++] = {{p0, p2, p3}};
+			} else {
+				mesh.triangles[mesh.triangle_count++] = {{p0, p1, p3}};
+				mesh.triangles[mesh.triangle_count++] = {{p1, p2, p3}};
 			}
 		}
 		mesh.has_floor_y = has_floor;
