@@ -770,6 +770,11 @@ if(UNIX AND XRT_FEATURE_OPENXR AND TARGET ipc_server AND TARGET target_instance)
 endif()
 
 if(APPLE)
+ add_executable(tests_play_area_reloc tests_play_area_reloc.cpp)
+ target_compile_features(tests_play_area_reloc PRIVATE cxx_std_17)
+ target_link_libraries(tests_play_area_reloc PRIVATE aux_util_room_scan aux_util aux_os xrt-external-catch2)
+ add_test(NAME tests_play_area_reloc COMMAND tests_play_area_reloc)
+
  add_executable(tests_metal_foveation_angular tests_metal_foveation_angular.mm)
  target_compile_features(tests_metal_foveation_angular PRIVATE cxx_std_17)
  target_link_libraries(tests_metal_foveation_angular PRIVATE aux_metal_foveation xrt-external-openxr xrt-external-catch2 "-framework Metal")

@@ -106,6 +106,7 @@ static bool has_pointer;
 static struct xrt_vec3 pointer;
 static struct u_play_area_polygon saved;
 static struct u_play_area_polygon draft;
+static void (*confirm_callback)(void);
 static char scan_session[U_ROOM_SCAN_SESSION_ID_SIZE];
 static char scan_candidate_path[4096];
 
@@ -382,7 +383,11 @@ u_play_area_update(enum u_play_area_action action, struct xrt_vec3 value)
 	case U_PLAY_AREA_STATUS: break;
 	default: ok = false; break;
 	}
+	void (*cb)(void) = (action == U_PLAY_AREA_CONFIRM && ok) ? confirm_callback : NULL;
 	pthread_mutex_unlock(&play_area_lock);
+	if (cb != NULL) {
+		cb();
+	}
 	return ok;
 }
 
@@ -450,6 +455,44 @@ u_play_area_invalidate(void)
 	confirmed = false;
 	editing = false;
 	has_pointer = false;
+	pthread_mutex_unlock(&play_area_lock);
+}
+
+bool
+u_play_area_apply_relocalization(float tx, float ty, float tz, float yaw)
+{
+	if (!isfinite(tx) || !isfinite(ty) || !isfinite(tz) || !isfinite(yaw)) {
+		return false;
+	}
+	pthread_mutex_lock(&play_area_lock);
+	bool ok = enabled && !editing && !confirmed && u_play_area_valid(&saved);
+	if (ok) {
+		const float cy = cosf(yaw);
+		const float sy = sinf(yaw);
+		struct u_play_area_polygon aligned = saved;
+		aligned.floor_y = saved.floor_y + ty;
+		for (uint32_t i = 0; i < saved.count && i < U_PLAY_AREA_MAX_POINTS; i++) {
+			const float x = saved.points[i].x;
+			const float z = saved.points[i].y;
+			aligned.points[i].x = cy * x + sy * z + tx;
+			aligned.points[i].y = -sy * x + cy * z + tz;
+		}
+		if (u_play_area_valid(&aligned)) {
+			saved = aligned;
+			confirmed = true;
+		} else {
+			ok = false;
+		}
+	}
+	pthread_mutex_unlock(&play_area_lock);
+	return ok;
+}
+
+void
+u_play_area_set_confirm_callback(void (*callback)(void))
+{
+	pthread_mutex_lock(&play_area_lock);
+	confirm_callback = callback;
 	pthread_mutex_unlock(&play_area_lock);
 }
 #endif

@@ -6,6 +6,7 @@
 #include "util/u_file.h"
 #include "util/u_passthrough_calibration.h"
 #include "util/u_play_area.h"
+#include "util/u_play_area_reloc.h"
 #include "util/u_room_scan_capture.h"
 #include "util/u_room_scan_live.h"
 #include "util/u_frame_share.h"
@@ -57,6 +58,7 @@ struct comp_psvr2_passthrough
 	bool passthrough_demand_initialized;
 	struct u_room_scan_capture room_scan_capture;
 	struct u_room_scan_live *room_scan_live;
+	struct u_play_area_reloc *play_area_reloc;
 	int64_t room_scan_last_seen_ns;
 	int64_t room_scan_live_last_seen_ns;
 };
@@ -75,11 +77,31 @@ psvr2_passthrough_sink_push_frame(struct xrt_frame_sink *sink, struct xrt_frame 
 		return;
 	}
 
+	struct xrt_frame *reloc_f0 = NULL;
+	struct xrt_frame *reloc_f1 = NULL;
 	pthread_mutex_lock(&pt->passthrough_mutex);
 	if (!atomic_load_explicit(&pt->passthrough_shutdown, memory_order_acquire)) {
 		xrt_frame_reference(&pt->passthrough_frames[pts->eye], frame);
+		if (pts->eye == 1 && pt->play_area_reloc != NULL && pt->passthrough_frames[0] != NULL &&
+		    pt->passthrough_frames[1] != NULL) {
+			xrt_frame_reference(&reloc_f0, pt->passthrough_frames[0]);
+			xrt_frame_reference(&reloc_f1, pt->passthrough_frames[1]);
+		}
 	}
 	pthread_mutex_unlock(&pt->passthrough_mutex);
+
+	if (reloc_f0 != NULL && reloc_f1 != NULL) {
+		struct u_play_area_view pa = {0};
+		u_play_area_snapshot(&pa);
+		struct xrt_space_relation head_relation = {0};
+		if (pt->c->xdev != NULL) {
+			xrt_device_get_tracked_pose(pt->c->xdev, XRT_INPUT_GENERIC_HEAD_POSE, reloc_f0->timestamp,
+			                            &head_relation);
+		}
+		(void)u_play_area_reloc_enqueue(pt->play_area_reloc, reloc_f0, reloc_f1, &head_relation, pa.editing);
+		xrt_frame_reference(&reloc_f0, NULL);
+		xrt_frame_reference(&reloc_f1, NULL);
+	}
 
 	// In the service: also pass the frame to clients compositing in-process.
 	u_passthrough_share_push(pts->eye, frame);
@@ -318,6 +340,10 @@ comp_psvr2_passthrough_create(struct comp_compositor *c, bool is_service)
 					COMP_INFO(pt->c, "Opt-in live stereo room-mesh scanner enabled");
 				}
 			}
+			if (u_play_area_enabled()) {
+				pt->play_area_reloc = u_play_area_reloc_create(
+				    &pt->passthrough_calibration, PSVR2_PASSTHROUGH_WIDTH, PSVR2_PASSTHROUGH_HEIGHT);
+			}
 		}
 	}
 	comp_psvr2_passthrough_set_active(pt, false);
@@ -347,7 +373,9 @@ comp_psvr2_passthrough_set_active(struct comp_psvr2_passthrough *pt, bool active
 		return;
 	}
 	const bool effective = active || (pt->room_scan_capture.writer != NULL) ||
-	                       (pt->room_scan_live != NULL && u_room_scan_live_is_enabled(pt->room_scan_live));
+	                       (pt->room_scan_live != NULL && u_room_scan_live_is_enabled(pt->room_scan_live)) ||
+	                       u_play_area_reloc_needs_camera(pt->play_area_reloc,
+	                                                      active || pt->c->passthrough_has_application_layers);
 	if (pt->passthrough_demand_initialized && pt->passthrough_demand_active == effective) {
 		return;
 	}
@@ -517,6 +545,7 @@ comp_psvr2_passthrough_destroy(struct comp_psvr2_passthrough **ptr)
 #endif
 	u_room_scan_capture_destroy(&pt->room_scan_capture);
 	u_room_scan_live_destroy(&pt->room_scan_live);
+	u_play_area_reloc_destroy(&pt->play_area_reloc);
 	for (uint32_t eye = 0; eye < 2; eye++) {
 		xrt_frame_reference(&pt->passthrough_frames[eye], NULL);
 		free(pt->maps[eye]);

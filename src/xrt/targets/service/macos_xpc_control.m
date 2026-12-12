@@ -275,7 +275,7 @@ make_launch_environment(bool capture_current_environment, NSDictionary *saved_en
 	 * development bootstrap mode.
 	 */
 	set_default_environment_value(filtered, @"IPC_EXIT_WHEN_IDLE", @"1");
-	set_default_environment_value(filtered, @"IPC_EXIT_WHEN_IDLE_DELAY_MS", @"5000");
+	set_default_environment_value(filtered, @"IPC_EXIT_WHEN_IDLE_DELAY_MS", @"1800000");
 	set_default_environment_value(filtered, @"XRT_MACOS_EXIT_ON_DISPLAY_LOSS", @"1");
 	set_default_environment_value(filtered, @"XRT_MACOS_DISPLAY_LOSS_DELAY_MS", @"3000");
 	set_default_environment_value(filtered, @"XRT_MACOS_DISPLAY_LOSS_SHUTDOWN_WATCHDOG_MS", @"5000");
