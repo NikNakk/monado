@@ -6,6 +6,7 @@
 set(tests
     tests_cxx_wrappers
     tests_deque
+    tests_device_id
     tests_generic_callbacks
     tests_glue_blob_sink
     tests_glue_device
@@ -82,6 +83,7 @@ endforeach()
 # For tests that require more than just aux_util, link those other libs down here.
 
 target_link_libraries(tests_cxx_wrappers PRIVATE xrt-interfaces)
+target_link_libraries(tests_device_id PRIVATE xrt-interfaces)
 target_link_libraries(tests_glue_device PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_glue_blob_sink PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_glue_frameserver PRIVATE xrt-interfaces aux_glue)
