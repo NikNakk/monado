@@ -127,7 +127,7 @@ monado)
     clone_input https://github.com/opencv/opencv.git 4.11.0 "$work/opencv"
     cmake -S "$work/opencv" -B "$work/opencv-build" -G Ninja \
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$work/opencv-prefix" \
-      -DBUILD_SHARED_LIBS=OFF -DBUILD_LIST=core,imgproc,calib3d,features2d,flann \
+      -DBUILD_SHARED_LIBS=OFF -DBUILD_LIST=core,imgproc,imgcodecs,highgui,video,calib3d,features2d,flann \
       -DBUILD_TESTS=OFF -DBUILD_PERF_TESTS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_DOCS=OFF \
       -DBUILD_opencv_apps=OFF -DBUILD_JAVA=OFF -DBUILD_opencv_python2=OFF -DBUILD_opencv_python3=OFF \
       -DWITH_FFMPEG=OFF -DWITH_GSTREAMER=OFF -DWITH_V4L=OFF -DWITH_AVFOUNDATION=OFF \
