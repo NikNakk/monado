@@ -130,8 +130,9 @@ b_system_devices_static_allocate(struct xrt_system_context *xsctx, struct b_syst
  * The @ref xrt_system_devices::static_roles must be set before calling this,
  * as it also fills in @ref xrt_system_devices::supported from them.
  *
- * The tracking origins of all of the static devices must already have been
- * initialized with an ID, see @ref u_tracking_origin_init. This is checked.
+ * All static devices must already have a non-zero @ref xrt_device::id, see
+ * @ref u_device_id_assign, and their tracking origins must already have been
+ * initialized with an ID, see @ref u_tracking_origin_init. Both are checked.
  *
  * @ingroup base
  */

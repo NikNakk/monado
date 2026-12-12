@@ -14,6 +14,7 @@
 #include "b_io_cache.h"
 
 #include "util/u_device.h"
+#include "util/u_device_id.h"
 #include "util/u_logging.h"
 #include "util/u_misc.h"
 #include "util/u_system_devices.h"
@@ -400,6 +401,7 @@ b_system_devices_static_finalize(struct b_system_devices_static *bsysds,
 	bsysds->cached.gamepad = gamepad_index;
 
 	u_system_devices_supported_from_static_roles(xsysd, &xsysd->supported);
+	u_device_id_check_xdevs(xsysd->static_xdevs, xsysd->static_xdev_count);
 	u_tracking_origin_check_xdevs(xsysd->static_xdevs, xsysd->static_xdev_count);
 
 	return notify_chirality(bsysds);

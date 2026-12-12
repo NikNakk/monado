@@ -11,6 +11,7 @@
 #include "xrt/xrt_system.h"
 
 #include "util/u_debug.h"
+#include "util/u_device_id.h"
 #include "util/u_logging.h"
 #include "util/u_misc.h"
 
@@ -36,6 +37,7 @@ namespace {
 static xrt_device *
 resolve_xdev(xrt_system_devices *xsysd, xrt_device_id id)
 {
+	// All devices on xrt_system_devices are enforced to have id.val != 0.
 	for (uint32_t i = 0; i < xsysd->static_xdev_count; i++) {
 		xrt_device *xdev = xsysd->static_xdevs[i];
 		if (xdev != nullptr && xdev->id.val == id.val) {
@@ -79,6 +81,8 @@ create_io_cache(xrt_system_devices *xsysd, xrt_space_overseer *xso, xrt_io_cache
 	assert(xsysd != nullptr);
 	assert(xso != nullptr);
 	assert(out_xic != nullptr);
+
+	u_device_id_check_xdevs(xsysd->static_xdevs, xsysd->static_xdev_count);
 
 	*out_xic = nullptr;
 
