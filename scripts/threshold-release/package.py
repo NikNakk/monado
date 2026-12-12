@@ -71,10 +71,12 @@ def relocate(root, host_provided=frozenset(), platform=None):
     queue = [p for p in root.rglob('*') if macho(p)]
     processed = set()
     originals = {}
+    originals_by_hash = {}
     original_hashes = {}
     for path in queue:
         original_hashes[path] = digest(path)
         originals.setdefault(path.name, []).append((path, original_hashes[path]))
+        originals_by_hash.setdefault(original_hashes[path], []).append(path)
     while queue:
         binary = queue.pop()
         if binary in processed:
@@ -109,6 +111,11 @@ def relocate(root, host_provided=frozenset(), platform=None):
                     raise ValueError(f'External framework needs explicit packaging: {source}')
                 source_hash = digest(source)
                 matches = [p for p, sha in originals.get(source.name, []) if sha == source_hash]
+                if not matches:
+                    # A staged library copied through a symlink (for example libvulkan.1.dylib
+                    # -> libvulkan.1.4.363.dylib) has the same bytes under the client-facing name.
+                    # Reuse it instead of shipping a second copy that dyld loads alongside it.
+                    matches = originals_by_hash.get(source_hash, [])
                 target = sorted(matches)[0] if matches else root / 'lib' / source.name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if not matches and target.exists():
@@ -122,6 +129,7 @@ def relocate(root, host_provided=frozenset(), platform=None):
                     # later references to the same dependency still reuse that copy.
                     original_hashes[target] = source_hash
                     originals.setdefault(source.name, []).append((target, source_hash))
+                    originals_by_hash.setdefault(source_hash, []).append(target)
             relative = '@loader_path/' + os.path.relpath(target, binary.parent)
             run('install_name_tool', '-change', dependency, relative, str(binary))
         if ids:
