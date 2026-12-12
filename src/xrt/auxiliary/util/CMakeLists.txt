@@ -317,7 +317,7 @@ if(XRT_HAVE_OPENCV)
 	target_include_directories(aux_util_scribble SYSTEM PRIVATE ${OpenCV_INCLUDE_DIRS})
 endif()
 
-add_library(aux_util_room_scan STATIC u_room_scan_live.cpp u_room_scan_live.h)
+add_library(aux_util_room_scan STATIC u_room_scan_live.cpp u_room_scan_live.h u_play_area_reloc.cpp u_play_area_reloc.h)
 target_link_libraries(aux_util_room_scan PUBLIC aux-includes aux_util)
 if(XRT_HAVE_OPENCV)
 	target_link_libraries(aux_util_room_scan PRIVATE ${OpenCV_LIBRARIES})

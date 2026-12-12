@@ -106,6 +106,14 @@ u_play_area_refresh_live_scan(bool has_floor, float floor_y, const struct u_play
 bool
 u_play_area_stage_polygon(const struct u_play_area_polygon *polygon);
 
+//! Apply an automatic 4-DoF relocalization transform to the saved polygon in memory and mark it confirmed.
+bool
+u_play_area_apply_relocalization(float tx, float ty, float tz, float yaw);
+
+//! Register an optional callback invoked after a play area is confirmed and saved.
+void
+u_play_area_set_confirm_callback(void (*callback)(void));
+
 #endif
 #ifdef __cplusplus
 }
