@@ -199,8 +199,6 @@ psvr2_constellation_load_calibration(const char *path,
  * doc/macos-pssense-mr2940-frontend-evaluation.md), as defaults for the opt-in runtime. Each can still be overridden.
  */
 static const char *const sense_tracking_defaults[][2] = {
-    {"PSVR2_CAMERA_STREAMS", "1"},
-    {"PSVR2_CAMERA_MODE", "4"},
     {"PSVR2_ROBUST_CLOCK", "1"},
     {"PSVR2_ROBUST_CLOCK_MAX_PPM", "200"},
     {"CONSTELLATION_TRACKER_JOINT", "1"},
@@ -260,6 +258,13 @@ psvr2_sense_tracking_requested(void)
 	}
 	for (size_t i = 0; i < ARRAY_SIZE(sense_tracking_defaults); i++) {
 		setenv(sense_tracking_defaults[i][0], sense_tracking_defaults[i][1], 0);
+	}
+	// Hardware LED detections (default on) do not need mode-4 camera frames;
+	// leaving PSVR2_CAMERA_MODE unset lets PSVR2_CAMERA_STREAMS=1 use native
+	// 1024x1016 mode-16 passthrough instead of dark 508x508 tracking frames.
+	if (!psvr2_led_detector_blobs_requested()) {
+		setenv("PSVR2_CAMERA_STREAMS", "1", 0);
+		setenv("PSVR2_CAMERA_MODE", "4", 0);
 	}
 	return true;
 }
