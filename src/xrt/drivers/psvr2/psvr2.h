@@ -362,6 +362,8 @@ struct psvr2_hmd
 	struct xrt_frame_sink *passthrough_sinks[2];
 	//! Mode-4 conversion/pushes outside data_lock; detach drains these before freeing sinks.
 	uint32_t mode4_passthrough_pushes_in_flight;
+	//! True while a compositor passthrough consumer is actively displaying camera frames.
+	bool passthrough_demand;
 
 	/* USB communication */
 	libusb_context *ctx;
@@ -532,6 +534,9 @@ psvr2_get_face_tracking(struct xrt_device *xdev,
 
 xrt_result_t
 psvr2_set_passthrough_sinks(struct xrt_device *xdev, struct xrt_frame_sink *left, struct xrt_frame_sink *right);
+
+xrt_result_t
+psvr2_set_passthrough_active(struct xrt_device *xdev, bool active);
 
 //! Whether the LED detector stream, not the camera frames, announces exposures for Sense LED timing.
 //! True with PSVR2_LED_DETECTOR_BLOBS in any camera mode other than 4. Caller holds data_lock.

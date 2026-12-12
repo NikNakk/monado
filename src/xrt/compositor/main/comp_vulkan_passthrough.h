@@ -23,3 +23,6 @@ comp_vulkan_passthrough_compose(
 
 VkResult
 comp_vulkan_passthrough_wait(struct comp_vulkan_passthrough *pt, uint32_t index, uint64_t timeout_ns);
+
+void
+comp_vulkan_passthrough_set_active(struct comp_vulkan_passthrough *pt, bool active);

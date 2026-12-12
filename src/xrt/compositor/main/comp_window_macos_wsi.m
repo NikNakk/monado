@@ -1028,6 +1028,9 @@ present(struct comp_target *ct,
 	VkResult composed = VK_SUCCESS;
 	bool camera_presented = false;
 	const bool system_view = w->system_view_requested && w->passthrough != NULL;
+	if (w->passthrough != NULL) {
+		comp_vulkan_passthrough_set_active(w->passthrough, system_view || ct->c->passthrough_active);
+	}
 	if (system_view || ct->c->passthrough_active) {
 		bool present_ready = true;
 		if (w->passthrough == NULL) {

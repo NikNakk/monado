@@ -2931,6 +2931,7 @@ psvr2_hmd_create(struct xrt_prober_device *xpdev)
 	hmd->base.set_output = psvr2_hmd_set_output;
 	hmd->base.get_compositor_info = psvr2_hmd_get_compositor_info;
 	hmd->base.set_passthrough_sinks = psvr2_set_passthrough_sinks;
+	hmd->base.set_passthrough_active = psvr2_set_passthrough_active;
 #ifdef XRT_OS_OSX
 	hmd->base.get_system_passthrough_toggle_count = psvr2_get_system_passthrough_toggle_count;
 #endif
@@ -3167,6 +3168,39 @@ psvr2_set_passthrough_sinks(struct xrt_device *xdev, struct xrt_frame_sink *left
 	hmd->passthrough_sinks[0] = left;
 	hmd->passthrough_sinks[1] = right;
 	os_mutex_unlock(&hmd->data_lock);
+
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+psvr2_set_passthrough_active(struct xrt_device *xdev, bool active)
+{
+	if (xdev == NULL || xdev->name != XRT_DEVICE_PSVR2) {
+		return XRT_ERROR_NOT_IMPLEMENTED;
+	}
+
+	struct psvr2_hmd *hmd = psvr2_hmd(xdev);
+	if (!hmd->camera_streams_enabled) {
+		return XRT_SUCCESS;
+	}
+
+	bool should_toggle = false;
+	enum psvr2_camera_mode target_mode = PSVR2_CAMERA_MODE_OFF;
+	os_mutex_lock(&hmd->data_lock);
+	hmd->passthrough_demand = active;
+	if (hmd->camera_mode == PSVR2_CAMERA_MODE_BOTTOM_SBS_BC4 && !hmd->auxiliary_streams_enabled &&
+	    hmd->dev != NULL && hmd->camera_enable != active) {
+		hmd->camera_enable = active;
+		should_toggle = true;
+		target_mode = active ? hmd->camera_mode : PSVR2_CAMERA_MODE_OFF;
+	}
+	os_mutex_unlock(&hmd->data_lock);
+
+	if (should_toggle) {
+		PSVR2_INFO(hmd, "%s passthrough camera stream (mode 0x%x)", active ? "Starting" : "Pausing",
+		           (unsigned)hmd->camera_mode);
+		(void)set_camera_mode(hmd, target_mode);
+	}
 
 	return XRT_SUCCESS;
 }
