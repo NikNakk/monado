@@ -14,7 +14,7 @@
 extern "C" {
 #endif
 
-#define U_ROOM_SCAN_LIVE_MAX_TRIANGLES 1536
+#define U_ROOM_SCAN_LIVE_MAX_TRIANGLES 2560
 
 enum u_room_scan_control_action
 {
