@@ -120,10 +120,35 @@ monado)
   fi
   build_tag=$(git describe --tags --always --exclude 'threshold-*')
   build_threshold_foveation
-  opts=(-DCMAKE_PREFIX_PATH="$tf" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_RPATH='@loader_path/../lib'
+  cmake_prefix_path="$tf"
+  if [[ "$PLATFORM" == macos-arm64 ]]; then
+    # Build a minimal static OpenCV (no FFmpeg/Qt/VTK/image-codec dylibs) for live
+    # room scanning, monado-sense-calibrate, and 4-DoF play-area relocalization.
+    clone_input https://github.com/opencv/opencv.git 4.11.0 "$work/opencv"
+    cmake -S "$work/opencv" -B "$work/opencv-build" -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$work/opencv-prefix" \
+      -DBUILD_SHARED_LIBS=OFF -DBUILD_LIST=core,imgproc,calib3d,features2d,flann \
+      -DBUILD_TESTS=OFF -DBUILD_PERF_TESTS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_DOCS=OFF \
+      -DBUILD_opencv_apps=OFF -DBUILD_JAVA=OFF -DBUILD_opencv_python2=OFF -DBUILD_opencv_python3=OFF \
+      -DWITH_FFMPEG=OFF -DWITH_GSTREAMER=OFF -DWITH_V4L=OFF -DWITH_AVFOUNDATION=OFF \
+      -DWITH_JPEG=OFF -DWITH_PNG=OFF -DWITH_TIFF=OFF -DWITH_WEBP=OFF -DWITH_OPENJPEG=OFF \
+      -DWITH_OPENEXR=OFF -DWITH_IMGCODEC_HDR=OFF -DWITH_IMGCODEC_SUNRASTER=OFF \
+      -DWITH_IMGCODEC_PXM=OFF -DWITH_IMGCODEC_PFM=OFF -DWITH_VTK=OFF -DWITH_EIGEN=OFF \
+      -DWITH_PROTOBUF=OFF -DWITH_ADE=OFF -DWITH_QUIRC=OFF -DWITH_OPENCL=OFF \
+      -DWITH_LAPACK=OFF -DWITH_ITT=OFF -DWITH_IPP=OFF -DWITH_TBB=OFF \
+      -DCV_ENABLE_INTRINSICS=ON -DBUILD_ZLIB=ON \
+      -DCMAKE_C_FLAGS_RELEASE="-O3 -DNDEBUG -mcpu=apple-m1" \
+      -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG -mcpu=apple-m1"
+    cmake --build "$work/opencv-build" --parallel 3
+    cmake --install "$work/opencv-build"
+    mkdir -p "$PREFIX/licenses/opencv"
+    cp "$work/opencv/LICENSE" "$PREFIX/licenses/opencv/"
+    cmake_prefix_path="$tf;$work/opencv-prefix"
+  fi
+  opts=(-DCMAKE_PREFIX_PATH="$cmake_prefix_path" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_RPATH='@loader_path/../lib'
     -DBUILD_TESTING=OFF -DGIT_DESC="$build_tag" -DXRT_FEATURE_SERVICE=ON
     -DXRT_HAVE_OPENGLES=OFF -DXRT_HAVE_SDL2=OFF -DXRT_MODULE_MONADO_GUI=OFF
-    -DXRT_HAVE_OPENCV=OFF -DXRT_HAVE_BIGCERES=OFF
+    -DXRT_HAVE_BIGCERES=OFF
     -DXRT_FEATURE_WINDOW_PEEK=OFF -DXRT_FEATURE_DEBUG_GUI=OFF -DXRT_FEATURE_CLIENT_DEBUG_GUI=OFF
     -DXRT_FEATURE_OPENXR_INTERACTION_KHR_GENERIC=ON
     # Foveation extensions default off in Monado. The bridge and KosmicKrisp take the
@@ -141,6 +166,7 @@ monado)
       -DCMAKE_SHARED_LINKER_FLAGS_RELEASE="-flto=thin")
   else
     opts+=(-DXRT_BUILD_DRIVER_PSVR2=ON -DXRT_BUILD_DRIVER_PSSENSE=ON -DXRT_MODULE_CONSTELLATION_TRACKING=ON
+      -DXRT_HAVE_OPENCV=ON -DOpenCV_DIR="$work/opencv-prefix/lib/cmake/opencv4"
       -DCMAKE_C_FLAGS_RELEASE="-O3 -DNDEBUG -mcpu=apple-m1 -flto=thin"
       -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG -mcpu=apple-m1 -flto=thin"
       -DCMAKE_OBJC_FLAGS_RELEASE="-O3 -DNDEBUG -mcpu=apple-m1 -flto=thin"
@@ -153,6 +179,7 @@ monado)
   if [[ "$PLATFORM" == macos-arm64 ]]; then
     grep -q 'DRIVER_PSSENSE:.*ON' "$work/configure.log"
     grep -q 'MODULE_CONSTELLATION_TRACKING:.*ON' "$work/configure.log"
+    grep -q 'OPENCV:.*ON' "$work/configure.log"
   fi
   if [[ "$PLATFORM" == macos-x86_64 ]]; then
     cmake --build "$work/build" --target openxr_monado --parallel 3
@@ -164,6 +191,7 @@ monado)
     cmake --install "$work/build"
     test -x "$PREFIX/bin/monado-service"
     test -x "$PREFIX/bin/monado-service-xpc-control"
+    test -x "$PREFIX/bin/monado-sense-calibrate"
   fi
   test -f "$PREFIX/lib/libopenxr_monado.dylib"
   # The installed service and runtime find it through their @loader_path/../lib rpath.
