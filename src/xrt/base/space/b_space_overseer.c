@@ -203,6 +203,9 @@ get_semantic_space(struct b_space_overseer *uso, enum xrt_reference_space_type t
 /*!
  * A lot of code here uses u_space directly and need to change reference count
  * so this helper is here to make that easier.
+ *
+ * Dropping a reference must be done outside of uso->lock (destroying a pose
+ * space takes the write lock).
  */
 static inline void
 u_space_reference(struct u_space **dst, struct u_space *src)
@@ -232,6 +235,7 @@ u_space_reference(struct u_space **dst, struct u_space *src)
 static void
 hashmap_unreference_space_items(void *item, void *priv)
 {
+	// Has to be called outside of lock.
 	struct u_space *us = (struct u_space *)item;
 	u_space_reference(&us, NULL);
 }
@@ -538,6 +542,7 @@ space_destroy(struct xrt_space *xs)
 
 	assert(us->next != NULL || us->type == U_SPACE_TYPE_ROOT);
 
+	// Has to be done outside of lock.
 	u_space_reference(&us->next, NULL);
 
 	free(us);
@@ -744,7 +749,7 @@ add_device_helper(struct b_space_overseer *uso, struct xrt_device *xdev)
 		return XRT_ERROR_TRACKING_ORIGIN_NOT_ADDED;
 	}
 
-	// Dereference old tracked device outside of lock.
+	// Has to be done outside of lock.
 	b_tracked_device_reference(&old_btd, NULL);
 
 	return XRT_SUCCESS;
@@ -1418,7 +1423,7 @@ remove_tracking_origin(struct xrt_space_overseer *xso, struct xrt_tracking_origi
 		U_LOG_E("%s", sink.buffer);
 	}
 
-	// Drop the reference the map held outside of the lock.
+	// Has to be done outside of lock.
 	struct u_space *us = (struct u_space *)ptr;
 	u_space_reference(&us, NULL);
 
@@ -1452,9 +1457,9 @@ remove_device(struct xrt_space_overseer *xso, struct xrt_device *xdev)
 	pthread_rwlock_unlock(&uso->lock);
 
 	/*
-	 * Drop the reference the device held on its tracked device outside of the
-	 * lock. The per-tracking-origin space in xto_map is shared between devices
-	 * so it is intentionally left in place, see remove_tracking_origin.
+	 * Has to be done outside of lock. The per-tracking-origin space in
+	 * xto_map is shared between devices so it is intentionally left in
+	 * place, see remove_tracking_origin.
 	 */
 	b_tracked_device_reference(&btd, NULL);
 
@@ -1478,6 +1483,7 @@ attach_device(struct xrt_space_overseer *xso, struct xrt_device *xdev, struct xr
 		target_space = uso->base.semantic.root;
 	}
 
+	struct u_space *old_next = NULL;
 	xrt_result_t xret = XRT_SUCCESS;
 	pthread_rwlock_wrlock(&uso->lock);
 
@@ -1501,11 +1507,16 @@ attach_device(struct xrt_space_overseer *xso, struct xrt_device *xdev, struct xr
 		goto err_unlock;
 	}
 
-	// Update the link.
+	// Swap the link under lock; drop old_next after unlocking.
+	old_next = us->next;
+	us->next = NULL;
 	u_space_reference(&us->next, u_space(target_space));
 
 err_unlock:
 	pthread_rwlock_unlock(&uso->lock);
+
+	// Has to be done outside of lock.
+	u_space_reference(&old_next, NULL);
 
 	return xret;
 }
@@ -1528,6 +1539,7 @@ node_destroy(struct xrt_system_node *node)
 	struct b_space_overseer *uso = container_of(node, struct b_space_overseer, node);
 	struct xrt_space_overseer *xso = &uso->base;
 
+	// Unrefs below have to be done outside of lock (and before destroying it).
 	xrt_space_reference(&uso->base.semantic.unbounded, NULL);
 	xrt_space_reference(&uso->base.semantic.stage, NULL);
 	xrt_space_reference(&uso->base.semantic.local, NULL);
@@ -1650,6 +1662,7 @@ b_space_overseer_legacy_setup(struct b_space_overseer *uso,
 	assert(uso->base.semantic.stage == NULL);
 	assert(uso->base.semantic.local == NULL);
 	assert(uso->base.semantic.unbounded == NULL);
+	// Has to be done outside of lock.
 	xrt_space_reference(&uso->base.semantic.view, NULL);
 	xrt_space_reference(&uso->base.semantic.stage, NULL);
 	xrt_space_reference(&uso->base.semantic.local, NULL);
@@ -1712,6 +1725,6 @@ b_space_overseer_link_space_to_device(struct b_space_overseer *uso, struct xrt_s
 	link_space_to_device_write_locked(uso, xs, xdev, &old_btd);
 	pthread_rwlock_unlock(&uso->lock);
 
-	// Dereference old tracked device outside of lock.
+	// Has to be done outside of lock.
 	b_tracked_device_reference(&old_btd, NULL);
 }
