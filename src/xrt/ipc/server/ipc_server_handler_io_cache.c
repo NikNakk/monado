@@ -214,7 +214,7 @@ ipc_handle_io_cache_create_space(volatile struct ipc_client_state *ics,
 		return xret;
 	}
 
-	xret = ipc_server_objects_get_xspc_id_or_add(ics, xs, out_space_id);
+	xret = ipc_server_objects_add_xspc(ics, xs, out_space_id);
 	xrt_space_reference(&xs, NULL);
 
 	return xret;
