@@ -200,7 +200,7 @@ struct xrt_io_cache
 	 * Create a space for an input on a specific device.
 	 *
 	 * @param xic       Pointer to self.
-	 * @param id        Device to create the space on.
+	 * @param id        Device to create the space on (must be non-zero).
 	 * @param name      Input name to bind the space to.
 	 * @param out_space Created space.
 	 */
@@ -213,7 +213,7 @@ struct xrt_io_cache
 	 * Set an output value on a specific device.
 	 *
 	 * @param xic   Pointer to self.
-	 * @param id    Device to set the output on.
+	 * @param id    Device to set the output on (must be non-zero).
 	 * @param name  Output name.
 	 * @param value Value to write.
 	 */
@@ -226,7 +226,7 @@ struct xrt_io_cache
 	 * Query the (device-wide) output limits for a device.
 	 *
 	 * @param xic        Pointer to self.
-	 * @param id         Device to query.
+	 * @param id         Device to query (must be non-zero).
 	 * @param out_limits Resulting limits.
 	 */
 	xrt_result_t (*get_output_limits)(struct xrt_io_cache *xic,

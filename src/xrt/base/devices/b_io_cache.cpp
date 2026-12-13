@@ -37,7 +37,10 @@ namespace {
 static xrt_device *
 resolve_xdev(xrt_system_devices *xsysd, xrt_device_id id)
 {
-	// All devices on xrt_system_devices are enforced to have id.val != 0.
+	/*
+	 * All devices on xrt_system_devices are enforced to have id.val != 0,
+	 * and callers assert id.val != 0 before calling here.
+	 */
 	for (uint32_t i = 0; i < xsysd->static_xdev_count; i++) {
 		xrt_device *xdev = xsysd->static_xdevs[i];
 		if (xdev != nullptr && xdev->id.val == id.val) {
@@ -311,6 +314,8 @@ IoCache::read(uint64_t generation_id,
 xrt_result_t
 IoCache::createSpace(xrt_device_id id, xrt_input_name name, xrt_space **out_space)
 {
+	assert(id.val != 0);
+
 	xrt_device *xdev = resolve_xdev(mSystemDevices, id);
 	if (xdev == nullptr) {
 		return XRT_ERROR_INVALID_ARGUMENT;
@@ -322,6 +327,7 @@ IoCache::createSpace(xrt_device_id id, xrt_input_name name, xrt_space **out_spac
 xrt_result_t
 IoCache::setOutput(xrt_device_id id, xrt_output_name name, const xrt_output_value *value)
 {
+	assert(id.val != 0);
 	assert(value != nullptr);
 
 	xrt_device *xdev = resolve_xdev(mSystemDevices, id);
@@ -335,6 +341,8 @@ IoCache::setOutput(xrt_device_id id, xrt_output_name name, const xrt_output_valu
 xrt_result_t
 IoCache::getOutputLimits(xrt_device_id id, xrt_output_limits *out_limits)
 {
+	assert(id.val != 0);
+
 	xrt_device *xdev = resolve_xdev(mSystemDevices, id);
 	if (xdev == nullptr) {
 		return XRT_ERROR_INVALID_ARGUMENT;
