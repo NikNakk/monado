@@ -345,15 +345,15 @@ public: // Methods
 	getTrackingOriginPose(timepoint_ns when_ns);
 };
 
-struct DeviceLastPose
+//! The most recent seen pose of the device, monotonically increasing.
+struct DeviceNewestSeenPose
 {
 public: // Fields
 	xrt_pose Txr_world_device;
-	xrt_pose Tcv_cam_device;
 	timepoint_ns timestamp_ns;
 
 public: // Methods
-	DeviceLastPose(xrt_pose Txr_world_device, xrt_pose Tcv_cam_device, timepoint_ns timestamp_ns);
+	DeviceNewestSeenPose(xrt_pose Txr_world_device, timepoint_ns timestamp_ns);
 };
 
 /*!
@@ -389,7 +389,7 @@ public: // Fields
 	mutable os::Mutex data_lock;
 	struct
 	{
-		std::optional<DeviceLastPose> last_known_pose;
+		std::optional<DeviceNewestSeenPose> last_known_pose;
 
 		struct
 		{
