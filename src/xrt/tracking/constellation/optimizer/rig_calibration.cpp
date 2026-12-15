@@ -32,12 +32,13 @@
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 
-#include <cstring>
-#include <cmath>
-#include <mutex>
-#include <string>
 #include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <mutex>
 #include <set>
+#include <string>
+#include <thread>
 
 
 namespace {
@@ -1757,7 +1758,7 @@ RigCalibration::solveWithCameraTimeOffset(t_constellation_device_id_t device_id,
 	options.sparse_linear_algebra_library_type = ceres::SparseLinearAlgebraLibraryType::EIGEN_SPARSE;
 	options.minimizer_progress_to_stdout = false;
 	options.logging_type = ceres::LoggingType::PER_MINIMIZER_ITERATION;
-	options.num_threads = 16;
+	options.num_threads = std::thread::hardware_concurrency(); // use all available power for a full reset
 	// @todo Tune the tolerances to actual numbers.
 
 	if (debug_get_bool_option_rig_calibration_check_jacobian()) {
