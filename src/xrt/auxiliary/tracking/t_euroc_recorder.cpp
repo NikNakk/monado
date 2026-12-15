@@ -26,6 +26,7 @@
 #include "t_euroc_recorder.h"
 
 #include <cassert>
+#include <condition_variable>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -227,10 +228,11 @@ struct euroc_recorder
 	xrt_frame_sink writer_sinks[XRT_TRACKING_MAX_FRAME_SOURCES];
 
 	vector<queue<xrt_imu_sample>> imu_queues{}; //!< IMU pushes are delayed here until cam0 push
-	vector<mutex> imu_queue_locks{}; //!< Lock for each imu_queues[i], vector doesn't need lock, it's only read
-
 	queue<xrt_pose_sample> gt_queue{}; //!< GT pushes get saved here and are delayed until left_frame pushes
-	mutex gt_queue_lock{};             //!< Lock for gt_queue
+
+	mutex lock{};                          //!< Protects recording, pending_frames, imu_queues and gt_queue
+	uint32_t pending_frames = 0;           //!< Frames accepted for this recording but not yet written
+	std::condition_variable frames_done{}; //!< Signalled when pending_frames reaches zero
 
 	// CSV file handles, ofstream implementation is already buffered.
 	// Using pointers because of `container_of`
@@ -258,6 +260,8 @@ struct euroc_recorder
 			                                   ? this->settings.constellation.imu_calibrations[i]
 			                                   : nullptr},
 			    });
+
+			delete this->imus_csv[i]; // From the previous recording, if any
 			this->imus_csv[i] = new ofstream{data_path + "/data.csv"};
 			*this->imus_csv[i] << std::fixed << std::setprecision(CSV_PRECISION);
 			*this->imus_csv[i]
@@ -285,6 +289,8 @@ struct euroc_recorder
 		if (this->settings.ground_truth_stream_count > 0) {
 			const string data_path = path + "/mav0/gt";
 			create_directories(data_path);
+
+			delete this->gt_csv; // From the previous recording, if any
 			this->gt_csv = new ofstream{path + "/mav0/gt/data.csv"};
 			*this->gt_csv << std::fixed << std::setprecision(CSV_PRECISION);
 			*this->gt_csv << "#timestamp [ns],p_RS_R_x [m],p_RS_R_y [m],p_RS_R_z [m],"
@@ -308,14 +314,21 @@ struct euroc_recorder
 				            },
 				    });
 			}
+
+			delete this->cams_csv[i]; // From the previous recording, if any
 			this->cams_csv[i] = new ofstream{data_path + ".csv"};
 			*this->cams_csv[i] << "#timestamp [ns],filename" CSV_EOL;
 
+			delete this->cams_seqid_csv[i]; // From the previous recording, if any
 			this->cams_seqid_csv[i] = new ofstream{data_path + "_seqids.csv"};
 			*this->cams_seqid_csv[i] << "#timestamp [ns],sequence_id" CSV_EOL;
 		}
 	}
 
+	/*!
+	 * Writes out the queued IMU and GT samples. The camera streams are not touched, each camera's writer
+	 * thread owns and flushes its own, see @ref saveFrame.
+	 */
 	void
 	flush()
 	{
@@ -324,7 +337,7 @@ struct euroc_recorder
 			vector<xrt_imu_sample> imu_samples;
 
 			{ // Move samples out of imu_queue into vector to minimize mutex contention
-				lock_guard lock{this->imu_queue_locks[i]};
+				lock_guard guard{this->lock};
 				queue<xrt_imu_sample> &imu_queue = this->imu_queues[i];
 				imu_samples.reserve(imu_queue.size());
 				while (!imu_queue.empty()) {
@@ -343,7 +356,7 @@ struct euroc_recorder
 		vector<xrt_pose_sample> gt_samples;
 
 		{ // Move samples out of gt_queue into vector to minimize mutex contention
-			lock_guard lock{this->gt_queue_lock};
+			lock_guard guard{this->lock};
 			gt_samples.reserve(this->gt_queue.size());
 			while (!this->gt_queue.empty()) {
 				gt_samples.push_back(this->gt_queue.front());
@@ -363,10 +376,6 @@ struct euroc_recorder
 		//! @todo multiple gt streams
 		if (this->settings.ground_truth_stream_count > 0) {
 			this->gt_csv->flush();
-		}
-		for (uint32_t i = 0; i < this->settings.cam_count; i++) {
-			this->cams_csv[i]->flush();
-			this->cams_seqid_csv[i]->flush();
 		}
 	}
 
@@ -415,6 +424,42 @@ struct euroc_recorder
 
 		*this->cams_csv[cam_index] << ts << "," << filename << CSV_EOL;
 		*this->cams_seqid_csv[cam_index] << ts << "," << frame->source_sequence << CSV_EOL;
+
+		/*
+		 * Flushed the individual camera here, not in @ref euroc_recorder::flush, so that other threads don't
+		 * race this ofstream.
+		 */
+		this->cams_csv[cam_index]->flush();
+		this->cams_seqid_csv[cam_index]->flush();
+
+		lock_guard guard{this->lock};
+		if (--this->pending_frames == 0) {
+			this->frames_done.notify_all();
+		}
+	}
+
+	/*!
+	 * Stops recording and blocks until everything accepted so far is on disk. The writer queues must still
+	 * be running. Returns false if we weren't recording.
+	 */
+	bool
+	finish()
+	{
+		bool was_recording;
+
+		{
+			// Wait for the writer threads, after this nothing else uses the path or CSV files.
+			std::unique_lock guard{this->lock};
+			was_recording = std::exchange(this->recording, false);
+			this->frames_done.wait(guard, [this] { return this->pending_frames == 0; });
+		}
+
+		if (was_recording) {
+			this->flush();
+			this->path = "";
+		}
+
+		return was_recording;
 	}
 };
 
@@ -480,12 +525,8 @@ euroc_recorder_receive_imu_sample(euroc_recorder *er, xrt_imu_sample *sample, ui
 
 	assert(i < er->settings.imu_count);
 
-	if (!er->recording) {
-		return;
-	}
-
-	{
-		lock_guard lock{er->imu_queue_locks[i]};
+	lock_guard guard{er->lock};
+	if (er->recording) {
 		er->imu_queues[i].push(*sample);
 	}
 }
@@ -518,12 +559,8 @@ euroc_recorder_receive_gt(xrt_pose_sink *sink, xrt_pose_sample *sample)
 
 	assert(er->settings.ground_truth_stream_count > 0);
 
-	if (!er->recording) {
-		return;
-	}
-
-	{
-		lock_guard lock{er->gt_queue_lock};
+	lock_guard guard{er->lock};
+	if (er->recording) {
 		er->gt_queue.push(*sample);
 	}
 }
@@ -534,8 +571,12 @@ euroc_recorder_receive_frame(euroc_recorder *er, xrt_frame *src_frame, uint32_t 
 {
 	assert(cam_index < er->settings.cam_count);
 
-	if (!er->recording) {
-		return;
+	{
+		lock_guard guard{er->lock};
+		if (!er->recording) {
+			return;
+		}
+		er->pending_frames++;
 	}
 
 	// Let's clone the frame so that we can release the src_frame quickly
@@ -570,7 +611,12 @@ static void (*euroc_recorder_receive_cam[XRT_TRACKING_MAX_FRAME_SOURCES])(xrt_fr
 
 extern "C" void
 euroc_recorder_node_break_apart(xrt_frame_node *node)
-{}
+{
+	euroc_recorder *er = container_of(node, euroc_recorder, node);
+
+	// Our queues are broken apart after us, so they can still write out what they hold.
+	er->finish();
+}
 
 extern "C" void
 euroc_recorder_node_destroy(xrt_frame_node *node)
@@ -585,6 +631,7 @@ euroc_recorder_node_destroy(xrt_frame_node *node)
 	}
 	for (uint32_t i = 0; i < er->settings.cam_count; i++) {
 		delete er->cams_csv[i];
+		delete er->cams_seqid_csv[i];
 	}
 	delete er;
 }
@@ -650,7 +697,6 @@ euroc_recorder_create(xrt_frame_context *xfctx, const euroc_recorder_settings *s
 	xrt_frame_node *xfn = &er->node;
 	xfn->break_apart = euroc_recorder_node_break_apart;
 	xfn->destroy = euroc_recorder_node_destroy;
-	xrt_frame_context_add(xfctx, xfn);
 
 	er->use_jpg = debug_get_bool_option_euroc_recorder_use_jpg();
 
@@ -680,7 +726,6 @@ euroc_recorder_create(xrt_frame_context *xfctx, const euroc_recorder_settings *s
 	er->cloner_queues.imu_count = settings->imu_count;
 	er->writer_queues.imu_count = settings->imu_count;
 	er->imu_queues = vector<queue<xrt_imu_sample>>(settings->imu_count);
-	er->imu_queue_locks = vector<mutex>(settings->imu_count);
 	for (uint32_t i = 0; i < settings->imu_count; i++) {
 		assert(euroc_recorder_receive_imu[i] != nullptr);
 		assert(euroc_recorder_save_imu[i] != nullptr);
@@ -694,6 +739,9 @@ euroc_recorder_create(xrt_frame_context *xfctx, const euroc_recorder_settings *s
 	er->cloner_gt_sink.push_pose = euroc_recorder_receive_gt;
 	er->writer_queues.gt = nullptr; // We use a std::queue instead
 	er->writer_gt_sink.push_pose = euroc_recorder_save_gt;
+
+	// Added after the queues so that we are broken apart before them, see euroc_recorder_node_break_apart.
+	xrt_frame_context_add(xfctx, xfn);
 
 	xrt_slam_sinks *public_sinks = &er->cloner_queues;
 
@@ -723,6 +771,8 @@ euroc_recorder_start(xrt_slam_sinks *er_sinks)
 	er->path = default_path;
 
 	er->makeFiles();
+
+	lock_guard guard{er->lock};
 	er->recording = true;
 }
 
@@ -731,14 +781,9 @@ euroc_recorder_stop(xrt_slam_sinks *er_sinks)
 {
 	euroc_recorder *er = container_of(er_sinks, euroc_recorder, cloner_queues);
 
-	if (!er->recording) {
+	if (!er->finish()) {
 		U_LOG_W("We are already not recording; unable to stop.");
-		return;
 	}
-
-	er->path = "";
-	er->recording = false;
-	er->flush();
 }
 
 static void
