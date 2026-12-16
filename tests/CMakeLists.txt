@@ -732,7 +732,11 @@ if(XRT_BUILD_DRIVER_PSSENSE)
 endif()
 
 if(APPLE AND TARGET psvr2-openxr-test)
-	add_executable(tests_psvr2_controller_visuals tests_psvr2_controller_visuals.mm)
+	add_executable(
+		tests_psvr2_controller_visuals
+		tests_psvr2_controller_visuals.mm
+		../src/xrt/targets/psvr2_openxr_test/psvr2_eye_fit_client.c
+		)
 	target_compile_features(tests_psvr2_controller_visuals PRIVATE cxx_std_17)
 	target_link_libraries(
 		tests_psvr2_controller_visuals
@@ -740,6 +744,7 @@ if(APPLE AND TARGET psvr2-openxr-test)
 			xrt-external-catch2
 			xrt-external-openxr
 			aux_metal_foveation
+			aux_util
 			"-framework Foundation"
 			"-framework Metal"
 			"-framework CoreGraphics"
