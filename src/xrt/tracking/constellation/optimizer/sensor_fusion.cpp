@@ -2462,6 +2462,9 @@ Device::resetLocked()
 	this->latest_solve = std::nullopt;
 	this->latest_imu_reckon = std::nullopt;
 
+	// The stored bias is kept, but has to be earned again before it updates.
+	this->num_solved_keyframes = 0;
+
 	for (auto &preintegration : this->preintegrations) {
 		preintegration = DevicePreintegration::Identity(DevicePreintegrationState::Dirty);
 	}
@@ -2847,6 +2850,7 @@ SensorFusion::setDeviceImuCalibration(const DeviceImuCalibration &calibration)
 	std::lock_guard<os::Mutex> lock{this->lock};
 
 	this->device.stored_imu_calibration = calibration;
+	this->device.num_solved_keyframes = 0;
 
 	if (this->device.latest_solve) {
 		this->device.latest_solve->imu_calibration = calibration;
@@ -3218,6 +3222,11 @@ SensorFusion::resetLocked()
 
 	this->device.resetLocked();
 
+	const DeviceImuCalibration &stored = this->device.stored_imu_calibration;
+	SF_DEBUG(this, "Device %d restarting from stored IMU bias. Accel [%f, %f, %f] m/s^2, gyro [%f, %f, %f] rad/s.",
+	         this->device.id, stored.accel_bias.x, stored.accel_bias.y, stored.accel_bias.z, stored.gyro_bias.x,
+	         stored.gyro_bias.y, stored.gyro_bias.z);
+
 	// The solved biases are gone, and so is any reason to trust the fused orientation.
 	this->gravity.setImuCalibration(this->device.getLatestImuCalibration());
 	this->gravity.reset();
@@ -3442,6 +3451,24 @@ SensorFusion::updateDeviceRelationHistoryLocked()
 }
 
 void
+SensorFusion::updateStoredImuBiasLocked()
+{
+	auto &device = this->device;
+
+	// Only a fusion that has run a while and still agrees is trusted, a diverging one has a bad bias.
+	if (device.num_solved_keyframes < kMinKeyframesForStoredImuBias || this->disagreement_score > 0.0f) {
+		return;
+	}
+
+	if (device.num_solved_keyframes == kMinKeyframesForStoredImuBias) {
+		SF_DEBUG(this, "Device %d solved %u keyframes without a reset, storing its IMU bias.", device.id,
+		         device.num_solved_keyframes);
+	}
+
+	device.stored_imu_calibration = device.latest_solve->imu_calibration;
+}
+
+void
 SensorFusion::tickLocked(bool have_new_input)
 {
 	if (!this->dirty) {
@@ -3617,6 +3644,10 @@ SensorFusion::tickLocked(bool have_new_input)
 			continue;
 		}
 
+		if (!this->device.latest_solve || keyframe.timestamp_ns > this->device.latest_solve->time_ns) {
+			this->device.num_solved_keyframes += 1;
+		}
+
 		this->device.latest_solve = DeviceSolveState{
 		    .solve_time_ns = keyframe.timestamp_ns,
 		    .time_ns = keyframe.timestamp_ns,
@@ -3635,6 +3666,8 @@ SensorFusion::tickLocked(bool have_new_input)
 
 		this->gravity.setImuCalibration(this->device.latest_solve->imu_calibration);
 		this->gravity.setSolve(keyframe.timestamp_ns);
+
+		this->updateStoredImuBiasLocked();
 
 		/*
 		 * Restart dead reckoning from this solve, carried forward to the newest IMU sample. That integrates the
