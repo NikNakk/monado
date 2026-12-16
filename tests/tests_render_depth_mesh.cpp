@@ -11,6 +11,15 @@
 #include <cstring>
 #include <vector>
 
+#ifdef _WIN32
+// MSVC has no setenv; as in tests_pacing.cpp.
+static int
+setenv(const char *name, const char *value, int)
+{
+	return _putenv_s(name, value);
+}
+#endif
+
 namespace {
 
 static float
