@@ -11,7 +11,6 @@ set(tests
     tests_present_wait_delay
     tests_cxx_wrappers
     tests_macos_display_timing
-    tests_macos_presenter
     tests_deque
     tests_dead_reckoning
     tests_desktop_pose
@@ -111,9 +110,20 @@ foreach(testname ${tests})
 	set_target_properties(${testname} PROPERTIES FOLDER monado_tests)
 endforeach()
 
+# Covers macOS-only code: presenter, room scan, play area and Sense calibration.
 if(APPLE)
-	target_sources(tests_macos_presenter PRIVATE ../src/xrt/compositor/main/comp_macos_presenter.c)
-	target_link_libraries(tests_macos_presenter PRIVATE aux_util_room_scan)
+	add_executable(
+		tests_macos_presenter tests_macos_presenter.cpp
+				      ../src/xrt/compositor/main/comp_macos_presenter.c
+		)
+	target_link_libraries(
+		tests_macos_presenter PRIVATE xrt-external-catch2 aux_util aux_util_room_scan
+		)
+	add_test(
+		NAME tests_macos_presenter
+		COMMAND tests_macos_presenter --success --allow-running-no-tests
+		)
+	set_target_properties(tests_macos_presenter PROPERTIES FOLDER monado_tests)
 	foreach(mode native wsi wsi-adaptive invalid)
 		add_test(NAME tests_macos_presenter_${mode} COMMAND tests_macos_presenter "[presenter-runtime]")
 		set_tests_properties(tests_macos_presenter_${mode} PROPERTIES
