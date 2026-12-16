@@ -1322,7 +1322,11 @@ notify_stage_bounds_changed(struct xrt_space_overseer *xso)
 	            .timestamp_ns = os_monotonic_get_ns(),
 	        },
 	};
-	(void)xrt_session_event_sink_push(uso->broadcast, &event);
+	// GCC ignores a (void) cast on a warn_unused_result call.
+	xrt_result_t xret = xrt_session_event_sink_push(uso->broadcast, &event);
+	if (xret != XRT_SUCCESS) {
+		U_LOG_E("Failed to push event for STAGE bounds change!");
+	}
 }
 
 static xrt_result_t
