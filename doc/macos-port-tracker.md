@@ -466,7 +466,8 @@ lifetimes and bounds pending XPC resources. Compatibility-bridge transport
 authentication now belongs to the external `macos-wine-xr` project. The
 former external-broker runtime override is retired.
 
-Contribution checks and Android/macOS version coverage are automated. Hardware
+Contribution checks (on `standards/*` pull requests and manual runs only) and
+Android/macOS version coverage are automated. Hardware
 regression runs remain user-owned. Human DCO sign-offs
 and upstream MR-specific changelog filenames remain submission prerequisites;
 see [the contribution preparation](macos-upstream-contribution.md).
