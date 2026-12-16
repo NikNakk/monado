@@ -1473,18 +1473,28 @@ render_resources_get_timestamps(struct render_resources *r, uint64_t *out_gpu_st
 	 * Query how long things took.
 	 */
 
-	VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
+	/*
+	 * Callers read these only after the frame's fence or a queue idle, so
+	 * the results are already available. Do not wait: a driver that has
+	 * not made them available (KosmicKrisp after a GPU stall) would turn
+	 * a missing timing sample into VK_ERROR_DEVICE_LOST. Skip the sample.
+	 */
+	VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT;
 	uint64_t timestamps[2] = {0};
 
-	vk->vkGetQueryPoolResults( //
-	    vk->device,            // device
-	    r->query_pool,         // queryPool
-	    0,                     // firstQuery
-	    2,                     // queryCount
-	    sizeof(uint64_t) * 2,  // dataSize
-	    timestamps,            // pData
-	    sizeof(uint64_t),      // stride
-	    flags);                // flags
+	ret = vk->vkGetQueryPoolResults( //
+	    vk->device,                  // device
+	    r->query_pool,               // queryPool
+	    0,                           // firstQuery
+	    2,                           // queryCount
+	    sizeof(uint64_t) * 2,        // dataSize
+	    timestamps,                  // pData
+	    sizeof(uint64_t),            // stride
+	    flags);                      // flags
+
+	if (ret != VK_SUCCESS) {
+		return false;
+	}
 
 
 	/*
@@ -1520,7 +1530,8 @@ render_resources_get_duration(struct render_resources *r, uint64_t *out_gpu_dura
 	 * Query how long things took.
 	 */
 
-	VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
+	// No wait, see render_resources_get_timestamps.
+	VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT;
 	uint64_t timestamps[2] = {0};
 
 	ret = vk->vkGetQueryPoolResults( //
