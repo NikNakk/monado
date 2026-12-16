@@ -47,6 +47,7 @@ struct euroc_player_playback_config
 	bool gt;                  //!< Whether to send groundtruth data (if available) to the SLAM tracker
 	bool skip_perc;           //!< Whether @ref skip_first represents percentage or seconds
 	float skip_first;         //!< How much of the first dataset samples to skip, @see skip_perc
+	float play_for;           //!< Seconds to play after the skip, 0 plays to the end
 	float scale;              //!< Scale of each frame; e.g., 0.5 (half), 1.0 (avoids resize)
 	bool max_speed;           //!< If true, push samples as fast as possible, other wise @see speed
 	double speed;             //!< Intended reproduction speed if @ref max_speed is false

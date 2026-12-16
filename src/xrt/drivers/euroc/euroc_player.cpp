@@ -50,6 +50,7 @@ DEBUG_GET_ONCE_OPTION(imu_count, "EUROC_IMU_COUNT", nullptr)
 DEBUG_GET_ONCE_OPTION(color, "EUROC_COLOR", nullptr)
 DEBUG_GET_ONCE_OPTION(gt, "EUROC_GT", nullptr)
 DEBUG_GET_ONCE_OPTION(skip_first, "EUROC_SKIP_FIRST", "0%")
+DEBUG_GET_ONCE_FLOAT_OPTION(play_for, "EUROC_PLAY_FOR", 0.0f)
 DEBUG_GET_ONCE_FLOAT_OPTION(scale, "EUROC_SCALE", 1.0f)
 DEBUG_GET_ONCE_BOOL_OPTION(max_speed, "EUROC_MAX_SPEED", false)
 DEBUG_GET_ONCE_FLOAT_OPTION(speed, "EUROC_SPEED", 1.0f)
@@ -674,8 +675,8 @@ euroc_player_preload(euroc_player *ep)
 	}
 }
 
-//! Skips the first seconds of the dataset as specified by the user
-static void
+//! Skips the first seconds of the dataset as specified by the user, returns where playback starts
+static timepoint_ns
 euroc_player_user_skip(euroc_player *ep)
 {
 	float skip_first_s = 0;
@@ -700,6 +701,8 @@ euroc_player_user_skip(euroc_player *ep)
 		cam.skipUntil(skipped_ts);
 	}
 	ep->gt.skipUntil(skipped_ts);
+
+	return skipped_ts;
 }
 
 /*!
@@ -940,13 +943,20 @@ euroc_player_stream(void *ptr)
 	EUROC_INFO(ep, "Starting euroc playback");
 
 	euroc_player_preload(ep);
-	euroc_player_user_skip(ep);
+	const timepoint_ns start_ns = euroc_player_user_skip(ep);
+
+	// Where to stop if only part of the dataset should be played.
+	timepoint_ns end_ns = INT64_MAX;
+	if (ep->playback.play_for > 0) {
+		end_ns = start_ns + (time_duration_ns)(ep->playback.play_for * U_TIME_1S_IN_NS);
+		EUROC_INFO(ep, "Playing %.1fs of the dataset", ep->playback.play_for);
+	}
 
 	// Push all IMU samples now if requested
 	if (ep->playback.send_all_imus_first) {
 		for (uint32_t i = 0; i < ep->imus.size(); i++) {
 			auto &imu = ep->imus[i];
-			while (auto src_sample = imu.getNext(INT64_MAX)) {
+			while (auto src_sample = imu.getNext(end_ns)) {
 				xrt_imu_sample sample = *src_sample.value();
 				sample.timestamp_ns = condition_sample_ts(ep, sample.timestamp_ns);
 				xrt_sink_push_imu(ep->in_sinks.imus[i], &sample);
@@ -969,7 +979,8 @@ euroc_player_stream(void *ptr)
 			continue;
 		}
 
-		if (euroc_player_get_next_sample_ts(ep) == INT64_MAX) {
+		const timepoint_ns next_ns = euroc_player_get_next_sample_ts(ep);
+		if (next_ns == INT64_MAX || next_ns > end_ns) {
 			break;
 		}
 
@@ -988,6 +999,7 @@ euroc_player_stream(void *ptr)
 		} else {
 			target_ns = euroc_player_get_next_sample_ts(ep);
 		}
+		target_ns = MIN(target_ns, end_ns);
 
 		while (true) {
 			// Get the next sample's timestamp
@@ -1273,6 +1285,7 @@ euroc_player_setup_gui(euroc_player *ep)
 	u_var_add_bool(ep, &ep->playback.gt, "Groundtruth (if available)");
 	u_var_add_bool(ep, &ep->playback.skip_perc, "Skip percentage, otherwise skips seconds");
 	u_var_add_f32(ep, &ep->playback.skip_first, "How much to skip");
+	u_var_add_f32(ep, &ep->playback.play_for, "Seconds to play after skipping, 0 for all");
 	u_var_add_f32(ep, &ep->playback.scale, "Scale");
 	u_var_add_bool(ep, &ep->playback.max_speed, "Max speed");
 	u_var_add_f64(ep, &ep->playback.speed, "Speed");
@@ -1312,6 +1325,7 @@ euroc_player_fill_default_config_for(euroc_player_config *config, const char *da
 	playback.gt = gt == nullptr ? dataset.has_gt : debug_string_to_bool(gt);
 	playback.skip_perc = string(skip_option).back() == '%';
 	playback.skip_first = stof(skip_option);
+	playback.play_for = debug_get_float_option_play_for();
 	playback.scale = debug_get_float_option_scale();
 	playback.max_speed = debug_get_bool_option_max_speed();
 	playback.speed = debug_get_float_option_speed();
