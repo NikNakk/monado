@@ -130,6 +130,15 @@ check_pose_prior(struct pose_metrics *score,
 
 	math_quat_unrotate(&pose->orientation, &pose_prior->orientation, &orient_diff);
 	math_quat_normalize(&orient_diff);
+
+	// q and -q are the same rotation, take the short way round or a flipped sign reads as ~360°.
+	if (orient_diff.w < 0) {
+		orient_diff.x = -orient_diff.x;
+		orient_diff.y = -orient_diff.y;
+		orient_diff.z = -orient_diff.z;
+		orient_diff.w = -orient_diff.w;
+	}
+
 	math_quat_ln_so3(&orient_diff, &score->orient_error);
 
 	// Check each component of position and rotation are within the passed error bound and
