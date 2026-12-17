@@ -148,7 +148,7 @@ vec2 transform_uv_subimage(vec2 uv, uint iz)
 	return values.xy;
 }
 
-vec2 transform_uv_timewarp(vec2 uv, uint iz)
+vec2 transform_uv_timewarp(vec2 uv, uint iz, float scanout_fraction)
 {
 	vec4 values = vec4(uv, -1, 1);
 
@@ -157,8 +157,8 @@ vec2 transform_uv_timewarp(vec2 uv, uint iz)
 	values.y = -values.y; // Flip to OpenXR coordinate system.
 
 	// Timewarp including scanline timewarp for rolling refresh panels.
-	values = ubo.transform_timewarp_scanout_begin[iz] * values * (1 - uv.y) +
-	         ubo.transform_timewarp_scanout_end[iz] * values * uv.y;
+	values = ubo.transform_timewarp_scanout_begin[iz] * values * (1 - scanout_fraction) +
+	         ubo.transform_timewarp_scanout_end[iz] * values * scanout_fraction;
 	values.xy = values.xy * (1.0 / max(values.w, 0.00001));
 
 	// From [-1, 1] to [0, 1]
@@ -185,7 +185,7 @@ float projection_depth_to_view_z_distance(float window_depth, vec4 depth_info)
 	return inverse_distance > 1e-8 ? 1.0 / inverse_distance : 0.0;
 }
 
-vec2 depth_correct_projection_uv(vec2 output_uv,
+vec2 depth_correct_projection_uv(float scanout_fraction,
                                  vec2 rotational_source_uv,
                                  uint iz)
 {
@@ -208,7 +208,7 @@ vec2 depth_correct_projection_uv(vec2 output_uv,
 	// new camera origin expressed in source-view coordinates.
 	vec3 source_origin =
 	    mix(ubo.new_origin_in_source_view_scanout_begin[iz].xyz,
-	        ubo.new_origin_in_source_view_scanout_end[iz].xyz, output_uv.y);
+	        ubo.new_origin_in_source_view_scanout_end[iz].xyz, scanout_fraction);
 
 	vec2 tangent_extent = ubo.source_uv_to_tanangle[iz].zw;
 	if (abs(tangent_extent.x) < 1e-6 || abs(tangent_extent.y) < 1e-6) {
@@ -231,15 +231,6 @@ vec2 depth_correct_projection_uv(vec2 output_uv,
 	    (-source_origin.y + ray_scale * source_tan.y) / source_z_distance);
 
 	return (corrected_tan - ubo.source_uv_to_tanangle[iz].xy) / tangent_extent;
-}
-
-vec2 transform_uv(vec2 uv, uint iz)
-{
-	if (k_do_timewarp) {
-		uv = transform_uv_timewarp(uv, iz);
-	}
-
-	return transform_uv_subimage(uv, iz);
 }
 
 void main()
@@ -289,13 +280,14 @@ void main()
 	// Source view UVs before the sub image transform, for the quad-view inset.
 	vec2 r_view_uv = r_uv, g_view_uv = g_uv, b_view_uv = b_uv;
 	if (k_do_timewarp) {
-		vec2 r_projection_uv = transform_uv_timewarp(r_uv, iz);
-		vec2 g_projection_uv = transform_uv_timewarp(g_uv, iz);
-		vec2 b_projection_uv = transform_uv_timewarp(b_uv, iz);
+		// All channels and depth share the target row centre, before lens distortion.
+		vec2 r_projection_uv = transform_uv_timewarp(r_uv, iz, subimage_uv.y);
+		vec2 g_projection_uv = transform_uv_timewarp(g_uv, iz, subimage_uv.y);
+		vec2 b_projection_uv = transform_uv_timewarp(b_uv, iz, subimage_uv.y);
 
 		if (ubo.has_depth[iz].x != 0) {
 			vec2 corrected_g =
-			    depth_correct_projection_uv(g_uv, g_projection_uv, iz);
+			    depth_correct_projection_uv(subimage_uv.y, g_projection_uv, iz);
 			vec2 positional_delta = corrected_g - g_projection_uv;
 			r_projection_uv += positional_delta;
 			g_projection_uv = corrected_g;
