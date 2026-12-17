@@ -47,12 +47,8 @@ clamp_long(long value, long minimum, long maximum)
 
 static void
 camera_destroy_system(struct xrt_instance **xi,
-                      struct xrt_system **xsys,
-                      struct xrt_system_devices **xsysd,
-                      struct xrt_space_overseer **xso)
+                      struct xrt_system **xsys)
 {
-	xrt_space_overseer_destroy(xso);
-	xrt_system_devices_destroy(xsysd);
 	xrt_system_destroy(xsys);
 	xrt_instance_destroy(xi);
 }
@@ -226,7 +222,7 @@ cli_cmd_psvr2_camera(int argc, const char **argv)
 	xret = xrt_instance_create_system(xi, &xsys, &xsysd, &xso, NULL);
 	if (xret != XRT_SUCCESS) {
 		fprintf(stderr, "Failed to create system devices: %d\n", xret);
-		camera_destroy_system(&xi, &xsys, &xsysd, &xso);
+		camera_destroy_system(&xi, &xsys);
 		return EXIT_FAILURE;
 	}
 
@@ -234,14 +230,14 @@ cli_cmd_psvr2_camera(int argc, const char **argv)
 	struct psvr2_camera_diagnostics diag = {0};
 	if (head == NULL || !psvr2_get_camera_diagnostics(head, &diag)) {
 		fprintf(stderr, "No PS VR2 HMD was discovered.\n");
-		camera_destroy_system(&xi, &xsys, &xsysd, &xso);
+		camera_destroy_system(&xi, &xsys);
 		return EXIT_FAILURE;
 	}
 	if (!diag.enabled) {
 		fprintf(stderr,
 		        "PS VR2 camera streaming is disabled. Set PSVR2_CAMERA_STREAMS=1 and optionally "
 		        "PSVR2_CAMERA_MODE=<1-16>.\n");
-		camera_destroy_system(&xi, &xsys, &xsysd, &xso);
+		camera_destroy_system(&xi, &xsys);
 		return EXIT_FAILURE;
 	}
 
@@ -277,7 +273,7 @@ cli_cmd_psvr2_camera(int argc, const char **argv)
 				fprintf(stderr, "Failed to create blob detector pipeline for camera %zu.\n", i);
 				xrt_frame_context_destroy_nodes(&blob_xfctx);
 				camera_blob_files_close(blob_sinks);
-				camera_destroy_system(&xi, &xsys, &xsysd, &xso);
+				camera_destroy_system(&xi, &xsys);
 				return EXIT_FAILURE;
 			}
 			u_sink_split_create(&blob_xfctx, frame_sinks[i], blob_frame_sink, &frame_sinks[i]);
@@ -287,7 +283,7 @@ cli_cmd_psvr2_camera(int argc, const char **argv)
 		fprintf(stderr, "Failed to attach PS VR2 camera snapshot sinks.\n");
 		xrt_frame_context_destroy_nodes(&blob_xfctx);
 		camera_blob_files_close(blob_sinks);
-		camera_destroy_system(&xi, &xsys, &xsysd, &xso);
+		camera_destroy_system(&xi, &xsys);
 		return EXIT_FAILURE;
 	}
 
@@ -353,7 +349,7 @@ cli_cmd_psvr2_camera(int argc, const char **argv)
 		}
 	}
 	camera_blob_files_close(blob_sinks);
-	camera_destroy_system(&xi, &xsys, &xsysd, &xso);
+	camera_destroy_system(&xi, &xsys);
 	for (size_t i = 0; i < 4; i++) {
 		free(snapshot_sinks[i].data);
 	}

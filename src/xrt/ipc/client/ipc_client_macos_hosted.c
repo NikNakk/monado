@@ -85,6 +85,7 @@ static const struct u_macos_hosted_client_ops hosted_ops = {
 
 xrt_result_t
 ipc_client_macos_hosted_create_system_compositor(struct ipc_connection *ipc_c,
+                                                 struct xrt_system_context *xsctx,
                                                  struct xrt_device *head,
                                                  struct xrt_system_compositor **out_xsysc,
                                                  struct ipc_client_macos_hosted **out_hosted)
@@ -112,7 +113,7 @@ ipc_client_macos_hosted_create_system_compositor(struct ipc_connection *ipc_c,
 	ipc_client_hmd_prepare_for_local_compositor(head);
 
 	struct xrt_system_compositor *xsysc = NULL;
-	xrt_result_t xret = comp_main_create_system_compositor(head, hosted->factory, NULL, &xsysc);
+	xrt_result_t xret = comp_main_create_system_compositor(xsctx, head, hosted->factory, NULL, &xsysc);
 	if (xret != XRT_SUCCESS || xsysc == NULL) {
 		U_LOG_W("In-process compositor unavailable (%d), using the service's compositor", (int)xret);
 		ipc_client_macos_hosted_fini(hosted);

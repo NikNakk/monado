@@ -31,12 +31,8 @@ find_input(struct xrt_device *xdev, enum xrt_input_name name)
 
 static void
 destroy_system(struct xrt_instance **xi,
-               struct xrt_system **xsys,
-               struct xrt_system_devices **xsysd,
-               struct xrt_space_overseer **xso)
+               struct xrt_system **xsys)
 {
-	xrt_space_overseer_destroy(xso);
-	xrt_system_devices_destroy(xsysd);
 	xrt_system_destroy(xsys);
 	xrt_instance_destroy(xi);
 }
@@ -149,7 +145,7 @@ cli_cmd_pssense_test(int argc, const char **argv)
 	xrt_result_t xret = xrt_instance_create(NULL, &xi);
 	if (xret != XRT_SUCCESS || (xret = xrt_instance_create_system(xi, &xsys, &xsysd, &xso, NULL)) != XRT_SUCCESS) {
 		fprintf(stderr, "Failed to create Monado system: %d\n", xret);
-		destroy_system(&xi, &xsys, &xsysd, &xso);
+		destroy_system(&xi, &xsys);
 		return EXIT_FAILURE;
 	}
 
@@ -167,7 +163,7 @@ cli_cmd_pssense_test(int argc, const char **argv)
 	}
 	if (controllers[0] == NULL || controllers[1] == NULL) {
 		fprintf(stderr, "Both left and right PS Sense controllers are required.\n");
-		destroy_system(&xi, &xsys, &xsysd, &xso);
+		destroy_system(&xi, &xsys);
 		return EXIT_FAILURE;
 	}
 
@@ -203,7 +199,7 @@ cli_cmd_pssense_test(int argc, const char **argv)
 		        results[i].saw_trigger && results[i].saw_squeeze && results[i].saw_button &&
 		        results[i].saw_battery;
 	}
-	destroy_system(&xi, &xsys, &xsysd, &xso);
+	destroy_system(&xi, &xsys);
 	printf("%s: live Sense input and 3DoF probe.\n", pass ? "PASS" : "FAIL");
 	return pass ? EXIT_SUCCESS : EXIT_FAILURE;
 }

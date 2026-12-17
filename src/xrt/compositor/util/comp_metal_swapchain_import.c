@@ -348,17 +348,6 @@ comp_metal_swapchain_import_allocate_or_default(struct vk_bundle *vk,
 		}
 	}
 
-	/*
-	 * This allocator override is injected into comp_swapchain.c only, and the
-	 * output collection passed there is &sc->vkic. The direct import request is
-	 * authoritative for its image count: post-create setup already keys all
-	 * per-image views, synchronization objects, and FIFO entries from
-	 * vkic.image_count, so publish the same count through xrt_swapchain before
-	 * the completed swapchain can escape to the IPC server.
-	 */
-	struct comp_swapchain *sc = (struct comp_swapchain *)((char *)out_vkic - offsetof(struct comp_swapchain, vkic));
-	sc->base.base.image_count = direct_image_count;
-
 	const char *source_name = "metal-texture";
 	switch (g_request.source) {
 	case METAL_SWAPCHAIN_IMPORT_IOSURFACE_IDS: source_name = "iosurface-id"; break;
@@ -372,23 +361,8 @@ comp_metal_swapchain_import_allocate_or_default(struct vk_bundle *vk,
 	return VK_SUCCESS;
 }
 
-VkResult
-comp_metal_swapchain_import_get_handles_or_default(struct vk_bundle *vk,
-                                                   struct vk_image_collection *vkic,
-                                                   uint32_t max_handles,
-                                                   xrt_graphics_buffer_handle_t *out_handles)
+bool
+comp_metal_swapchain_import_is_direct(const struct vk_image_collection *vkic)
 {
-	if (!g_request.active || !g_request.consumed || g_request.direct_vkic != vkic) {
-		return vk_ic_get_handles(vk, vkic, max_handles, out_handles);
-	}
-
-	if (max_handles < vkic->image_count) {
-		return VK_ERROR_TOO_MANY_OBJECTS;
-	}
-
-	/* Direct Metal textures have no IOSurface/native-buffer handoff in-process. */
-	for (uint32_t i = 0; i < vkic->image_count; i++) {
-		out_handles[i] = XRT_GRAPHICS_BUFFER_HANDLE_INVALID;
-	}
-	return VK_SUCCESS;
+	return g_request.active && g_request.consumed && g_request.direct_vkic == vkic;
 }

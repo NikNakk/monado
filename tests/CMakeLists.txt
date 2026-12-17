@@ -22,6 +22,7 @@ set(tests
     tests_glue_device
     tests_glue_frameserver
     tests_glue_imu_sink
+    tests_glue_system_context
     tests_glue_traits
     tests_history_buf
     tests_id_ringbuffer
@@ -37,7 +38,9 @@ set(tests
     tests_rational
     tests_relation_chain
     tests_relation_history
+    tests_sink_bridge
     tests_space_overseer
+    tests_system_context
     tests_tracking_origin
     tests_tracking_origin_id
     tests_vec3_angle
@@ -163,6 +166,7 @@ target_link_libraries(tests_glue_blob_sink PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_foveation_angular PRIVATE aux_foveation)
 target_link_libraries(tests_glue_frameserver PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_glue_imu_sink PRIVATE xrt-interfaces aux_glue)
+target_link_libraries(tests_glue_system_context PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_glue_traits PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_dead_reckoning PRIVATE aux_tracking aux_math)
 target_link_libraries(tests_history_buf PRIVATE aux_math)
@@ -174,6 +178,8 @@ target_link_libraries(tests_relation_chain PRIVATE aux_math)
 target_link_libraries(tests_space_overseer PRIVATE xrt-interfaces base aux_math aux_os)
 target_link_libraries(tests_floor_calibration PRIVATE xrt-interfaces base aux_math aux_os)
 target_link_libraries(tests_relation_history PRIVATE aux_math)
+target_link_libraries(tests_sink_bridge PRIVATE base_sinks)
+target_link_libraries(tests_system_context PRIVATE xrt-interfaces base aux_glue)
 target_link_libraries(tests_tracking_origin PRIVATE xrt-interfaces)
 target_link_libraries(tests_tracking_origin_id PRIVATE xrt-interfaces)
 target_link_libraries(tests_pose PRIVATE aux_math)

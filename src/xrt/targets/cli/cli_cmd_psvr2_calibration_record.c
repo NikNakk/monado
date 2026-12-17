@@ -99,12 +99,8 @@ struct calibration_recorder
 
 static void
 calibration_destroy_system(struct xrt_instance **xi,
-                           struct xrt_system **xsys,
-                           struct xrt_system_devices **xsysd,
-                           struct xrt_space_overseer **xso)
+                           struct xrt_system **xsys)
 {
-	xrt_space_overseer_destroy(xso);
-	xrt_system_devices_destroy(xsysd);
 	xrt_system_destroy(xsys);
 	xrt_instance_destroy(xi);
 }
@@ -536,7 +532,7 @@ cli_cmd_psvr2_calibration_record(int argc, const char **argv)
 	xret = xrt_instance_create_system(xi, &xsys, &xsysd, &xso, NULL);
 	if (xret != XRT_SUCCESS) {
 		fprintf(stderr, "Failed to create system devices: %d\n", xret);
-		calibration_destroy_system(&xi, &xsys, &xsysd, &xso);
+		calibration_destroy_system(&xi, &xsys);
 		return EXIT_FAILURE;
 	}
 
@@ -544,19 +540,19 @@ cli_cmd_psvr2_calibration_record(int argc, const char **argv)
 	struct psvr2_camera_diagnostics diag = {0};
 	if (head == NULL || !psvr2_get_camera_diagnostics(head, &diag)) {
 		fprintf(stderr, "No PS VR2 HMD was discovered.\n");
-		calibration_destroy_system(&xi, &xsys, &xsysd, &xso);
+		calibration_destroy_system(&xi, &xsys);
 		return EXIT_FAILURE;
 	}
 	if (!diag.enabled || diag.configured_mode != 4) {
 		fprintf(stderr,
 		        "Calibration recording requires mode 4. Set PSVR2_CAMERA_STREAMS=1 PSVR2_CAMERA_MODE=4.\n");
-		calibration_destroy_system(&xi, &xsys, &xsysd, &xso);
+		calibration_destroy_system(&xi, &xsys);
 		return EXIT_FAILURE;
 	}
 
 	struct calibration_recorder recorder;
 	if (!calibration_recorder_init(&recorder, head, argv[2], (uint32_t)stride)) {
-		calibration_destroy_system(&xi, &xsys, &xsysd, &xso);
+		calibration_destroy_system(&xi, &xsys);
 		return EXIT_FAILURE;
 	}
 
@@ -571,7 +567,7 @@ cli_cmd_psvr2_calibration_record(int argc, const char **argv)
 	if (!psvr2_set_camera_frame_sinks(head, frame_sinks)) {
 		fprintf(stderr, "Failed to attach PS VR2 calibration frame sinks.\n");
 		calibration_recorder_finish(&recorder);
-		calibration_destroy_system(&xi, &xsys, &xsysd, &xso);
+		calibration_destroy_system(&xi, &xsys);
 		return EXIT_FAILURE;
 	}
 
@@ -610,7 +606,7 @@ cli_cmd_psvr2_calibration_record(int argc, const char **argv)
 	        recorder.dropped_incomplete_sets, recorder.dropped_writer_sets, recorder.pose_failures);
 	fprintf(stderr, "Dataset: %s/dataset.json\nManifest: %s/manifest.csv\n", argv[2], argv[2]);
 
-	calibration_destroy_system(&xi, &xsys, &xsysd, &xso);
+	calibration_destroy_system(&xi, &xsys);
 	return recorder.written_sets > 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 

@@ -7,6 +7,12 @@ SPDX-License-Identifier: BSL-1.0
 
 # macOS Port Tracker
 
+**17 December 2026 — [upstream integration candidate](macos-port.md).**
+`integration/upstream-20261217` includes upstream `f00d9558b`, macOS
+allocation collections and system-context teardown. The standalone compute
+fix is on `fix/compute-scanout-row` at `b2b222522`. Keep the new service
+and its clients together. The installed stack is unchanged.
+
 **3 December 2026: the foveation image-map work is merged** from
 `integration/foveation-image-maps`. It brings angular profiles through
 threshold-foveation, rate maps and profiles published on Metal swapchain

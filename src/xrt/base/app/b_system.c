@@ -136,7 +136,11 @@ b_system_init(struct b_system *bsys, void (*destroy_fn)(struct xrt_system *))
 	bsys->sessions.pairs = U_TYPED_ARRAY_CALLOC(struct b_system_session_pair, bsys->sessions.capacity);
 	if (bsys->sessions.pairs == NULL) {
 		U_LOG_E("Failed to allocate session array");
-		return false;
+		goto err;
+	}
+
+	if (!b_system_context_init(&bsys->ctx)) {
+		goto err_pairs;
 	}
 
 	// b_system fields.
@@ -144,11 +148,23 @@ b_system_init(struct b_system *bsys, void (*destroy_fn)(struct xrt_system *))
 	assert(ret == 0);
 
 	return true;
+
+err_pairs:
+	free(bsys->sessions.pairs);
+	bsys->sessions.pairs = NULL;
+
+err:
+	bsys->sessions.capacity = 0;
+
+	return false;
 }
 
 void
 b_system_fini(struct b_system *bsys)
 {
+	// Tear down registered nodes first while b_system is still intact.
+	b_system_context_fini(&bsys->ctx);
+
 	// Just in case, should never happen.
 	if (bsys->sessions.count > 0) {
 		U_LOG_E("Number of sessions not zero, things will crash!");
@@ -264,7 +280,9 @@ b_system_set_system_compositor(struct b_system *bsys, struct xrt_system_composit
 void
 b_system_fill_properties(struct b_system *bsys, const char *name)
 {
-	bsys->base.properties.vendor_id = 42;
+	// Monado Project vendor ID assigned by Khronos
+	bsys->base.properties.vendor_id = 0x10001;
+
 	// The magical 247 number, is to silence warnings.
 	snprintf(bsys->base.properties.name, XRT_MAX_SYSTEM_NAME_SIZE, "Monado: %.*s", 247, name);
 	bsys->base.properties.form_factor = XRT_FORM_FACTOR_HMD;

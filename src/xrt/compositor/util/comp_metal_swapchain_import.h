@@ -26,11 +26,8 @@ comp_metal_swapchain_import_allocate_or_default(struct vk_bundle *vk,
                                                 uint32_t image_count,
                                                 struct vk_image_collection *out_vkic);
 
-VkResult
-comp_metal_swapchain_import_get_handles_or_default(struct vk_bundle *vk,
-                                                   struct vk_image_collection *vkic,
-                                                   uint32_t max_handles,
-                                                   xrt_graphics_buffer_handle_t *out_handles);
+bool
+comp_metal_swapchain_import_is_direct(const struct vk_image_collection *vkic);
 
 #ifdef __cplusplus
 }

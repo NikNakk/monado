@@ -421,9 +421,9 @@ compositor_predict_frame(struct xrt_compositor *xc,
 	comp_target_allocate_frame(c->target, &frame_id);
 
 	if (c->xdev != NULL && c->xdev->supported.compositor_info) {
+		struct xrt_device_compositor_mode xdev_mode = {.frame_interval_ns = c->frame_interval_ns};
 		struct xrt_device_compositor_info xdev_comp_info = {0};
-		const struct xrt_device_compositor_mode mode = {.frame_interval_ns = c->frame_interval_ns};
-		xrt_result_t xret = xrt_device_get_compositor_info(c->xdev, &mode, &xdev_comp_info);
+		xrt_result_t xret = xrt_device_get_compositor_info(c->xdev, &xdev_mode, &xdev_comp_info);
 		if (xret == XRT_SUCCESS && xdev_comp_info.has_first_pixel_out_to_photons &&
 		    xdev_comp_info.first_pixel_out_to_photons_ns) {
 			comp_target_update_present_offset(c->target, frame_id,
@@ -1511,7 +1511,8 @@ compositor_get_view_config(struct xrt_compositor_native *xcn,
 }
 
 xrt_result_t
-comp_main_create_system_compositor(struct xrt_device *xdev,
+comp_main_create_system_compositor(struct xrt_system_context *xsctx,
+                                   struct xrt_device *xdev,
                                    const struct comp_target_factory *ctf,
                                    struct u_pacing_app_factory *upaf,
                                    struct xrt_system_compositor **out_xsysc)
@@ -1754,8 +1755,14 @@ comp_main_create_system_compositor(struct xrt_device *xdev,
 	if (c->target != NULL && c->target->poll_system_view != NULL) {
 		c->base.base.poll_system_view = compositor_poll_system_view;
 	}
-	xret = comp_multi_create_system_compositor(&c->base.base, upaf, compositor_get_view_config, sys_info,
-	                                           !c->deferred_surface, out_xsysc);
+	xret = comp_multi_create_system_compositor( //
+	    xsctx,                                  //
+	    &c->base.base,                          //
+	    upaf,                                   //
+	    compositor_get_view_config,             //
+	    sys_info,                               //
+	    !c->deferred_surface,                   //
+	    out_xsysc);                             //
 	if (xret == XRT_SUCCESS) {
 		return xret;
 	}

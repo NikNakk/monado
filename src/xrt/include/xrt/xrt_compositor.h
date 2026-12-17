@@ -1,5 +1,5 @@
 // Copyright 2019-2024, Collabora, Ltd.
-// Copyright 2025, NVIDIA CORPORATION.
+// Copyright 2025-2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -44,6 +44,7 @@ extern "C" {
  *
  */
 
+struct xrt_allocation_collection;
 struct xrt_device;
 struct xrt_image_native;
 struct xrt_compositor;
@@ -2440,8 +2441,14 @@ struct xrt_image_native
 
 /*!
  * @interface xrt_swapchain_native
- * Base class for a swapchain that exposes a native buffer handle to be imported
- * into a client API.
+ * Native compositor swapchain: extends @ref xrt_swapchain with a process-local
+ * id and (usually) an @ref xrt_allocation_collection that owns the GPU images.
+ *
+ * Per-image native handles are not stored on this struct; clients obtain them
+ * from the @ref xrt_allocation_collection see the struct for more details.
+ * Often @ref XRT_ALLOCATION_TYPE_NATIVE_IMAGE is used to import the images
+ * into other APIS, or directly use the @ref XRT_ALLOCATION_TYPE_VULKAN_IMAGE
+ * type.
  *
  * @ingroup xrt_iface comp
  * @extends xrt_swapchain
@@ -2457,7 +2464,17 @@ struct xrt_swapchain_native
 	 */
 	xrt_limited_unique_id_t limited_unique_id;
 
-	struct xrt_image_native images[XRT_MAX_SWAPCHAIN_IMAGES];
+	/*!
+	 * Allocation collection for this swapchain's images.
+	 *
+	 * Implementations MUST set this to a non-NULL collection for swapchains
+	 * created with the @ref xrt_compositor::create_swapchain function.
+	 *
+	 * This field MUST only be NULL for imported swapchains where the
+	 * compositor implementation MAY not attach a client-side allocation
+	 * collection.
+	 */
+	struct xrt_allocation_collection *xac;
 };
 
 /*!
@@ -2745,6 +2762,9 @@ struct xrt_multi_compositor_control
  *   creates normal, native compositors, that do not wrap or feed into any other compositor.
  *
  * This is a long lived object: it has the same life time as an XrSystemID.
+ * Owned by @ref xrt_system and torn down through @ref xrt_system_context when
+ * @ref xrt_system_destroy is called. All child compositors must be destroyed
+ * before tearing down the @ref xrt_system.
  */
 struct xrt_system_compositor
 {
@@ -2782,13 +2802,6 @@ struct xrt_system_compositor
 	xrt_result_t (*get_view_config)(struct xrt_system_compositor *xsc,
 	                                enum xrt_view_type view_type,
 	                                struct xrt_view_config *out_view_config);
-
-	/*!
-	 * Teardown the system compositor.
-	 *
-	 * The state tracker must make sure that no compositors are alive.
-	 */
-	void (*destroy)(struct xrt_system_compositor *xsc);
 };
 
 /*!
@@ -2968,26 +2981,6 @@ xrt_syscomp_get_view_config(struct xrt_system_compositor *xsc,
                             struct xrt_view_config *out_view_config)
 {
 	return xsc->get_view_config(xsc, view_type, out_view_config);
-}
-
-/*!
- * @copydoc xrt_system_compositor::destroy
- *
- * Helper for calling through the function pointer: does a null check and sets
- * xcn_ptr to null if freed.
- *
- * @public @memberof xrt_system_compositor
- */
-XRT_NONNULL_ALL static inline void
-xrt_syscomp_destroy(struct xrt_system_compositor **xsc_ptr)
-{
-	struct xrt_system_compositor *xsc = *xsc_ptr;
-	if (xsc == NULL) {
-		return;
-	}
-
-	xsc->destroy(xsc);
-	*xsc_ptr = NULL;
 }
 
 

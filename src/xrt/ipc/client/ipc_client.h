@@ -22,6 +22,7 @@
 #include "shared/ipc_message_channel.h"
 
 #include "ipc_client_tracking_origin.h"
+#include "ipc_client_allocation_collection.h"
 
 #include <stdio.h>
 
@@ -56,6 +57,7 @@ extern "C" {
  */
 
 struct xrt_compositor_native;
+struct xrt_system_context;
 struct ipc_client_system_devices;
 
 
@@ -106,13 +108,15 @@ struct ipc_connection
  * finishing creation of a compositor IPC proxy.
  *
  * @param ipc_c IPC connection
+ * @param xsctx System context that owns the created system compositor.
  * @param xina Optional native image allocator for client-side allocation. Takes
- * ownership if one is supplied.
+ * ownership on @ref XRT_SUCCESS if one is supplied.
  * @param xdev Taken in but not used currently @todo remove this param?
  * @param[out] out_xcs Pointer to receive the created xrt_system_compositor.
  */
 xrt_result_t
 ipc_client_create_system_compositor(struct ipc_connection *ipc_c,
+                                    struct xrt_system_context *xsctx,
                                     struct xrt_image_native_allocator *xina,
                                     struct xrt_device *xdev,
                                     struct xrt_system_compositor **out_xcs);
@@ -151,22 +155,18 @@ ipc_client_device_create(struct ipc_connection *ipc_c,
                          uint32_t device_id);
 
 struct xrt_system *
-ipc_client_system_create(struct ipc_connection *ipc_c, struct xrt_system_compositor *xsysc);
+ipc_client_system_create(struct ipc_connection *ipc_c, struct xrt_system_context **out_xsctx);
+
+void
+ipc_client_system_set_system_compositor(struct xrt_system *xsys, struct xrt_system_compositor *xsysc);
 
 struct u_macos_hosted_client;
 
-/*!
- * Like @ref ipc_client_system_create, but @p xsysc is a compositor running in
- * this process: sessions are headless on the service side, and the native
- * compositor is created locally, its events merged into the session's.
- */
-struct xrt_system *
-ipc_client_system_create_with_local_compositor(struct ipc_connection *ipc_c,
-                                               struct xrt_system_compositor *xsysc,
-                                               struct u_macos_hosted_client *client);
+void
+ipc_client_system_set_hosted_client(struct xrt_system *xsys, struct u_macos_hosted_client *client);
 
 struct xrt_space_overseer *
-ipc_client_space_overseer_create(struct ipc_connection *ipc_c);
+ipc_client_space_overseer_create(struct ipc_connection *ipc_c, struct xrt_system_context *xsctx);
 
 /*!
  * macOS helper: import externally-owned IOSurface-backed images
@@ -206,7 +206,9 @@ void
 ipc_client_space_create(struct ipc_connection *ipc_c, uint32_t id, struct xrt_space **out_space);
 
 xrt_result_t
-ipc_client_system_devices_create(struct ipc_connection *ipc_c, struct ipc_client_system_devices **out_icsd);
+ipc_client_system_devices_create(struct ipc_connection *ipc_c,
+                                 struct xrt_system_context *xsctx,
+                                 struct ipc_client_system_devices **out_icsd);
 
 struct xrt_session *
 ipc_client_session_create(struct ipc_connection *ipc_c);

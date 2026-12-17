@@ -7,6 +7,7 @@
 
 #include "catch_amalgamated.hpp"
 #include "b_io_cache.h"
+#include "xrt/xrt_tracking.h"
 #include "xrt/xrt_system.h"
 #include "xrt/xrt_space.h"
 #include <oxr/actions/oxr_io_cache.h>
@@ -31,6 +32,7 @@ struct GenericFixture
 	struct oxr_binding_registry *registry = nullptr;
 	struct oxr_session_action_context context = {};
 	struct xrt_system_devices system = {};
+	xrt_tracking_origin origin = {};
 	struct xrt_space_overseer overseer = {};
 
 	void
@@ -39,6 +41,7 @@ struct GenericFixture
 		oxr_io_cache_fini(&context.io_cache);
 		system.static_xdev_count = 1;
 		system.static_xdevs[0] = dev;
+		dev->tracking_origin = &origin;
 		system.static_roles.head = dev;
 		system.static_roles.eyes = dev;
 		system.get_roles = [](struct xrt_system_devices *, struct xrt_system_roles *roles) {

@@ -11,6 +11,8 @@
 
 #pragma once
 
+struct xrt_system_context;
+
 #include "xrt/xrt_compositor.h"
 #include "xrt/xrt_device.h"
 
@@ -33,6 +35,7 @@ struct u_macos_hosted_client;
  */
 xrt_result_t
 ipc_client_macos_hosted_create_system_compositor(struct ipc_connection *ipc_c,
+                                                 struct xrt_system_context *xsctx,
                                                  struct xrt_device *head,
                                                  struct xrt_system_compositor **out_xsysc,
                                                  struct ipc_client_macos_hosted **out_hosted);
