@@ -1,4 +1,5 @@
 // Copyright 2019-2020, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -9,8 +10,10 @@
 
 #include "util/u_misc.h"
 #include "util/u_hashset.h"
+#include "util/u_free_deleter.hpp"
 
 #include <cstring>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -82,7 +85,6 @@ extern "C" int
 u_hashset_create_and_insert_str(struct u_hashset *hs, const char *str, size_t length, struct u_hashset_item **out_item)
 {
 	struct u_hashset_item *unused = NULL;
-	struct u_hashset_item *item = NULL;
 	size_t size = 0;
 	int ret;
 
@@ -96,8 +98,9 @@ u_hashset_create_and_insert_str(struct u_hashset *hs, const char *str, size_t le
 	size += 1;                             // Null terminate it.
 
 	// Now allocate and setup the path.
-	item = U_CALLOC_WITH_CAST(struct u_hashset_item, size);
-	if (item == NULL) {
+	std::unique_ptr<struct u_hashset_item, xrt::auxiliary::util::FreeDeleter> item(
+	    U_CALLOC_WITH_CAST(struct u_hashset_item, size));
+	if (!item) {
 		return -1;
 	}
 
@@ -110,9 +113,9 @@ u_hashset_create_and_insert_str(struct u_hashset *hs, const char *str, size_t le
 	store[length] = '\0';
 
 	std::string key = std::string(item->c_str(), item->length);
-	hs->map[key] = item;
+	hs->map[key] = item.get();
 
-	*out_item = item;
+	*out_item = item.release();
 
 	return 0;
 }
