@@ -11,11 +11,12 @@
 #include "util/u_misc.h"
 #include "util/u_hashset.h"
 #include "util/u_free_deleter.hpp"
+#include "util/u_string_view_hash.hpp"
 
 #include <cstring>
 #include <memory>
 #include <string>
-#include <unordered_map>
+#include <string_view>
 #include <vector>
 
 
@@ -27,7 +28,7 @@
 
 struct u_hashset
 {
-	std::unordered_map<std::string, struct u_hashset_item *> map = {};
+	xrt::auxiliary::util::StringMap<struct u_hashset_item *> map = {};
 };
 
 
@@ -56,8 +57,7 @@ u_hashset_destroy(struct u_hashset **hs)
 extern "C" int
 u_hashset_find_str(struct u_hashset *hs, const char *str, size_t length, struct u_hashset_item **out_item)
 {
-	std::string key = std::string(str, length);
-	auto search = hs->map.find(key);
+	auto search = hs->map.find(std::string_view(str, length));
 
 	if (search != hs->map.end()) {
 		*out_item = search->second;
@@ -130,16 +130,16 @@ u_hashset_create_and_insert_str_c(struct u_hashset *hs, const char *c_str, struc
 extern "C" int
 u_hashset_erase_item(struct u_hashset *hs, struct u_hashset_item *item)
 {
-	std::string key = std::string(item->c_str(), item->length);
-	hs->map.erase(key);
-	return 0;
+	return u_hashset_erase_str(hs, item->c_str(), item->length);
 }
 
 extern "C" int
 u_hashset_erase_str(struct u_hashset *hs, const char *str, size_t length)
 {
-	std::string key = std::string(str, length);
-	hs->map.erase(key);
+	auto it = hs->map.find(std::string_view(str, length));
+	if (it != hs->map.end()) {
+		hs->map.erase(it);
+	}
 	return 0;
 }
 
