@@ -15,9 +15,9 @@
 
 
 #define U_CATCH_GUARDS_WITH_RETURN(...)                                                                                \
-	catch (const std::exception &e)                                                                                \
+	catch (const std::exception &u_catch_guard_e)                                                                  \
 	{                                                                                                              \
-		U_LOG_E("Uncaught C++ exception: %s", e.what());                                                       \
+		U_LOG_E("Uncaught C++ exception: %s", u_catch_guard_e.what());                                         \
 		return __VA_ARGS__;                                                                                    \
 	}                                                                                                              \
 	catch (...)                                                                                                    \
