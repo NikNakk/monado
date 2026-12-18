@@ -17,7 +17,6 @@
 #include <memory>
 #include <string>
 #include <string_view>
-#include <vector>
 
 
 /*
@@ -153,16 +152,10 @@ u_hashset_erase_c_str(struct u_hashset *hs, const char *c_str)
 extern "C" void
 u_hashset_clear_and_call_for_each(struct u_hashset *hs, u_hashset_callback cb, void *priv)
 {
-	std::vector<struct u_hashset_item *> tmp;
-	tmp.reserve(hs->map.size());
+	decltype(hs->map) tmp;
+	tmp.swap(hs->map);
 
-	for (auto &n : hs->map) {
-		tmp.push_back(n.second);
-	}
-
-	hs->map.clear();
-
-	for (auto *n : tmp) {
-		cb(n, priv);
+	for (auto &n : tmp) {
+		cb(n.second, priv);
 	}
 }
