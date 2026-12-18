@@ -393,15 +393,14 @@ u_extension_list_builder_append_unique_len(struct u_extension_list_builder *uelb
 struct u_extension_list *
 u_extension_list_builder_build(struct u_extension_list_builder **builder_ptr)
 {
-	u_extension_list_builder *builder = *builder_ptr;
-	if (builder == nullptr) {
+	std::unique_ptr<u_extension_list_builder> builder(*builder_ptr);
+	*builder_ptr = nullptr;
+	if (!builder) {
 		return nullptr;
 	}
 
 	try {
 		auto ret = std::make_unique<u_extension_list>(std::move(builder->builder).build());
-		delete builder;
-		*builder_ptr = nullptr;
 		return ret.release();
 	} catch (std::exception const &) {
 		return nullptr;
@@ -411,8 +410,9 @@ u_extension_list_builder_build(struct u_extension_list_builder **builder_ptr)
 struct u_extension_list *
 u_extension_list_builder_build_sorted_for_extensions(struct u_extension_list_builder **builder_ptr)
 {
-	u_extension_list_builder *builder = *builder_ptr;
-	if (builder == nullptr) {
+	std::unique_ptr<u_extension_list_builder> builder(*builder_ptr);
+	*builder_ptr = nullptr;
+	if (!builder) {
 		return nullptr;
 	}
 
@@ -422,8 +422,6 @@ u_extension_list_builder_build_sorted_for_extensions(struct u_extension_list_bui
 
 		// Now build the sorted list
 		auto ret = std::make_unique<u_extension_list>(std::move(builder->builder).build());
-		delete builder;
-		*builder_ptr = nullptr;
 		return ret.release();
 	} catch (std::exception const &) {
 		return nullptr;
