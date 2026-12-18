@@ -1325,6 +1325,15 @@ oxr_session_attach_action_sets(struct oxr_logger *log,
 	oxr_binding_registry_ref(sess_context->binding_registry);
 
 	/*
+	 * Force the next xrSyncActions to resolve bindings for the newly
+	 * attached action sets, even if an earlier xrSyncActions with
+	 * countActiveActionSets == 0 already marked bindings_valid.
+	 */
+	os_mutex_lock(&sess_context->sync_actions_mutex);
+	sess_context->bindings_valid = false;
+	os_mutex_unlock(&sess_context->sync_actions_mutex);
+
+	/*
 	 * We used to send XrEventDataInteractionProfileChanged here, but that's
 	 * wrong. The OpenXR spec says we should only send them after a
 	 * successful call to xrSyncActionData.
