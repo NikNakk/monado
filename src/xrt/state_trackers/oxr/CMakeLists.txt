@@ -92,7 +92,6 @@ add_library(
 	oxr_objects.h
 	oxr_pretty_print.c
 	oxr_pretty_print.h
-	oxr_roles.c
 	oxr_roles.h
 	oxr_session.c
 	oxr_session_frame_end.c
