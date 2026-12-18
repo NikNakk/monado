@@ -1,4 +1,5 @@
 // Copyright 2019, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -11,7 +12,6 @@
 #include "util/u_hashmap.h"
 
 #include <unordered_map>
-#include <vector>
 
 
 /*
@@ -93,16 +93,10 @@ u_hashmap_int_for_each(const struct u_hashmap_int *hmi, u_hashmap_int_foreach_ca
 extern "C" void
 u_hashmap_int_clear_and_call_for_each(struct u_hashmap_int *hmi, u_hashmap_int_callback cb, void *priv)
 {
-	std::vector<void *> tmp;
-	tmp.reserve(hmi->map.size());
+	decltype(hmi->map) tmp;
+	tmp.swap(hmi->map);
 
-	for (auto &n : hmi->map) {
-		tmp.push_back(n.second);
-	}
-
-	hmi->map.clear();
-
-	for (auto *n : tmp) {
-		cb(n, priv);
+	for (auto &n : tmp) {
+		cb(n.second, priv);
 	}
 }
