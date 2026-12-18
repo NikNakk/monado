@@ -669,21 +669,26 @@ crg_distortion_fast_path(struct render_gfx *render,
 		src_norm_rect = vds[i]->sub.norm_rect;
 		VkImageView src_image_view = get_image_view(image, data->flags, array_index);
 
+		const struct xrt_pose *new_pose_scanout_begin =
+		    get_layer_new_pose(data, &d->views[i].eye_pose, &d->views[i].world_pose_scanout_begin);
+		const struct xrt_pose *new_pose_scanout_end =
+		    get_layer_new_pose(data, &d->views[i].eye_pose, &d->views[i].world_pose_scanout_end);
+
 		if (data->flip_y) {
 			src_norm_rect.y += src_norm_rect.h;
 			src_norm_rect.h = -src_norm_rect.h;
 		}
 
-		gfx_mesh_add_view(                         //
-		    &md,                                   // md
-		    i,                                     // view_index
-		    &src_pose,                             // src_pose
-		    &src_fov,                              // src_fov
-		    &d->views[i].world_pose_scanout_begin, // new_pose_scanout_begin
-		    &d->views[i].world_pose_scanout_end,   // new_pose_scanout_end
-		    &src_norm_rect,                        // src_norm_rect
-		    clamp_to_border_black,                 // src_sampler
-		    src_image_view);                       // src_image_view
+		gfx_mesh_add_view(          //
+		    &md,                    // md
+		    i,                      // view_index
+		    &src_pose,              // src_pose
+		    &src_fov,               // src_fov
+		    new_pose_scanout_begin, // new_pose_scanout_begin
+		    new_pose_scanout_end,   // new_pose_scanout_end
+		    &src_norm_rect,         // src_norm_rect
+		    clamp_to_border_black,  // src_sampler
+		    src_image_view);        // src_image_view
 	}
 
 	crg_distortion_common( //
