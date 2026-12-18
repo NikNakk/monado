@@ -2074,28 +2074,34 @@ comp_renderer_draw(struct comp_renderer *r)
 	comp_mirror_fixup_ui_state(&r->mirror_to_debug_gui, c);
 	if (comp_mirror_is_ready_and_active(&r->mirror_to_debug_gui, c, predicted_display_time_ns)) {
 
-		uint32_t scratch_index = frame_state.scratch_state.views[0].index;
-		struct comp_scratch_single_images *view = &c->scratch.views[0].cssi;
-		struct render_scratch_color_image *rsci = &view->images[scratch_index];
-		VkExtent2D extent = {view->info.width, view->info.width};
-
-		// Used for both, want clamp to edge to no bring in black.
-		VkSampler clamp_to_edge = c->nr.samplers.clamp_to_edge;
-
-		// Covers the whole view.
-		struct xrt_normalized_rect rect = {0, 0, 1.0f, 1.0f};
-
-		xret = comp_mirror_do_blit(    //
-		    &r->mirror_to_debug_gui,   //
-		    &c->base.vk,               //
-		    frame_id,                  //
-		    predicted_display_time_ns, //
-		    rsci->image,               //
-		    // A mark capture keeps the stored (sRGB-encoded) bytes.
-		    u_session_mark_capture_pending() ? rsci->unorm_view : rsci->srgb_view, //
-		    clamp_to_edge,                                                         //
-		    extent,                                                                //
-		    rect);                                                                 //
+		char path[1024];
+		bool capture = u_session_mark_capture_pending();
+		bool stereo = false;
+#ifdef XRT_OS_OSX
+		stereo = capture && c->nr.view_count == 2 && getenv("REMOTE_REPLAY_APP_DIR") &&
+		         u_session_mark_take_capture(path, sizeof(path));
+#endif
+		for (uint32_t eye = 0; eye < (stereo ? 2u : 1u); eye++) {
+			uint32_t scratch_index = frame_state.scratch_state.views[eye].index;
+			struct comp_scratch_single_images *view = &c->scratch.views[eye].cssi;
+			struct render_scratch_color_image *rsci = &view->images[scratch_index];
+			VkExtent2D extent = {view->info.width, stereo ? view->info.height : view->info.width};
+			struct xrt_normalized_rect rect = {0, 0, 1.0f, 1.0f};
+			char filename[1056];
+			if (stereo) {
+				snprintf(filename, sizeof(filename), "%s-%s.ppm", path, eye ? "right" : "left");
+			}
+			xret = comp_mirror_do_blit(
+			    &r->mirror_to_debug_gui, &c->base.vk, frame_id, predicted_display_time_ns, rsci->image,
+			    capture ? rsci->unorm_view : rsci->srgb_view, c->nr.samplers.clamp_to_edge, extent, rect,
+			    stereo ? filename : NULL);
+			if (xret != XRT_SUCCESS)
+				break;
+		}
+		if (stereo && xret == XRT_SUCCESS) {
+			fprintf(stderr, "Replay stereo frame=%" PRIu64 " path=%s\n", frame_id, path);
+			u_session_replay_captured();
+		}
 	}
 
 	/*

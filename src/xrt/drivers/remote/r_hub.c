@@ -9,6 +9,7 @@
  */
 
 #include "util/u_var.h"
+#include "util/u_session_mark.h"
 #include "util/u_misc.h"
 #include "util/u_debug.h"
 #include "util/u_logging.h"
@@ -413,17 +414,22 @@ load_replay(struct r_hub *r, const char *path)
 		if (r->frames[i].devices.header != R_HEADER_VALUE)
 			return false;
 	}
-	int fd = open(index_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	const char *dest = getenv("REMOTE_REPLAY_APP_DIR");
+	int fd = open(index_path, (dest ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW);
 	if (fd < 0)
 		return false;
 	void *cursor = MAP_FAILED;
 	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == sizeof(uint32_t)) {
-		cursor = mmap(NULL, sizeof(uint32_t), PROT_READ, MAP_SHARED, fd, 0);
+		cursor = mmap(NULL, sizeof(uint32_t), PROT_READ | (dest ? PROT_WRITE : 0), MAP_SHARED, fd, 0);
 	}
 	close(fd);
 	if (cursor == MAP_FAILED)
 		return false;
 	r->cursor = cursor;
+	if (dest) {
+		const char *warmup = getenv("REMOTE_REPLAY_WARMUP");
+		u_session_replay_attach(cursor, r->frame_count, dest, warmup ? (uint32_t)atoi(warmup) : 300);
+	}
 	U_LOG_I("Session replay: %u frames, TCP disabled", r->frame_count);
 	return true;
 }
@@ -465,8 +471,10 @@ r_hub_node_destroy(struct xrt_system_node *node)
 	}
 
 #ifdef XRT_OS_OSX
-	if (r->cursor)
+	if (r->cursor) {
+		u_session_replay_attach(NULL, 0, NULL, 0);
 		munmap((void *)r->cursor, sizeof(uint32_t));
+	}
 	free(r->frames);
 #endif
 	os_thread_helper_destroy(&r->oth);

@@ -1635,10 +1635,28 @@ right aim poses (two 28-byte xrt_pose values). The input is a private,
 trusted little-endian local fixture produced by TXR. The driver keeps
 the immutable records in memory and reads a shared, aligned 32-bit
 index from a four-byte file. The client advances the index before
-xrWaitFrame. Out-of-range indices hold the last frame. The driver
+xrWaitFrame in the synthetic workload. Out-of-range indices hold the last frame. The driver
 opens no TCP listener and ignores user remote settings during replay.
 Without the frames variable the standard remote driver is unchanged.
 
 The recorded root is used as stage and grip and aim are independent.
 Buttons use the Index profile. This path does not emulate the optical
 tracker, recentering or gaze, and makes no headset performance claim.
+
+### Application-driven stereo capture
+
+The private macOS replay service can also drive a single native application
+without modifying its client. Set `REMOTE_REPLAY_APP_DIR` to a new writable
+directory alongside the frame and cursor variables above. TXR's
+`dev probe openbrush --replay FILE --output DIR` prepares these values, a
+temporary home, and private IPC endpoints. In this mode the service maps the
+cursor writable. The ordinary TCP remote service and headset do not use it.
+
+After `REMOTE_REPLAY_WARMUP` successful nonempty submissions (default 300)
+the service requests a stereo pair at sample zero. It advances by one sample
+per submission and holds five extra submissions at the middle and final
+samples. The cursor stays fixed until both views have been read back. The
+mirror saves the undistorted views from the same compositor frame to
+`0-left.ppm`, `0-right.ppm` and similarly for checkpoints 1 and 2. Readback
+waits on GPU work and is unsuitable for timing comparisons. Other applications
+may sample actions on different threads or skip inputs between submissions.
