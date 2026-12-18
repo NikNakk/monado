@@ -10,9 +10,9 @@
 
 #include "xrt/xrt_body_tracker.h"
 
+#include "util/u_catch_guard.hpp"
 #include "util/u_pinned.hpp"
 
-#include "g_catch_guard.hpp"
 #include "g_traits.hpp"
 
 #include <type_traits>
@@ -111,42 +111,42 @@ private: // Functions
 	try {
 		return GET(xbt).locate(xso, base_space, base_offset, at_timestamp_ns, out_location);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	getSkeletonWrap(struct xrt_body_tracker *xbt, struct xrt_body_skeleton *out_skeleton) noexcept
 	try {
 		return GET(xbt).getSkeleton(out_skeleton);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	resetCalibrationMetaWrap(struct xrt_body_tracker *xbt) noexcept
 	try {
 		return GET(xbt).resetCalibrationMeta();
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	setCalibrationOverrideMetaWrap(struct xrt_body_tracker *xbt, float body_height) noexcept
 	try {
 		return GET(xbt).setCalibrationOverrideMeta(body_height);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	setFidelityMetaWrap(struct xrt_body_tracker *xbt, enum xrt_body_tracking_fidelity_meta fidelity) noexcept
 	try {
 		return GET(xbt).setFidelityMeta(fidelity);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static void
 	destroyBodyTrackerWrap(struct xrt_body_tracker *xbt) noexcept
 	try {
 		T::destroyBodyTracker(xbt);
 	}
-	G_CATCH_GUARDS_VOID
+	U_CATCH_GUARDS_VOID
 
 #undef GET
 };

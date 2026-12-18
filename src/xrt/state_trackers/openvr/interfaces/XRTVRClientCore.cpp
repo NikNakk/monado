@@ -9,10 +9,10 @@
  * @ingroup openvr_interfaces
  */
 
+#include "util/u_catch_guard.hpp"
+
 #include "common/openvr_error.hpp"
 #include "common/openvr_logger.hpp"
-
-#include "glue/g_catch_guard.hpp"
 
 #include "XRTVRApplications.hpp"
 #include "XRTVRChaperone.hpp"
@@ -154,7 +154,7 @@ try {
 
 	return vr::EVRInitError::VRInitError_None;
 }
-G_CATCH_GUARDS_WITH_RETURN(vr::EVRInitError::VRInitError_Init_Internal)
+U_CATCH_GUARDS_WITH_RETURN(vr::EVRInitError::VRInitError_Init_Internal)
 
 void
 XRTVRClientCore_003::Cleanup()

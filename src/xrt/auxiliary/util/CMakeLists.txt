@@ -30,6 +30,7 @@ add_library(
 	u_builder_helpers.h
 	u_builder_search.c
 	u_builder_search.h
+	u_catch_guard.hpp
 	u_cobs.c
 	u_cobs.h
 	u_debug.c

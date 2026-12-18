@@ -11,9 +11,9 @@
 
 #include "xrt/xrt_system_context.h"
 
+#include "util/u_catch_guard.hpp"
 #include "util/u_pinned.hpp"
 
-#include "g_catch_guard.hpp"
 #include "g_traits.hpp"
 
 #include <type_traits>
@@ -108,28 +108,28 @@ private: // Functions
 	try {
 		return GET(xsctx).nodeAdd(node);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	nodeRemoveWrap(struct xrt_system_context *xsctx, struct xrt_system_node *node) noexcept
 	try {
 		return GET(xsctx).nodeRemove(node);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	changeEnterWrap(struct xrt_system_context *xsctx, bool *out_entered) noexcept
 	try {
 		return GET(xsctx).changeEnter(out_entered);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	changeLeaveWrap(struct xrt_system_context *xsctx) noexcept
 	try {
 		return GET(xsctx).changeLeave();
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 #undef GET
 };

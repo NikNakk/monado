@@ -11,6 +11,7 @@
 
 #include "math/m_space.h"
 
+#include "util/u_catch_guard.hpp"
 #include "util/u_debug.h"
 #include "util/u_logging.h"
 #include "util/u_misc.h"
@@ -186,4 +187,4 @@ b_body_tracker_create(xrt_system_devices *xsysd, const xrt_body_tracker_create_i
 try {
 	return create_body_tracker(xsysd, info, out_xbt);
 }
-G_CATCH_GUARDS
+U_CATCH_GUARDS

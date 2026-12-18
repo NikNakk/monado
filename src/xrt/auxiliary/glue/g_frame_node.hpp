@@ -1,4 +1,5 @@
 // Copyright 2026, Beyley Cardellio
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -11,9 +12,9 @@
 
 #include "xrt/xrt_frame.h"
 
+#include "util/u_catch_guard.hpp"
 #include "util/u_pinned.hpp"
 
-#include "g_catch_guard.hpp"
 #include "g_traits.hpp"
 
 #include <type_traits>
@@ -105,14 +106,14 @@ private: // Functions
 	try {
 		GET(node).breakApart();
 	}
-	G_CATCH_GUARDS_VOID
+	U_CATCH_GUARDS_VOID
 
 	static void
 	destroyFrameNodeWrap(struct xrt_frame_node *node) noexcept
 	try {
 		T::destroyFrameNode(node);
 	}
-	G_CATCH_GUARDS_VOID
+	U_CATCH_GUARDS_VOID
 
 #undef GET
 };
