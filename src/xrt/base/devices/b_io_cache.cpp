@@ -131,6 +131,9 @@ IoCache::getInfo(xrt_io_cache_info *out_info)
 	    .left = -1,
 	    .right = -1,
 	    .gamepad = -1,
+	    .left_profile = XRT_DEVICE_INVALID,
+	    .right_profile = XRT_DEVICE_INVALID,
+	    .gamepad_profile = XRT_DEVICE_INVALID,
 	};
 
 	/*
@@ -202,6 +205,10 @@ IoCache::getInfo(xrt_io_cache_info *out_info)
 	if (roles.gamepad >= 0 && roles.gamepad < (int32_t)XRT_SYSTEM_MAX_DEVICES) {
 		out_info->gamepad = static_to_cache[roles.gamepad];
 	}
+
+	out_info->left_profile = roles.left_profile;
+	out_info->right_profile = roles.right_profile;
+	out_info->gamepad_profile = roles.gamepad_profile;
 
 	/*
 	 * Head and eyes are static roles stored as device pointers (not indices),
