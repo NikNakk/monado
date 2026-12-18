@@ -10,6 +10,10 @@
 
 #include <pthread.h>
 #include <stdio.h>
+#ifdef __APPLE__
+#include <stdlib.h>
+#include <unistd.h>
+#endif
 #include <string.h>
 #include <time.h>
 
@@ -92,6 +96,9 @@ static uint32_t *app_cursor;
 static uint32_t app_count;
 static uint32_t hold;
 static const char *output_dir;
+#ifdef __APPLE__
+static const char *ready_path;
+#endif
 static unsigned checkpoint;
 static bool capturing;
 static uint64_t submissions;
@@ -104,6 +111,9 @@ u_session_replay_attach(uint32_t *cursor, uint32_t count, const char *dir, uint3
 	app_count = count;
 	hold = warmup;
 	output_dir = dir;
+#ifdef __APPLE__
+	ready_path = cursor ? getenv("REMOTE_REPLAY_READY") : NULL;
+#endif
 	checkpoint = 0;
 	submissions = 0;
 	capturing = false;
@@ -118,6 +128,15 @@ u_session_replay_commit(void)
 	if (!app_cursor || checkpoint >= 3 || capturing) {
 		pthread_mutex_unlock(&g_lock);
 		return;
+	}
+	// A game may submit its intro and loading screens for an arbitrary duration.
+	if (ready_path) {
+		if (access(ready_path, F_OK) != 0) {
+			pthread_mutex_unlock(&g_lock);
+			return;
+		}
+		ready_path = NULL;
+		fprintf(stderr, "Replay scene ready\n");
 	}
 	submissions++;
 	uint32_t index = __atomic_load_n(app_cursor, __ATOMIC_ACQUIRE);

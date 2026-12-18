@@ -9,6 +9,8 @@ SPDX-License-Identifier: BSL-1.0
 **17 December 2026, isolated replay branch.** The remote driver can read
 frame-indexed PS VR2 sessions from the Threshold XR regression helper.
 The private service also drives Open Brush and saves three stereo pairs.
+On 18 December the isolated branch added a scene readiness signal for
+Talos VR and Half-Life 2 VR under Wine.
 See [session replay](macos-env-toggles.md#frame-stepped-session-replay).
 This is an opt-in simulator feature. The installed service is unchanged.
 

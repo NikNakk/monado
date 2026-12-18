@@ -1645,12 +1645,19 @@ tracker, recentering or gaze, and makes no headset performance claim.
 
 ### Application-driven stereo capture
 
-The private macOS replay service can also drive a single native application
+The private macOS replay service can also drive a single application
 without modifying its client. Set `REMOTE_REPLAY_APP_DIR` to a new writable
 directory alongside the frame and cursor variables above. TXR's
 `dev probe openbrush --replay FILE --output DIR` prepares these values, a
 temporary home, and private IPC endpoints. In this mode the service maps the
 cursor writable. The ordinary TCP remote service and headset do not use it.
+
+Optionally set `REMOTE_REPLAY_READY` to an initially absent file in the
+private runtime directory. Until the helper creates this file, application
+submissions leave the cursor at sample zero and do not count toward warm-up.
+The service stops checking the path after the first successful check. TXR
+uses this for games with variable startup times and times out if the expected
+scene never appears. Without the variable, counting starts immediately.
 
 After `REMOTE_REPLAY_WARMUP` successful nonempty submissions (default 300)
 the service requests a stereo pair at sample zero. It advances by one sample
