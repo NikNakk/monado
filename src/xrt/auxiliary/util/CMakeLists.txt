@@ -60,6 +60,7 @@ add_library(
 	u_frameserver.h
 	u_frameserver_ni.c
 	u_frameserver_ni.h
+	u_free_deleter.hpp
 	u_future.h
 	u_future.cpp
 	u_generic_callbacks.hpp
