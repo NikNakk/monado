@@ -39,7 +39,6 @@
 #include "../oxr_two_call.h"
 #include "../oxr_conversions.h"
 #include "../oxr_xret.h"
-#include "../oxr_roles.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -570,16 +569,29 @@ binding_device_from_cache(const struct oxr_io_cache *io_cache, int32_t index)
 #define GET_BINDING_DEVICE(NAME, IOC) binding_device_from_cache((IOC), (IOC)->info.NAME)
 
 static void
-resolve_binding_infos_from_roles(struct oxr_logger *log,
-                                 const struct oxr_instance_path_cache *path_cache,
-                                 const struct oxr_session_action_context *action_context,
-                                 const struct oxr_suggested_profile_array *suggested_profiles,
-                                 const struct oxr_roles *roles,
-                                 bool debug_bindings,
-                                 struct oxr_profiles_per_subaction *out_infos)
+resolve_binding_infos_from_io_cache(struct oxr_logger *log,
+                                    const struct oxr_instance_path_cache *path_cache,
+                                    const struct oxr_session_action_context *action_context,
+                                    const struct oxr_suggested_profile_array *suggested_profiles,
+                                    bool debug_bindings,
+                                    struct oxr_profiles_per_subaction *out_infos)
 {
 	struct oxr_sink_logger slog = {0};
 	const struct oxr_io_cache *io_cache = &action_context->io_cache;
+	const struct
+	{
+		enum xrt_device_name left;
+		enum xrt_device_name right;
+		enum xrt_device_name gamepad;
+		enum xrt_device_name head;
+		enum xrt_device_name eyes;
+	} profile_overrides = {
+	    .left = io_cache->info.left_profile,
+	    .right = io_cache->info.right_profile,
+	    .gamepad = io_cache->info.gamepad_profile,
+	    .head = XRT_DEVICE_INVALID,
+	    .eyes = XRT_DEVICE_INVALID,
+	};
 
 #define RESOLVE_INFO(NAME, NAME_CAPS, PATH, LOCALIZED_NAME)                                                            \
 	do {                                                                                                           \
@@ -590,8 +602,7 @@ resolve_binding_infos_from_roles(struct oxr_logger *log,
 		}                                                                                                      \
 		oxr_slog(&slog, "\n\t" #NAME ": (%s)", u_str_xrt_device_name(dev->name));                              \
 		oxr_resolver_populate_profile(log, &slog, action_context->binding_registry, suggested_profiles, dev,   \
-		                              path_cache->NAME, GET_PROFILE_NAME_BY_ROLE(roles, NAME),                 \
-		                              &out_infos->NAME);                                                       \
+		                              path_cache->NAME, profile_overrides.NAME, &out_infos->NAME);             \
 	} while (false);
 	OXR_FOR_EACH_VALID_SUBACTION_PATH_DETAILED(RESOLVE_INFO)
 #undef RESOLVE_INFO
@@ -1331,6 +1342,8 @@ oxr_session_attach_action_sets(struct oxr_logger *log,
 static void
 session_clear_action_bindings(struct oxr_session_action_context *action_context)
 {
+	action_context->bindings_valid = false;
+
 	for (size_t i = 0; i < action_context->action_set_attachment_count; i++) {
 		struct oxr_action_set_attachment *act_set_attached = &action_context->act_set_attachments[i];
 		for (size_t k = 0; k < act_set_attached->action_attachment_count; k++) {
@@ -1346,21 +1359,19 @@ static XrResult
 session_update_action_bindings(struct oxr_logger *log,
                                struct oxr_instance *inst,
                                struct oxr_session_action_context *action_context,
-                               const struct oxr_roles *roles,
                                bool *out_interaction_profile_changed)
 {
 	// Convenience.
 	const struct oxr_suggested_profile_array *array = &action_context->profiles_on_attachment;
 
 	struct oxr_profiles_per_subaction profiles = {0};
-	resolve_binding_infos_from_roles( //
-	    log,                          //
-	    &inst->path_cache,            //
-	    action_context,               //
-	    array,                        //
-	    roles,                        //
-	    inst->debug_bindings,         //
-	    &profiles);                   //
+	resolve_binding_infos_from_io_cache( //
+	    log,                             //
+	    &inst->path_cache,               //
+	    action_context,                  //
+	    array,                           //
+	    inst->debug_bindings,            //
+	    &profiles);                      //
 
 	oxr_priority_group_cache_clear(&action_context->priority_group_cache);
 
@@ -1403,40 +1414,44 @@ static XrResult
 session_sync_io_cache_locked(struct oxr_logger *log,
                              struct oxr_instance *inst,
                              struct oxr_session_action_context *sess_context,
-                             const struct oxr_roles *roles,
+                             bool read_io,
                              bool *out_interaction_profile_changed)
 {
 	bool io_cache_stale = false;
-	XrResult sync_ret = oxr_io_cache_sync(log, &sess_context->io_cache, &io_cache_stale);
-	if (sync_ret != XR_SUCCESS || !io_cache_stale) {
-		return sync_ret;
+	XrResult ret = read_io ? oxr_io_cache_sync(log, &sess_context->io_cache, &io_cache_stale)
+	                       : oxr_io_cache_is_stale(log, &sess_context->io_cache, &io_cache_stale);
+	if (ret != XR_SUCCESS) {
+		return ret;
 	}
 
-	/*
-	 * The set of devices changed (hotplug): the cache layout is out
-	 * of date and the action bindings still point into the old
-	 * snapshot arrays. Clear the bindings, recreate the cache for
-	 * the new layout, rebind so inputs point into the new arrays,
-	 * then read again.
-	 */
-	session_clear_action_bindings(sess_context);
-	sync_ret = oxr_io_cache_recreate(log, &sess_context->io_cache);
-	if (sync_ret != XR_SUCCESS) {
-		return sync_ret;
+	if (io_cache_stale) {
+		/*
+		 * The set of devices or roles changed: the cache layout is out
+		 * of date and the action bindings still point into the old
+		 * snapshot arrays. Clear the bindings and recreate the cache
+		 * for the new layout before rebinding below.
+		 */
+		session_clear_action_bindings(sess_context);
+		ret = oxr_io_cache_recreate(log, &sess_context->io_cache);
+		if (ret != XR_SUCCESS) {
+			return ret;
+		}
 	}
 
-	sync_ret = session_update_action_bindings( //
-	    log,                                   //
-	    inst,                                  //
-	    sess_context,                          //
-	    roles,                                 //
-	    out_interaction_profile_changed);      //
-	if (sync_ret != XR_SUCCESS) {
-		return sync_ret;
+	if (!sess_context->bindings_valid) {
+		ret = session_update_action_bindings( //
+		    log,                              //
+		    inst,                             //
+		    sess_context,                     //
+		    out_interaction_profile_changed); //
+		if (ret != XR_SUCCESS) {
+			return ret;
+		}
+
+		sess_context->bindings_valid = true;
 	}
 
-	// If the layout changed yet again, the next xrSyncActions recreates it.
-	return oxr_io_cache_sync(log, &sess_context->io_cache, &io_cache_stale);
+	return XR_SUCCESS;
 }
 
 XrResult
@@ -1512,30 +1527,21 @@ oxr_action_sync_data_with_context(struct oxr_logger *log,
 	 * Side-effects allowed below, but not validation.
 	 */
 
-	struct oxr_roles roles = XRT_STRUCT_INIT;
-	XrResult result = oxr_roles_init_on_stack(log, &roles, sess->sys);
-	if (result != XR_SUCCESS) {
-		// Only returns XR_ERROR_RUNTIME_FAILURE
-		return result;
-	}
-
-	// Should we redo the bindings?
-	{
-		os_mutex_lock(&sess_context->sync_actions_mutex);
-		if (sess_context->dynamic_roles_generation_id < roles.roles.generation_id) {
-			sess_context->dynamic_roles_generation_id = roles.roles.generation_id;
-			XrResult update_ret = session_update_action_bindings( //
-			    log,                                              //
-			    inst,                                             //
-			    sess_context,                                     //
-			    &roles,                                           //
-			    out_interaction_profile_changed);                 //
-			if (update_ret != XR_SUCCESS) {
-				os_mutex_unlock(&sess_context->sync_actions_mutex);
-				return update_ret;
-			}
-		}
-		os_mutex_unlock(&sess_context->sync_actions_mutex);
+	/*
+	 * Refresh this action context's input/output cache and bindings under
+	 * sync_actions_mutex, so stale layout handling cannot race binding
+	 * updates.
+	 */
+	os_mutex_lock(&sess_context->sync_actions_mutex);
+	XrResult sync_ret = session_sync_io_cache_locked( //
+	    log,                                          //
+	    inst,                                         //
+	    sess_context,                                 //
+	    countActionSets > 0,                          //
+	    out_interaction_profile_changed);             //
+	os_mutex_unlock(&sess_context->sync_actions_mutex);
+	if (sync_ret != XR_SUCCESS) {
+		return sync_ret;
 	}
 
 	if (countActionSets == 0) {
@@ -1545,18 +1551,6 @@ oxr_action_sync_data_with_context(struct oxr_logger *log,
 
 	// Synchronize outputs to this time.
 	int64_t now = time_state_get_now(sess->sys->inst->timekeeping);
-
-	/*
-	 * Refresh this action context's input/output cache under the same lock
-	 * used for binding updates, so stale layout handling cannot race them.
-	 */
-	XrResult sync_ret;
-	os_mutex_lock(&sess_context->sync_actions_mutex);
-	sync_ret = session_sync_io_cache_locked(log, inst, sess_context, &roles, out_interaction_profile_changed);
-	os_mutex_unlock(&sess_context->sync_actions_mutex);
-	if (sync_ret != XR_SUCCESS) {
-		return sync_ret;
-	}
 
 	// Reset all action set attachments.
 	for (size_t i = 0; i < sess_context->action_set_attachment_count; ++i) {

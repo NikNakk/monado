@@ -77,9 +77,10 @@ oxr_io_cache_fini(struct oxr_io_cache *cache);
  * reallocate the @ref inputs / @ref outputs arrays. The backing @ref xic is
  * kept alive.
  *
- * Call this as an explicit step after @ref oxr_io_cache_sync reports the cache
- * is stale, and only after the action bindings that point into the old arrays
- * have been torn down; rebind afterwards so bindings point into the new arrays.
+ * Call this as an explicit step after @ref oxr_io_cache_sync or
+ * @ref oxr_io_cache_is_stale reports the cache is stale, and only after the
+ * action bindings that point into the old arrays have been torn down; rebind
+ * afterwards so bindings point into the new arrays.
  *
  * @public @memberof oxr_io_cache
  */
@@ -92,13 +93,23 @@ oxr_io_cache_recreate(struct oxr_logger *log, struct oxr_io_cache *cache);
  *
  * This never reallocates. If the device layout changed since the arrays were
  * sized the read cannot be satisfied, @p out_stale is set to true and the
- * caller must tear down the bindings, @ref oxr_io_cache_recreate, rebind, and
- * sync again. On a normal refresh @p out_stale is set to false.
+ * caller must tear down the bindings, call @ref oxr_io_cache_recreate (which
+ * primes the snapshot), and rebind. On a normal refresh @p out_stale is set
+ * to false.
  *
  * @public @memberof oxr_io_cache
  */
 XRT_CHECK_RESULT XrResult
 oxr_io_cache_sync(struct oxr_logger *log, struct oxr_io_cache *cache, bool *out_stale);
+
+/*!
+ * Check whether the device layout has changed since this snapshot was created
+ * without reading input/output values.
+ *
+ * @public @memberof oxr_io_cache
+ */
+XRT_CHECK_RESULT XrResult
+oxr_io_cache_is_stale(struct oxr_logger *log, const struct oxr_io_cache *cache, bool *out_stale);
 
 /*!
  * Find the layout entry of the device with @p id in the current snapshot,
