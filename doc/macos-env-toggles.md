@@ -1620,3 +1620,25 @@ not prediction calibration. The presented handler and legacy EMA now run with
 tracing and `XRT_MACOS_PRESENT_LATENCY_GUARD` disabled too. The split
 baseline/relative-refresh estimator is observation-only and cannot alter
 prediction or drain policy. See the [implementation and acceptance limits](macos-psvr2-timing-diagnostics.md#native-presentation-feedback--20-november-2026).
+
+## Frame-stepped session replay
+
+On macOS only, set `P_OVERRIDE_ACTIVE_CONFIG=remote` and supply both
+`REMOTE_REPLAY_FRAMES` and `REMOTE_REPLAY_CURSOR` to an isolated service.
+The TXR checkout command `dev probe metal --replay FILE --output DIR`
+prepares these automatically. Use a native OpenXR client built with the
+same Monado IPC tag. The private agent uses independent Metal and Unix
+endpoints and an offscreen debug-image target.
+
+Each record is a 376-byte remote mndrmt3 packet followed by left and
+right aim poses (two 28-byte xrt_pose values). The input is a private,
+trusted little-endian local fixture produced by TXR. The driver keeps
+the immutable records in memory and reads a shared, aligned 32-bit
+index from a four-byte file. The client advances the index before
+xrWaitFrame. Out-of-range indices hold the last frame. The driver
+opens no TCP listener and ignores user remote settings during replay.
+Without the frames variable the standard remote driver is unchanged.
+
+The recorded root is used as stage and grip and aim are independent.
+Buttons use the Index profile. This path does not emulate the optical
+tracker, recentering or gaze, and makes no headset performance claim.

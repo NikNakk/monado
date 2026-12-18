@@ -33,6 +33,11 @@
 #include "xrt/xrt_windows.h"
 #else
 #include <unistd.h>
+#ifdef XRT_OS_OSX
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#endif
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <netdb.h>
@@ -379,6 +384,51 @@ r_hub_system_devices_get_roles(struct xrt_system_devices *xsysd, struct xrt_syst
 	return XRT_SUCCESS;
 }
 
+#ifdef XRT_OS_OSX
+// Local test fixture, never sent over the network. Each mndrmt3 packet is
+// followed by the two independent aim poses missing from the wire format.
+static bool
+load_replay(struct r_hub *r, const char *path)
+{
+	_Static_assert(sizeof(struct r_replay_frame) == 432, "Unexpected replay packet layout");
+	const char *index_path = getenv("REMOTE_REPLAY_CURSOR");
+	if (!index_path)
+		return false;
+	FILE *fp = fopen(path, "rb");
+	if (!fp)
+		return false;
+	struct stat st;
+	size_t stride = sizeof(*r->frames);
+	bool valid = fstat(fileno(fp), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+	             st.st_size <= 256 * 1024 * 1024 && st.st_size % stride == 0;
+	if (valid) {
+		r->frame_count = (uint32_t)(st.st_size / stride);
+		r->frames = calloc(r->frame_count, stride);
+		valid = r->frames && fread(r->frames, stride, r->frame_count, fp) == r->frame_count;
+	}
+	fclose(fp);
+	if (!valid)
+		return false;
+	for (uint32_t i = 0; i < r->frame_count; i++) {
+		if (r->frames[i].devices.header != R_HEADER_VALUE)
+			return false;
+	}
+	int fd = open(index_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0)
+		return false;
+	void *cursor = MAP_FAILED;
+	if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == sizeof(uint32_t)) {
+		cursor = mmap(NULL, sizeof(uint32_t), PROT_READ, MAP_SHARED, fd, 0);
+	}
+	close(fd);
+	if (cursor == MAP_FAILED)
+		return false;
+	r->cursor = cursor;
+	U_LOG_I("Session replay: %u frames, TCP disabled", r->frame_count);
+	return true;
+}
+#endif
+
 static void
 r_hub_node_break_apart(struct xrt_system_node *node)
 {
@@ -387,7 +437,8 @@ r_hub_node_break_apart(struct xrt_system_node *node)
 	R_DEBUG(r, "Breaking apart");
 
 	// Stop the thread first while sibling nodes remain alive.
-	os_thread_helper_stop_and_wait(&r->oth);
+	if (!r->frames)
+		os_thread_helper_stop_and_wait(&r->oth);
 }
 
 static void
@@ -413,6 +464,11 @@ r_hub_node_destroy(struct xrt_system_node *node)
 		r->rc.fd = -1;
 	}
 
+#ifdef XRT_OS_OSX
+	if (r->cursor)
+		munmap((void *)r->cursor, sizeof(uint32_t));
+	free(r->frames);
+#endif
 	os_thread_helper_destroy(&r->oth);
 	u_var_remove_root(r);
 
@@ -530,6 +586,18 @@ r_create_devices(struct xrt_system_context *xsctx,
 	xret = xrt_system_context_node_add(xsctx, &r->node);
 	U_LOG_CHK_WITH_GOTO(r->rc.log_level, xret, "xrt_system_context_node_add", err_destroy);
 
+#ifdef XRT_OS_OSX
+	const char *replay = getenv("REMOTE_REPLAY_FRAMES");
+	if (replay) {
+		if (!load_replay(r, replay)) {
+			R_ERROR(r, "Invalid replay frames or cursor");
+			xret = XRT_ERROR_DEVICE_CREATION_FAILED;
+			goto err_remove;
+		}
+		*out_xsysd = &r->base;
+		return XRT_SUCCESS;
+	}
+#endif
 	ret = os_thread_helper_start(&r->oth, run_thread, r);
 	if (ret != 0) {
 		R_ERROR(r, "Failed to start thread!");

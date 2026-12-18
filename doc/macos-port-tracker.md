@@ -7,6 +7,11 @@ SPDX-License-Identifier: BSL-1.0
 
 # macOS Port Tracker
 
+**17 December 2026, isolated replay branch.** The remote driver can read
+frame-indexed PS VR2 sessions from the Threshold XR regression helper.
+See [session replay](macos-env-toggles.md#frame-stepped-session-replay).
+This is an opt-in simulator feature. The installed service is unchanged.
+
 **17 December 2026 — [upstream integration candidate](macos-port.md).**
 `integration/upstream-20261217` includes upstream `f00d9558b`, macOS
 allocation collections and system-context teardown. The standalone compute

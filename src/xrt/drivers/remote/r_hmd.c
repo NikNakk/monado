@@ -36,9 +36,9 @@ r_hmd(struct xrt_device *xdev)
 }
 
 static inline void
-copy_head_center_to_relation(struct r_hmd *rh, struct xrt_space_relation *out_relation)
+copy_head_center_to_relation(const struct r_head_data *head, struct xrt_space_relation *out_relation)
 {
-	out_relation->pose = rh->r->latest.head.center;
+	out_relation->pose = head->center;
 	out_relation->relation_flags = (enum xrt_space_relation_flags)(
 	    XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT |
 	    XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT);
@@ -64,8 +64,10 @@ r_hmd_get_tracked_pose(struct xrt_device *xdev,
 {
 	struct r_hmd *rh = r_hmd(xdev);
 
+	const struct r_replay_frame *frame = r_replay_current(rh->r);
+	const struct r_head_data *head = frame ? &frame->devices.head : &rh->r->latest.head;
 	switch (name) {
-	case XRT_INPUT_GENERIC_HEAD_POSE: copy_head_center_to_relation(rh, out_relation); break;
+	case XRT_INPUT_GENERIC_HEAD_POSE: copy_head_center_to_relation(head, out_relation); break;
 	default:
 		U_LOG_XDEV_UNSUPPORTED_INPUT(&rh->base, u_log_get_global_level(), name);
 		return XRT_ERROR_INPUT_UNSUPPORTED;
@@ -86,7 +88,9 @@ r_hmd_get_view_poses(struct xrt_device *xdev,
 {
 	struct r_hmd *rh = r_hmd(xdev);
 
-	if (!rh->r->latest.head.per_view_data_valid) {
+	const struct r_replay_frame *frame = r_replay_current(rh->r);
+	const struct r_head_data *head = frame ? &frame->devices.head : &rh->r->latest.head;
+	if (!head->per_view_data_valid) {
 		return u_device_get_view_poses( //
 		    xdev,                       //
 		    default_eye_relation,       //
@@ -98,13 +102,13 @@ r_hmd_get_view_poses(struct xrt_device *xdev,
 		    out_poses);                 //
 	}
 
-	assert(view_count <= ARRAY_SIZE(rh->r->latest.head.views));
+	assert(view_count <= ARRAY_SIZE(head->views));
 
-	copy_head_center_to_relation(rh, out_head_relation);
+	copy_head_center_to_relation(head, out_head_relation);
 
 	for (uint32_t i = 0; i < view_count; i++) {
-		out_poses[i] = rh->r->latest.head.views[i].pose;
-		out_fovs[i] = rh->r->latest.head.views[i].fov;
+		out_poses[i] = head->views[i].pose;
+		out_fovs[i] = head->views[i].fov;
 	}
 
 	return XRT_SUCCESS;

@@ -24,6 +24,17 @@
 #include "remote/r_interface.h"
 
 #include <assert.h>
+#include <stdlib.h>
+
+static bool
+is_replay(void)
+{
+#ifdef XRT_OS_OSX
+	return getenv("REMOTE_REPLAY_FRAMES") != NULL;
+#else
+	return false;
+#endif
+}
 
 
 #ifndef XRT_BUILD_DRIVER_REMOTE
@@ -62,7 +73,13 @@ remote_builder_setup_space_overseer(struct b_space_overseer *bso, struct xrt_sys
 	xrt_space_reference(&offset, NULL);
 
 	// Set root as stage space.
-	xrt_space_reference(&xso->semantic.stage, root);
+	if (is_replay()) {
+		// Give STAGE its own IPC id. The client releases root and stage separately.
+		const struct xrt_pose identity = XRT_POSE_IDENTITY;
+		b_space_overseer_create_offset_space(bso, root, &identity, &xso->semantic.stage);
+	} else {
+		xrt_space_reference(&xso->semantic.stage, root);
+	}
 
 	// Local 1.6 meters up.
 	struct xrt_pose local_offset = {XRT_QUAT_IDENTITY, {0.0f, 1.6f, 0.0f}};
@@ -142,7 +159,9 @@ remote_open_system(struct xrt_builder *xb,
 	    .w_meters = 0.13f,
 	    .h_meters = 0.07f,
 	};
-	get_settings(config, &settings); // Leaves the defaults on failure.
+	if (!is_replay()) {
+		get_settings(config, &settings); // Leaves the defaults on failure.
+	}
 
 	// Environment overrides, for scripted replays without editing the config file.
 	int64_t port = debug_get_num_option_remote_port();
