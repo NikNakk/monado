@@ -60,7 +60,7 @@
 	"simple_to_touch_controller_rift_cv1": {
 		"source_profile": "/interaction_profiles/khr/simple_controller",
 		"target_profile": "/interaction_profiles/meta/touch_controller_rift_cv1",
-		"helpers": ["/helper/controller/simple/to_left_menu_controller"]
+		"helpers": ["/helper/controller/simple/to_system_menu_controller"]
 	},
 	"simple_to_motion_controller": {
 		"source_profile": "/interaction_profiles/khr/simple_controller",
@@ -122,7 +122,7 @@
 	"simple_to_touch_controller": {
 		"source_profile": "/interaction_profiles/khr/simple_controller",
 		"target_profile": "/interaction_profiles/oculus/touch_controller",
-		"helpers": ["/helper/controller/simple/to_left_menu_controller"]
+		"helpers": ["/helper/controller/simple/to_system_menu_controller"]
 	},
 	"simple_to_odyssey_controller": {
 		"source_profile": "/interaction_profiles/khr/simple_controller",
@@ -132,52 +132,22 @@
 	"simple_to_touch_plus_controller": {
 		"source_profile": "/interaction_profiles/khr/simple_controller",
 		"target_profile": "/interaction_profiles/meta/touch_plus_controller",
-		"helpers": [
-			"/helper/controller/identity/output",
-			"/helper/controller/identity/poses",
-			"/helper/controller/simple/select_identifier_to_trigger"
-		],
-		"bindings": {
-			"/user/hand/left/input/menu": true,
-			"/user/hand/left/input/menu/click": true,
-			"/user/hand/right/input/menu": false,
-			"/user/hand/right/input/menu/click": false
-		}
+		"helpers": ["/helper/controller/simple/to_system_menu_controller"]
 	},
 	"simple_to_touch_pro_controller": {
 		"source_profile": "/interaction_profiles/khr/simple_controller",
 		"target_profile": "/interaction_profiles/meta/touch_pro_controller",
-		"helpers": [
-			"/helper/controller/identity/output",
-			"/helper/controller/identity/poses",
-			"/helper/controller/simple/select_identifier_to_trigger"
-		],
-		"bindings": {
-			"/user/hand/left/input/menu": true,
-			"/user/hand/left/input/menu/click": true,
-			"/user/hand/right/input/menu": false,
-			"/user/hand/right/input/menu/click": false
-		}
+		"helpers": ["/helper/controller/simple/to_system_menu_controller"]
 	},
 	"simple_to_touch_controller_quest_1_rift_s": {
 		"source_profile": "/interaction_profiles/khr/simple_controller",
 		"target_profile": "/interaction_profiles/meta/touch_controller_quest_1_rift_s",
-		"helpers": [
-			"/helper/controller/identity/output",
-			"/helper/controller/identity/poses",
-			"/helper/controller/simple/select_identifier_to_trigger",
-			"/helper/controller/simple/right_menu_to_system"
-		]
+		"helpers": ["/helper/controller/simple/to_system_menu_controller"]
 	},
 	"simple_to_touch_controller_quest_2": {
 		"source_profile": "/interaction_profiles/khr/simple_controller",
 		"target_profile": "/interaction_profiles/meta/touch_controller_quest_2",
-		"helpers": [
-			"/helper/controller/identity/output",
-			"/helper/controller/identity/poses",
-			"/helper/controller/simple/select_identifier_to_trigger",
-			"/helper/controller/simple/right_menu_to_system"
-		]
+		"helpers": ["/helper/controller/simple/to_system_menu_controller"]
 	},
 	"simple_to_pico4_controller": {
 		"source_profile": "/interaction_profiles/khr/simple_controller",
