@@ -12,6 +12,7 @@
 
 #include <string>
 #include <sstream>
+#include <utility>
 #include <vector>
 #include <unordered_map>
 #include <mutex>
@@ -147,8 +148,8 @@ u_var_add_root(void *root, const char *c_name, bool suffix_with_number)
 	}
 
 	auto &obj = gTracker.map[(ptrdiff_t)root] = Obj();
-	obj.name = name;
-	obj.raw_name = raw_name;
+	obj.name = std::move(name);
+	obj.raw_name = std::move(raw_name);
 	obj.info.name = obj.name.c_str();
 	obj.info.raw_name = obj.raw_name.c_str();
 	obj.info.number = count;
