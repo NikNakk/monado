@@ -109,6 +109,7 @@ add_library(
 	u_resampler.h
 	u_str_to_enum.c
 	u_str_to_enum.h
+	u_string_view_hash.hpp
 	u_extension_list.cpp
 	u_extension_list.h
 	u_extension_list.hpp

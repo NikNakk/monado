@@ -8,14 +8,13 @@
  */
 
 #include "util/u_catch_guard.hpp"
+#include "util/u_string_view_hash.hpp"
 #include "util/u_var.h"
 
 #include "gui_var_finder.h"
 
 #include <cassert>
-#include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 
@@ -25,21 +24,9 @@
  *
  */
 
+using xrt::auxiliary::util::StringMap;
+
 namespace {
-
-//! Allows looking up with a std::string_view without creating a std::string.
-struct string_view_hash
-{
-	using is_transparent = void;
-
-	size_t
-	operator()(std::string_view str) const noexcept
-	{
-		return std::hash<std::string_view>{}(str);
-	}
-};
-
-template <typename T> using string_map = std::unordered_map<std::string, T, string_view_hash, std::equal_to<>>;
 
 struct binding
 {
@@ -54,14 +41,14 @@ struct binding
 	uint32_t found;
 };
 
-using elem_map = string_map<std::vector<binding>>;
+using elem_map = StringMap<std::vector<binding>>;
 
 } // namespace
 
 struct gui_var_finder
 {
 	//! Root raw name to element name to bindings.
-	string_map<elem_map> roots;
+	StringMap<elem_map> roots;
 
 	//! Elements of the root being visited, null if no bindings for it.
 	elem_map *current = nullptr;
