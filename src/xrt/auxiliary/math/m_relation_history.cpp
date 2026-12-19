@@ -178,7 +178,7 @@ try {
 
 	rh->clear();
 }
-G_CATCH_GUARDS_WITH_RETURN()
+G_CATCH_GUARDS_VOID
 
 void
 m_relation_history_destroy(m_relation_history **mrh_ptr)
@@ -193,4 +193,4 @@ try {
 
 	delete rh;
 }
-G_CATCH_GUARDS_WITH_RETURN()
+G_CATCH_GUARDS_VOID
