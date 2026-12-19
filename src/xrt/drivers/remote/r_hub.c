@@ -388,6 +388,13 @@ r_hub_system_devices_get_roles(struct xrt_system_devices *xsysd, struct xrt_syst
 #ifdef XRT_OS_OSX
 // Local test fixture, never sent over the network. Each mndrmt3 packet is
 // followed by the two independent aim poses missing from the wire format.
+// The synthetic input has no hardware or resources to start or stop.
+static xrt_result_t
+replay_eye_feature(struct xrt_system_devices *xsysd, enum xrt_device_feature_type type)
+{
+	return type == XRT_DEVICE_FEATURE_EYE_TRACKING ? XRT_SUCCESS : XRT_ERROR_FEATURE_NOT_SUPPORTED;
+}
+
 static bool
 load_replay(struct r_hub *r, const char *path)
 {
@@ -426,6 +433,13 @@ load_replay(struct r_hub *r, const char *path)
 	if (cursor == MAP_FAILED)
 		return false;
 	r->cursor = cursor;
+	if (r->base.static_roles.head->supported.eye_gaze) {
+		r->base.static_roles.eyes = r->base.static_roles.head;
+		r->base.feature_inc = replay_eye_feature;
+		r->base.feature_dec = replay_eye_feature;
+		u_system_devices_supported_from_static_roles(&r->base, &r->base.supported);
+		U_LOG_I("Replay gaze: sweep, period 120 samples");
+	}
 	if (dest) {
 		const char *warmup = getenv("REMOTE_REPLAY_WARMUP");
 		u_session_replay_attach(cursor, r->frame_count, dest, warmup ? (uint32_t)atoi(warmup) : 300);

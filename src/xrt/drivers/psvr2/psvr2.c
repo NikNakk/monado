@@ -988,6 +988,9 @@ psvr2_hmd_get_tracked_pose(struct xrt_device *xdev,
 	struct psvr2_hmd *hmd = psvr2_hmd(xdev);
 
 	timepoint_ns trace_host_query_ns = os_monotonic_get_ns();
+	if (name == XRT_INPUT_GENERIC_EYE_GAZE_POSE && hmd->replay_head && hmd->replay_head->supported.eye_gaze) {
+		return xrt_device_get_tracked_pose(hmd->replay_head, name, at_timestamp_ns, out_relation);
+	}
 
 	switch (name) {
 	case XRT_INPUT_GENERIC_HEAD_POSE: break;
@@ -2753,6 +2756,9 @@ static xrt_result_t
 psvr2_begin_feature(struct xrt_device *xdev, enum xrt_device_feature_type type)
 {
 	struct psvr2_hmd *hmd = psvr2_hmd(xdev);
+	if (hmd->replay_head && type == XRT_DEVICE_FEATURE_EYE_TRACKING && hmd->replay_head->supported.eye_gaze) {
+		return XRT_SUCCESS;
+	}
 
 	switch (type) {
 	case XRT_DEVICE_FEATURE_EYE_TRACKING: hmd->eye_feature_enabled = true; break;
@@ -2798,6 +2804,9 @@ static xrt_result_t
 psvr2_end_feature(struct xrt_device *xdev, enum xrt_device_feature_type type)
 {
 	struct psvr2_hmd *hmd = psvr2_hmd(xdev);
+	if (hmd->replay_head && type == XRT_DEVICE_FEATURE_EYE_TRACKING && hmd->replay_head->supported.eye_gaze) {
+		return XRT_SUCCESS;
+	}
 
 	switch (type) {
 	case XRT_DEVICE_FEATURE_EYE_TRACKING: hmd->eye_feature_enabled = false; break;

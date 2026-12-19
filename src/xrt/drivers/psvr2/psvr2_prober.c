@@ -171,6 +171,9 @@ psvr2_set_replay_head(struct xrt_device *xdev, struct xrt_device *replay_head)
 		return false;
 	}
 	psvr2_hmd(xdev)->replay_head = replay_head;
+	if (replay_head && replay_head->supported.eye_gaze) {
+		xdev->supported.eye_gaze = true;
+	}
 	return true;
 }
 
