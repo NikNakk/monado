@@ -129,14 +129,14 @@ private: // Functions
 	try {
 		return GET(xfs).enumerateModes(out_modes, out_count);
 	}
-	G_CATCH_GUARDS_WITH_RETURN(XRT_ERROR_UNCAUGHT_EXCEPTION)
+	G_CATCH_GUARDS
 
 	static xrt_result_t
 	configureCaptureWrap(struct xrt_fs *xfs, struct xrt_fs_capture_parameters *cp) noexcept
 	try {
 		return GET(xfs).configureCapture(cp);
 	}
-	G_CATCH_GUARDS_WITH_RETURN(XRT_ERROR_UNCAUGHT_EXCEPTION)
+	G_CATCH_GUARDS
 
 	static xrt_result_t
 	streamStartWrap(struct xrt_fs *xfs,
@@ -146,28 +146,28 @@ private: // Functions
 	try {
 		return GET(xfs).streamStart(xs, capture_type, descriptor_index);
 	}
-	G_CATCH_GUARDS_WITH_RETURN(XRT_ERROR_UNCAUGHT_EXCEPTION)
+	G_CATCH_GUARDS
 
 	static xrt_result_t
 	slamStreamStartWrap(struct xrt_fs *xfs, struct xrt_slam_sinks *sinks) noexcept
 	try {
 		return GET(xfs).slamStreamStart(sinks);
 	}
-	G_CATCH_GUARDS_WITH_RETURN(XRT_ERROR_UNCAUGHT_EXCEPTION)
+	G_CATCH_GUARDS
 
 	static xrt_result_t
 	streamStopWrap(struct xrt_fs *xfs) noexcept
 	try {
 		return GET(xfs).streamStop();
 	}
-	G_CATCH_GUARDS_WITH_RETURN(XRT_ERROR_UNCAUGHT_EXCEPTION)
+	G_CATCH_GUARDS
 
 	static xrt_result_t
 	isRunningWrap(struct xrt_fs *xfs, bool *out_is_running) noexcept
 	try {
 		return GET(xfs).isRunning(*out_is_running);
 	}
-	G_CATCH_GUARDS_WITH_RETURN(XRT_ERROR_UNCAUGHT_EXCEPTION)
+	G_CATCH_GUARDS
 
 #undef GET
 };
