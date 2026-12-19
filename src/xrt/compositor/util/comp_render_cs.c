@@ -87,8 +87,8 @@ xrt_layer_to_cs_layer_type(const struct xrt_layer_data *data)
 /// Data setup for a cylinder layer
 static inline void
 do_cs_cylinder_layer(const struct comp_layer *layer,
-                     const struct xrt_matrix_4x4 *eye_view_mat,
-                     const struct xrt_matrix_4x4 *world_view_mat,
+                     const struct xrt_pose *eye_pose,
+                     const struct xrt_pose *world_pose,
                      uint32_t view_index,
                      uint32_t cur_layer,
                      uint32_t cur_image,
@@ -126,10 +126,11 @@ do_cs_cylinder_layer(const struct comp_layer *layer,
 	struct xrt_matrix_4x4 model_inv;
 	math_matrix_4x4_inverse(&model, &model_inv);
 
-	const struct xrt_matrix_4x4 *v = is_layer_view_space(layer_data) ? eye_view_mat : world_view_mat;
+	struct xrt_matrix_4x4 v;
+	get_layer_new_view_matrix(layer_data, eye_pose, world_pose, &v);
 
 	struct xrt_matrix_4x4 v_inv;
-	math_matrix_4x4_inverse(v, &v_inv);
+	math_matrix_4x4_inverse(&v, &v_inv);
 
 	math_matrix_4x4_multiply(&model_inv, &v_inv, &ubo_data->layers[cur_layer].mv_inverse);
 
@@ -152,8 +153,8 @@ do_cs_cylinder_layer(const struct comp_layer *layer,
 /// Data setup for an "equirect2" layer
 static inline void
 do_cs_equirect2_layer(const struct comp_layer *layer,
-                      const struct xrt_matrix_4x4 *eye_view_mat,
-                      const struct xrt_matrix_4x4 *world_view_mat,
+                      const struct xrt_pose *eye_pose,
+                      const struct xrt_pose *world_pose,
                       uint32_t view_index,
                       uint32_t cur_layer,
                       uint32_t cur_image,
@@ -188,10 +189,11 @@ do_cs_equirect2_layer(const struct comp_layer *layer,
 	struct xrt_matrix_4x4 model_inv;
 	math_matrix_4x4_inverse(&model, &model_inv);
 
-	const struct xrt_matrix_4x4 *v = is_layer_view_space(layer_data) ? eye_view_mat : world_view_mat;
+	struct xrt_matrix_4x4 v;
+	get_layer_new_view_matrix(layer_data, eye_pose, world_pose, &v);
 
 	struct xrt_matrix_4x4 v_inv;
-	math_matrix_4x4_inverse(v, &v_inv);
+	math_matrix_4x4_inverse(&v, &v_inv);
 
 	math_matrix_4x4_multiply(&model_inv, &v_inv, &ubo_data->layers[cur_layer].mv_inverse);
 
@@ -295,8 +297,8 @@ do_cs_projection_layer(const struct comp_layer *layer,
 /// Data setup for a quad layer
 static inline void
 do_cs_quad_layer(const struct comp_layer *layer,
-                 const struct xrt_matrix_4x4 *eye_view_mat,
-                 const struct xrt_matrix_4x4 *world_view_mat,
+                 const struct xrt_pose *eye_pose,
+                 const struct xrt_pose *world_pose,
                  uint32_t view_index,
                  uint32_t cur_layer,
                  uint32_t cur_image,
@@ -326,12 +328,12 @@ do_cs_quad_layer(const struct comp_layer *layer,
 	    true,                // invert_flip
 	    &post_transform);    // out_norm_rect
 
-	// Is this layer viewspace or not.
-	const struct xrt_matrix_4x4 *view_mat = is_layer_view_space(layer_data) ? eye_view_mat : world_view_mat;
+	struct xrt_matrix_4x4 v;
+	get_layer_new_view_matrix(layer_data, eye_pose, world_pose, &v);
 
 	// Transform quad pose into view space.
 	struct xrt_vec3 quad_position = XRT_STRUCT_INIT;
-	math_matrix_4x4_transform_vec3(view_mat, &layer_data->quad.pose.position, &quad_position);
+	math_matrix_4x4_transform_vec3(&v, &layer_data->quad.pose.position, &quad_position);
 
 	// neutral quad layer faces +z, towards the user
 	struct xrt_vec3 normal = (struct xrt_vec3){.x = 0, .y = 0, .z = 1};
@@ -355,13 +357,13 @@ do_cs_quad_layer(const struct comp_layer *layer,
 	 */
 	struct xrt_vec3 normal_view_space = normal;
 	math_vec3_accum(&layer_data->quad.pose.position, &normal_view_space);
-	math_matrix_4x4_transform_vec3(view_mat, &normal_view_space, &normal_view_space);
+	math_matrix_4x4_transform_vec3(&v, &normal_view_space, &normal_view_space);
 	math_vec3_subtract(&quad_position, &normal_view_space);
 
 	struct xrt_vec3 scale = {1.f, 1.f, 1.f};
 	struct xrt_matrix_4x4 plane_transform_view_space, inverse_quad_transform;
 	math_matrix_4x4_model(&layer_data->quad.pose, &scale, &plane_transform_view_space);
-	math_matrix_4x4_multiply(view_mat, &plane_transform_view_space, &plane_transform_view_space);
+	math_matrix_4x4_multiply(&v, &plane_transform_view_space, &plane_transform_view_space);
 	math_matrix_4x4_inverse(&plane_transform_view_space, &inverse_quad_transform);
 
 	// Write all of the UBO data.
@@ -592,11 +594,6 @@ comp_render_cs_layer(struct render_compute *render,
 	VkSampler clamp_to_edge = render->r->samplers.clamp_to_edge;
 	VkSampler clamp_to_border_black = render->r->samplers.clamp_to_border_black;
 
-	// Not the transform of the views, but the inverse: actual view matrices.
-	struct xrt_matrix_4x4 world_view_mat_scanout_begin, eye_view;
-	math_matrix_4x4_view_from_pose(world_pose_scanout_begin, &world_view_mat_scanout_begin);
-	math_matrix_4x4_view_from_pose(eye_pose, &eye_view);
-
 	struct render_buffer *ubo = &render->r->compute.layer.ubos[view_index];
 	struct render_compute_layer_ubo_data *ubo_data = ubo->mapped;
 
@@ -650,34 +647,34 @@ comp_render_cs_layer(struct render_compute *render,
 
 		switch (data->type) {
 		case XRT_LAYER_CYLINDER:
-			do_cs_cylinder_layer(              //
-			    layer,                         // layer
-			    &eye_view,                     // eye_view_mat
-			    &world_view_mat_scanout_begin, // world_view_mat
-			    view_index,                    // view_index
-			    cur_layer,                     // cur_layer
-			    cur_image,                     // cur_image
-			    clamp_to_edge,                 // clamp_to_edge
-			    clamp_to_border_black,         // clamp_to_border_black
-			    src_samplers,                  // src_samplers
-			    src_image_views,               // src_image_views
-			    ubo_data,                      // ubo_data
-			    &cur_image);                   // out_cur_image
+			do_cs_cylinder_layer(         //
+			    layer,                    // layer
+			    eye_pose,                 // eye_pose
+			    world_pose_scanout_begin, // world_pose
+			    view_index,               // view_index
+			    cur_layer,                // cur_layer
+			    cur_image,                // cur_image
+			    clamp_to_edge,            // clamp_to_edge
+			    clamp_to_border_black,    // clamp_to_border_black
+			    src_samplers,             // src_samplers
+			    src_image_views,          // src_image_views
+			    ubo_data,                 // ubo_data
+			    &cur_image);              // out_cur_image
 			break;
 		case XRT_LAYER_EQUIRECT2:
-			do_cs_equirect2_layer(             //
-			    layer,                         // layer
-			    &eye_view,                     // eye_view_mat
-			    &world_view_mat_scanout_begin, // world_view_mat
-			    view_index,                    // view_index
-			    cur_layer,                     // cur_layer
-			    cur_image,                     // cur_image
-			    clamp_to_edge,                 // clamp_to_edge
-			    clamp_to_border_black,         // clamp_to_border_black
-			    src_samplers,                  // src_samplers
-			    src_image_views,               // src_image_views
-			    ubo_data,                      // ubo_data
-			    &cur_image);                   // out_cur_image
+			do_cs_equirect2_layer(        //
+			    layer,                    // layer
+			    eye_pose,                 // eye_pose
+			    world_pose_scanout_begin, // world_pose
+			    view_index,               // view_index
+			    cur_layer,                // cur_layer
+			    cur_image,                // cur_image
+			    clamp_to_edge,            // clamp_to_edge
+			    clamp_to_border_black,    // clamp_to_border_black
+			    src_samplers,             // src_samplers
+			    src_image_views,          // src_image_views
+			    ubo_data,                 // ubo_data
+			    &cur_image);              // out_cur_image
 			break;
 		case XRT_LAYER_PROJECTION_DEPTH:
 		case XRT_LAYER_PROJECTION: {
@@ -696,19 +693,19 @@ comp_render_cs_layer(struct render_compute *render,
 			    &cur_image);              // out_cur_image
 		} break;
 		case XRT_LAYER_QUAD: {
-			do_cs_quad_layer(                  //
-			    layer,                         // layer
-			    &eye_view,                     // eye_view_mat
-			    &world_view_mat_scanout_begin, // world_view_mat_scanout_begin
-			    view_index,                    // view_index
-			    cur_layer,                     // cur_layer
-			    cur_image,                     // cur_image
-			    clamp_to_edge,                 // clamp_to_edge
-			    clamp_to_border_black,         // clamp_to_border_black
-			    src_samplers,                  // src_samplers
-			    src_image_views,               // src_image_views
-			    ubo_data,                      // ubo_data
-			    &cur_image);                   // out_cur_image
+			do_cs_quad_layer(             //
+			    layer,                    // layer
+			    eye_pose,                 // eye_pose
+			    world_pose_scanout_begin, // world_pose
+			    view_index,               // view_index
+			    cur_layer,                // cur_layer
+			    cur_image,                // cur_image
+			    clamp_to_edge,            // clamp_to_edge
+			    clamp_to_border_black,    // clamp_to_border_black
+			    src_samplers,             // src_samplers
+			    src_image_views,          // src_image_views
+			    ubo_data,                 // ubo_data
+			    &cur_image);              // out_cur_image
 		} break;
 		default:
 			// Should not get here!
