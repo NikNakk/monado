@@ -42,6 +42,9 @@ struct render_depth_mesh_eye_input
 struct render_depth_mesh_input
 {
 	struct render_depth_mesh_eye_input eyes[2];
+	//! Application layer and predicted scanout times in the same monotonic domain. Zero if unavailable.
+	int64_t source_display_ns;
+	int64_t target_display_ns;
 	//! Optional explicit ASW extrapolation scale (>0 overrides timestamp ratio on reused frames; 0 = auto).
 	float extrapolate_scale;
 };
@@ -63,8 +66,9 @@ render_depth_mesh_fini(struct render_resources *r);
  * single-pass stencil-masked warp (primary -> opposite eye -> rotation fallback)
  * into two warped eye images in `VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL`.
  *
- * Returns false without recording GPU work if:
- * - `XRT_COMPOSITOR_DEPTH_MESH` is off,
+ * False requests ordinary distortion. Fresh frames may still record motion history.
+ * Reasons include:
+ * - `XRT_COMPOSITOR_DEPTH_MESH` and ASW are off,
  * - the submitted frame is fresh AND head translation is below the configured
  *   threshold (zero overhead on on-time frames), or
  * - resource allocation fails (caller safely falls back to rotation-only).

@@ -6,6 +6,11 @@ SPDX-License-Identifier: BSL-1.0
 
 # macOS / PS VR2 Port Status
 
+**20 December 2026** — Experimental stereo ASW remains opt-in.
+[Offscreen graphics checks and GPU timings](macos-psvr2-timing-diagnostics.md#asw-offscreen-checks--20-december-2026)
+cover KosmicKrisp and MoltenVK. Headset cadence and Wine depth delivery
+remain unverified.
+
 **3 December 2026: the foveation image-map work is merged** from
 `integration/foveation-image-maps`. It brings angular profiles through
 threshold-foveation, rate maps and profiles published on Metal swapchain

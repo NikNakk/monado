@@ -1095,11 +1095,14 @@ render_gfx_begin(struct render_gfx *render)
 	    &begin_info);               //
 	VK_CHK_WITH_RET(ret, "vkBeginCommandBuffer", false);
 
+	render->r->gpu_mesh_mode = 0;
+	render->r->gpu_mesh_reused = false;
+	render->r->gpu_mesh_scale = 0.0f;
 	vk->vkCmdResetQueryPool(   //
 	    render->r->cmd,        //
 	    render->r->query_pool, //
 	    0,                     // firstQuery
-	    2);                    // queryCount
+	    render->r->gpu_pass_timing ? 9 : 2); // queryCount
 
 	vk->vkCmdWriteTimestamp(               //
 	    render->r->cmd,                    //
