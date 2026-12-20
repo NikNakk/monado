@@ -29,6 +29,8 @@ both graphics and compute fast paths) uses:
 
 | Variable | Default | Effect |
 | --- | --- | --- |
+| `XRT_COMPOSITOR_ASW_MOTION` | off | `1` activates residual flow on reuse and keeps it warm for 30 dispatches. `force` keeps history warm from the first frame. Eligible stereo projection layers use colour flow or depth-assisted flow when depth is supplied. ASW can use the depth mesh without enabling standalone depth reprojection. |
+| `U_PACING_APP_ASW_MODE` | off | `force` requests a minimum application period of two refreshes. `auto` uses load hysteresis. Pacing alone does not enable synthesis. With motion enabled, forced pacing also keeps flow warm. |
 | `XRT_COMPOSITOR_DEPTH_MESH` | `0` | Enable lazy, cached torn adaptive depth-mesh reprojection with single-pass stencil opposite-eye recovery and `A2B10G10R10` (10-bit SDR) / `RGBA16F` fallback intermediate targets. |
 | `XRT_COMPOSITOR_DEPTH_MESH_DECIMATION` | `2` | Depth mesh decimation (`1` = full depth resolution, `2` = half resolution, nearest valid depth). |
 | `XRT_COMPOSITOR_DEPTH_MESH_MIN_TRANSLATION_MM` | `2.0` | Minimum head translation (mm) to trigger depth mesh on a fresh frame; reused frames always activate it. Set `0` to run on every frame. |
@@ -319,7 +321,7 @@ service. See [results and rejected experiments](macos-compositor-gpu-efficiency.
 | --- | --- |
 | `XRT_MACOS_COMPOSITOR_QUAD_BOUNDS=1` | Conservative per-eye rectangle rejection before quad intersections; unsafe geometry uses full-view bounds. Pixel tests pass; visual acceptance remains pending. |
 | `XRT_MACOS_COMPOSITOR_COMMON_LAYERS=1` | Specialized first-projection-plus-quads shader, selected only without depth, foveation or chroma key; final per-eye inputs otherwise use the generic pipeline. See [scope and results](macos-common-layer-specialization.md). |
-| `XRT_MACOS_GPU_PASS_TIMING=1` | Four additional composition/distortion GPU timestamps. Fence-retired results appear in `compositor_gpu_pass.csv` with `PSVR2_TIMING_TRACE=1`. Path 0: clear; 1: projection fast path; 2: composition plus distortion. Queries add no GPU wait but can perturb execution. |
+| `XRT_MACOS_GPU_PASS_TIMING=1` | Graphics and compute composition/distortion timestamps plus three optional mesh timestamps. See [ASW trace interpretation](macos-psvr2-timing-diagnostics.md#asw-offscreen-checks--20-december-2026). Fence-retired results appear in `compositor_gpu_pass.csv` with `PSVR2_TIMING_TRACE=1`. Path 0: clear; 1: projection fast path; 2: composition plus distortion. Queries add no GPU wait but can perturb execution. |
 
 `XRT_MACOS_SIGNPOST=1` additionally labels Metal copy commands with trace frame
 ID, renderer timeline value and image index for Instruments correlation.
