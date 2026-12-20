@@ -1,0 +1,69 @@
+// Copyright 2026, Nick Kennedy
+// SPDX-License-Identifier: BSL-1.0
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D rawFlow;   // 1/2 mesh res UV velocity + confidence
+layout(set = 0, binding = 1, r32f) uniform readonly image2D currDepth; // mesh res inverse depth
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D filteredFlow;
+
+layout(push_constant) uniform FilterPush
+{
+	ivec2 size;
+	float depthRelTol;
+	float dynThreshLo;
+	float dynThreshHi;
+}
+p;
+
+void
+main()
+{
+	ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(gid, p.size))) {
+		return;
+	}
+
+	float dCenter = imageLoad(currDepth, gid).r;
+	vec2 invSize = 1.0 / vec2(p.size);
+
+	vec2 velSum = vec2(0.0);
+	float velWeight = 0.0;
+	float confSum = 0.0;
+	float spatialSum = 0.0;
+	int movingCount = 0;
+
+	for (int dy = -2; dy <= 2; ++dy) {
+		for (int dx = -2; dx <= 2; ++dx) {
+			ivec2 q = clamp(gid + ivec2(dx * 2, dy * 2), ivec2(0), p.size - 1);
+			float dq = imageLoad(currDepth, q).r;
+			if (dCenter >= 0.0 && dq >= 0.0) {
+				float rel = abs(dq - dCenter) / max(max(dCenter, dq), 1e-4);
+				if (rel > p.depthRelTol) {
+					continue;
+				}
+			}
+			vec3 f = textureLod(rawFlow, (vec2(q) + 0.5) * invSize, 0.0).xyz;
+			float spatial = exp(-0.22 * float(dx * dx + dy * dy));
+			spatialSum += spatial;
+			confSum += f.z * spatial;
+			if (f.z > 0.2 && dot(f.xy, f.xy) > 1e-8) {
+				float w = spatial * f.z;
+				velSum += f.xy * w;
+				velWeight += w;
+				movingCount++;
+			}
+		}
+	}
+
+	vec2 vel = velWeight > 0.0 ? (velSum / velWeight) : vec2(0.0);
+	float meanConf = spatialSum > 0.0 ? (confSum / spatialSum) : 0.0;
+	float conf = movingCount >= 4 ? smoothstep(0.10, 0.35, meanConf) : 0.0;
+	if (conf < 0.2) {
+		vel = vec2(0.0);
+		conf = 0.0;
+	}
+	float dynMask = smoothstep(p.dynThreshLo, p.dynThreshHi, length(vel) * conf);
+	imageStore(filteredFlow, gid, vec4(vel, conf, dynMask));
+}

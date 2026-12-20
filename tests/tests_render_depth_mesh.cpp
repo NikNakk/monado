@@ -11,6 +11,15 @@
 #include <cstring>
 #include <vector>
 
+#ifdef _WIN32
+// MSVC has no setenv; as in tests_pacing.cpp.
+static int
+setenv(const char *name, const char *value, int)
+{
+	return _putenv_s(name, value);
+}
+#endif
+
 namespace {
 
 static float
@@ -281,5 +290,348 @@ TEST_CASE("Depth mesh reprojection lazy activation and opposite-eye disocclusion
 	}
 	vk.vkDestroySampler(vk.device, linear_sampler, nullptr);
 	vk.vkDestroySampler(vk.device, nearest_sampler, nullptr);
+	render_shaders_fini(&shaders, &vk);
+}
+
+TEST_CASE("Depth mesh ASW residual motion extrapolates moving foreground object", "[render_depth_mesh][asw_motion][gpu]")
+{
+	setenv("XRT_COMPOSITOR_DEPTH_MESH", "1", 1);
+	setenv("XRT_COMPOSITOR_DEPTH_MESH_DECIMATION", "1", 1);
+	setenv("XRT_COMPOSITOR_DEPTH_MESH_MIN_TRANSLATION_MM", "2.0", 1);
+	setenv("XRT_COMPOSITOR_DEPTH_MESH_OPPOSITE_EYE", "1", 1);
+	setenv("XRT_COMPOSITOR_ASW_MOTION", "force", 1);
+	struct AswEnvReset
+	{
+		~AswEnvReset() { unsetenv("XRT_COMPOSITOR_ASW_MOTION"); }
+	} env_reset;
+
+	Fixture f;
+	f.init(128, 128);
+	auto &vk = f.vk();
+
+	render_shaders shaders{};
+	REQUIRE(render_shaders_load(&shaders, &vk));
+
+	render_resources r{};
+	r.vk = &vk;
+	r.shaders = &shaders;
+	r.view_count = 2;
+
+	VkSampler linear_sampler{};
+	VkSampler nearest_sampler{};
+	REQUIRE(vk_create_sampler(&vk, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, &linear_sampler) == VK_SUCCESS);
+	REQUIRE(vk_create_sampler_with_filter(&vk, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_FILTER_NEAREST,
+	                                      &nearest_sampler) == VK_SUCCESS);
+
+	const uint32_t W = 128, H = 128;
+	const float near_z = 0.1f, far_z = 100.0f;
+	const float eye_x[2] = {-0.032f, +0.032f};
+	const float fov_angle = 0.78539816339f;
+
+	auto make_frame = [&](float card_x_min, float card_x_max, std::array<Image, 2> &c_imgs,
+	                      std::array<Image, 2> &d_imgs) {
+		for (uint32_t i = 0; i < 2; ++i) {
+			std::vector<uint8_t> rgba(size_t(W) * H * 4);
+			std::vector<float> depth(size_t(W) * H);
+			for (uint32_t y = 0; y < H; ++y) {
+				float ty = 1.0f - 2.0f * (float(y) + 0.5f) / float(H);
+				for (uint32_t x = 0; x < W; ++x) {
+					float tx = -1.0f + 2.0f * (float(x) + 0.5f) / float(W);
+					float wx1 = eye_x[i] + tx * 1.0f;
+					float wy1 = ty * 1.0f;
+					bool on_card =
+					    (wx1 >= card_x_min && wx1 <= card_x_max && wy1 >= -0.35f && wy1 <= 0.35f);
+					size_t idx = size_t(y) * W + x;
+					if (on_card) {
+						int cx = int(floorf((wx1 - card_x_min) * 20.0f));
+						int cy = int(floorf((wy1 + 0.35f) * 20.0f));
+						bool bright = ((cx + cy) & 1) == 0;
+						rgba[idx * 4 + 0] = 240;
+						rgba[idx * 4 + 1] = bright ? 200 : 25;
+						rgba[idx * 4 + 2] = 20;
+						rgba[idx * 4 + 3] = 255;
+						depth[idx] = (far_z * (1.0f - near_z)) / (1.0f * (far_z - near_z));
+					} else {
+						rgba[idx * 4 + 0] = 20;
+						rgba[idx * 4 + 1] = 30;
+						rgba[idx * 4 + 2] = 220;
+						rgba[idx * 4 + 3] = 255;
+						depth[idx] = (far_z * (5.0f - near_z)) / (5.0f * (far_z - near_z));
+					}
+				}
+			}
+			f.create_image(c_imgs[i], {W, H}, VK_FORMAT_R8G8B8A8_UNORM, rgba.data(), rgba.size());
+			f.create_image(d_imgs[i], {W, H}, VK_FORMAT_R32_SFLOAT, depth.data(),
+			               depth.size() * sizeof(float));
+		}
+	};
+
+	std::array<Image, 2> f1_color{}, f1_depth{}, f2_color{}, f2_depth{};
+	// Frame 1: card at [-0.30, +0.10]; Frame 2: card moved right +0.08 to [-0.22, +0.18].
+	make_frame(-0.30f, +0.10f, f1_color, f1_depth);
+	make_frame(-0.22f, +0.18f, f2_color, f2_depth);
+
+	auto make_input = [&](const std::array<Image, 2> &c, const std::array<Image, 2> &d, float alpha) {
+		render_depth_mesh_input in{};
+		in.extrapolate_scale = alpha;
+		for (uint32_t i = 0; i < 2; ++i) {
+			auto &e = in.eyes[i];
+			e.color_sampler = linear_sampler;
+			e.color_view = c[i].view;
+			e.color_norm_rect = {0.0f, 0.0f, 1.0f, 1.0f};
+			e.depth_sampler = nearest_sampler;
+			e.depth_view = d[i].view;
+			e.depth_norm_rect = {0.0f, 0.0f, 1.0f, 1.0f};
+			e.depth_data.min_depth = 0.0f;
+			e.depth_data.max_depth = 1.0f;
+			e.depth_data.near_z = near_z;
+			e.depth_data.far_z = far_z;
+			e.depth_extent = {W, H};
+			e.src_pose.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+			e.src_pose.position = {eye_x[i], 0.0f, 0.0f};
+			e.src_fov = {-fov_angle, fov_angle, fov_angle, -fov_angle};
+			e.target_pose = e.src_pose;
+			e.target_fov = e.src_fov;
+			e.target_extent = {W, H};
+		}
+		return in;
+	};
+
+	VkImageView out_views[2] = {};
+	{
+		auto in1 = make_input(f1_color, f1_depth, 0.0f);
+		auto cmd = f.begin();
+		REQUIRE(render_depth_mesh_run(&r, cmd, &in1, out_views));
+		f.finish(cmd);
+	}
+	{
+		auto in2 = make_input(f2_color, f2_depth, 0.0f);
+		auto cmd = f.begin();
+		REQUIRE(render_depth_mesh_run(&r, cmd, &in2, out_views));
+		f.finish(cmd);
+	}
+	{
+		auto in3 = make_input(f2_color, f2_depth, 1.0f);
+		auto cmd = f.begin();
+		REQUIRE(render_depth_mesh_run(&r, cmd, &in3, out_views));
+		f.finish(cmd);
+	}
+
+	VkImage out_img = render_depth_mesh_get_output_image(&r, 0);
+	VkFormat out_fmt = render_depth_mesh_get_output_format(&r);
+	const size_t bpp = (out_fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32) ? 4 : 8;
+	render_buffer rb{};
+	REQUIRE(render_buffer_init(&vk, &rb, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_memory, size_t(W) * H * bpp) ==
+	        VK_SUCCESS);
+	{
+		auto cmd = f.begin();
+		VkImageMemoryBarrier b{};
+		b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+		b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+		b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+		b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b.image = out_img;
+		b.subresourceRange = color_range;
+		vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+		                        nullptr, 0, nullptr, 1, &b);
+		VkBufferImageCopy copy{};
+		copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+		copy.imageExtent = {W, H, 1};
+		vk.vkCmdCopyImageToBuffer(cmd, out_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, 1, &copy);
+		f.finish(cmd);
+	}
+
+	void *mapped = nullptr;
+	REQUIRE(vk.vkMapMemory(vk.device, rb.memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+	const auto *bytes = static_cast<const uint8_t *>(mapped);
+
+	// Frame 2 right edge (eye 0 at x=-0.032): wx=+0.18 -> u=0.606 -> x=77.5.
+	// Extrapolated +0.08 -> wx=+0.26 -> u=0.646 -> x=82.7.
+	// So x=80, y=64 (BLUE in Frame 2) must now be RED/YELLOW foreground!
+	float rgb[3];
+	unpack_pixel(bytes, out_fmt, size_t(64) * W + 80, rgb);
+	INFO("Extrapolated leading edge (x=80, y=64) rgb=(" << rgb[0] << "," << rgb[1] << "," << rgb[2] << ")");
+	CHECK(rgb[0] > 0.6f);
+	CHECK(rgb[2] < 0.3f);
+
+	// Static background far from the card must remain pure BLUE.
+	unpack_pixel(bytes, out_fmt, size_t(64) * W + 16, rgb);
+	INFO("Static background (x=16, y=64) rgb=(" << rgb[0] << "," << rgb[1] << "," << rgb[2] << ")");
+	CHECK(rgb[2] > 0.7f);
+	CHECK(rgb[0] < 0.3f);
+
+	vk.vkUnmapMemory(vk.device, rb.memory);
+	render_buffer_fini(&vk, &rb);
+	render_depth_mesh_fini(&r);
+	for (uint32_t i = 0; i < 2; ++i) {
+		for (Image *img : {&f1_color[i], &f1_depth[i], &f2_color[i], &f2_depth[i]}) {
+			vk.vkDestroyImageView(vk.device, img->view, nullptr);
+			vk.vkDestroyImage(vk.device, img->image, nullptr);
+			vk.vkFreeMemory(vk.device, img->memory, nullptr);
+		}
+	}
+	vk.vkDestroySampler(vk.device, linear_sampler, nullptr);
+	vk.vkDestroySampler(vk.device, nearest_sampler, nullptr);
+	render_shaders_fini(&shaders, &vk);
+}
+
+TEST_CASE("Color-only ASW 1.0 extrapolates moving foreground without depth", "[render_depth_mesh][asw_color][gpu]")
+{
+	setenv("XRT_COMPOSITOR_ASW_MOTION", "force", 1);
+	struct AswEnvReset
+	{
+		~AswEnvReset() { unsetenv("XRT_COMPOSITOR_ASW_MOTION"); }
+	} env_reset;
+
+	Fixture f;
+	f.init(128, 128);
+	auto &vk = f.vk();
+
+	render_shaders shaders{};
+	REQUIRE(render_shaders_load(&shaders, &vk));
+
+	render_resources r{};
+	r.vk = &vk;
+	r.shaders = &shaders;
+	r.view_count = 2;
+
+	VkSampler linear_sampler{};
+	REQUIRE(vk_create_sampler(&vk, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, &linear_sampler) == VK_SUCCESS);
+
+	const uint32_t W = 128, H = 128;
+	const float eye_x[2] = {-0.032f, +0.032f};
+	const float fov_angle = 0.78539816339f;
+
+	auto make_color_frame = [&](float card_x_min, float card_x_max, std::array<Image, 2> &c_imgs) {
+		for (uint32_t i = 0; i < 2; ++i) {
+			std::vector<uint8_t> rgba(size_t(W) * H * 4);
+			for (uint32_t y = 0; y < H; ++y) {
+				float ty = 1.0f - 2.0f * (float(y) + 0.5f) / float(H);
+				for (uint32_t x = 0; x < W; ++x) {
+					float tx = -1.0f + 2.0f * (float(x) + 0.5f) / float(W);
+					float wx1 = eye_x[i] + tx * 1.0f;
+					float wy1 = ty * 1.0f;
+					bool on_card =
+					    (wx1 >= card_x_min && wx1 <= card_x_max && wy1 >= -0.35f && wy1 <= 0.35f);
+					size_t idx = size_t(y) * W + x;
+					if (on_card) {
+						int cx = int(floorf((wx1 - card_x_min) * 20.0f));
+						int cy = int(floorf((wy1 + 0.35f) * 20.0f));
+						bool bright = ((cx + cy) & 1) == 0;
+						rgba[idx * 4 + 0] = 240;
+						rgba[idx * 4 + 1] = bright ? 200 : 25;
+						rgba[idx * 4 + 2] = 20;
+						rgba[idx * 4 + 3] = 255;
+					} else {
+						rgba[idx * 4 + 0] = 20;
+						rgba[idx * 4 + 1] = 30;
+						rgba[idx * 4 + 2] = 220;
+						rgba[idx * 4 + 3] = 255;
+					}
+				}
+			}
+			f.create_image(c_imgs[i], {W, H}, VK_FORMAT_R8G8B8A8_UNORM, rgba.data(), rgba.size());
+		}
+	};
+
+	std::array<Image, 2> f1_color{}, f2_color{};
+	make_color_frame(-0.30f, +0.10f, f1_color);
+	make_color_frame(-0.22f, +0.18f, f2_color);
+
+	auto make_input = [&](const std::array<Image, 2> &c, float alpha) {
+		render_depth_mesh_input in{};
+		in.extrapolate_scale = alpha;
+		for (uint32_t i = 0; i < 2; ++i) {
+			auto &e = in.eyes[i];
+			e.color_sampler = linear_sampler;
+			e.color_view = c[i].view;
+			e.color_norm_rect = {0.0f, 0.0f, 1.0f, 1.0f};
+			e.depth_view = VK_NULL_HANDLE;
+			e.src_pose.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+			e.src_pose.position = {eye_x[i], 0.0f, 0.0f};
+			e.src_fov = {-fov_angle, fov_angle, fov_angle, -fov_angle};
+			e.target_pose = e.src_pose;
+			e.target_fov = e.src_fov;
+			e.target_extent = {W, H};
+		}
+		return in;
+	};
+
+	VkImageView out_views[2] = {};
+	// Fresh frames in color-only ASW return false (direct distortion renders them untouched) while updating motion.
+	{
+		auto in1 = make_input(f1_color, 0.0f);
+		auto cmd = f.begin();
+		REQUIRE_FALSE(render_depth_mesh_run(&r, cmd, &in1, out_views));
+		f.finish(cmd);
+	}
+	{
+		auto in2 = make_input(f2_color, 0.0f);
+		auto cmd = f.begin();
+		REQUIRE_FALSE(render_depth_mesh_run(&r, cmd, &in2, out_views));
+		f.finish(cmd);
+	}
+	// Reused Frame 3 with alpha = 1.0 returns true and outputs extrapolated color-only ASW!
+	{
+		auto in3 = make_input(f2_color, 1.0f);
+		auto cmd = f.begin();
+		REQUIRE(render_depth_mesh_run(&r, cmd, &in3, out_views));
+		f.finish(cmd);
+	}
+
+	VkImage out_img = render_depth_mesh_get_output_image(&r, 0);
+	VkFormat out_fmt = render_depth_mesh_get_output_format(&r);
+	const size_t bpp = (out_fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32) ? 4 : 8;
+	render_buffer rb{};
+	REQUIRE(render_buffer_init(&vk, &rb, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_memory, size_t(W) * H * bpp) ==
+	        VK_SUCCESS);
+	{
+		auto cmd = f.begin();
+		VkImageMemoryBarrier b{};
+		b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+		b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+		b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+		b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		b.image = out_img;
+		b.subresourceRange = color_range;
+		vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+		                        nullptr, 0, nullptr, 1, &b);
+		VkBufferImageCopy copy{};
+		copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+		copy.imageExtent = {W, H, 1};
+		vk.vkCmdCopyImageToBuffer(cmd, out_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, 1, &copy);
+		f.finish(cmd);
+	}
+
+	void *mapped = nullptr;
+	REQUIRE(vk.vkMapMemory(vk.device, rb.memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+	const auto *bytes = static_cast<const uint8_t *>(mapped);
+
+	float rgb[3];
+	unpack_pixel(bytes, out_fmt, size_t(64) * W + 80, rgb);
+	INFO("Color-only ASW leading edge (x=80, y=64) rgb=(" << rgb[0] << "," << rgb[1] << "," << rgb[2] << ")");
+	CHECK(rgb[0] > 0.6f);
+	CHECK(rgb[2] < 0.3f);
+
+	unpack_pixel(bytes, out_fmt, size_t(64) * W + 16, rgb);
+	INFO("Color-only ASW static bg (x=16, y=64) rgb=(" << rgb[0] << "," << rgb[1] << "," << rgb[2] << ")");
+	CHECK(rgb[2] > 0.7f);
+	CHECK(rgb[0] < 0.3f);
+
+	vk.vkUnmapMemory(vk.device, rb.memory);
+	render_buffer_fini(&vk, &rb);
+	render_depth_mesh_fini(&r);
+	for (uint32_t i = 0; i < 2; ++i) {
+		for (Image *img : {&f1_color[i], &f2_color[i]}) {
+			vk.vkDestroyImageView(vk.device, img->view, nullptr);
+			vk.vkDestroyImage(vk.device, img->image, nullptr);
+			vk.vkFreeMemory(vk.device, img->memory, nullptr);
+		}
+	}
+	vk.vkDestroySampler(vk.device, linear_sampler, nullptr);
 	render_shaders_fini(&shaders, &vk);
 }

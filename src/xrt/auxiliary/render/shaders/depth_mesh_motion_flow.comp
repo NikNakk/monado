@@ -1,0 +1,137 @@
+// Copyright 2026, Nick Kennedy
+// SPDX-License-Identifier: BSL-1.0
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D currLuma;
+layout(set = 0, binding = 1) uniform sampler2D prevValid;
+layout(set = 0, binding = 2) uniform sampler2D coarseFlow;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D outFlow;
+
+layout(push_constant) uniform FlowPush
+{
+	ivec2 size;
+	ivec2 coarseSize;
+	int searchRadius;
+	int hasCoarse;
+	int isFinal;
+	float zeroMargin;
+}
+p;
+
+vec2
+patchCost(vec2 currPos, vec2 prevPos, vec2 invSize)
+{
+	float sad = 0.0;
+	float census = 0.0;
+	float valid = 0.0;
+	const float eps = 0.012;
+
+	float cCenter = textureLod(currLuma, (currPos + 0.5) * invSize, 0.0).r;
+	vec2 pvCenter = textureLod(prevValid, (prevPos + 0.5) * invSize, 0.0).rg;
+	if (pvCenter.y < 0.75) {
+		return vec2(1e6, 0.0);
+	}
+
+	for (int dy = -1; dy <= 1; ++dy) {
+		for (int dx = -1; dx <= 1; ++dx) {
+			vec2 cUV = (currPos + vec2(dx, dy) + 0.5) * invSize;
+			vec2 pUV = (prevPos + vec2(dx, dy) + 0.5) * invSize;
+			if (any(lessThan(pUV, vec2(0.0))) || any(greaterThan(pUV, vec2(1.0)))) {
+				continue;
+			}
+			vec2 pv = textureLod(prevValid, pUV, 0.0).rg;
+			if (pv.y < 0.75) {
+				continue;
+			}
+			float cl = textureLod(currLuma, cUV, 0.0).r;
+			sad += abs(cl - pv.x);
+			float sC = cl - cCenter;
+			float sP = pv.x - pvCenter.x;
+			census += float((sC > eps) != (sP > eps)) + float((sC < -eps) != (sP < -eps));
+			valid += 1.0;
+		}
+	}
+	if (valid < 5.0) {
+		return vec2(1e6, 0.0);
+	}
+	return vec2((sad / valid) + 0.2 * (census / (2.0 * valid)), valid / 9.0);
+}
+
+void
+main()
+{
+	ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(gid, p.size))) {
+		return;
+	}
+
+	vec2 invSize = 1.0 / vec2(p.size);
+	vec2 currPos = vec2(gid);
+
+	vec2 initVel = vec2(0.0);
+	if (p.hasCoarse != 0) {
+		initVel = textureLod(coarseFlow, (currPos + 0.5) * invSize, 0.0).xy * 2.0;
+	}
+
+	vec2 zeroRes = patchCost(currPos, currPos, invSize);
+	float costZero = zeroRes.x;
+
+	vec2 bestVel = vec2(0.0);
+	float bestCost = costZero;
+	float bestValid = zeroRes.y;
+
+	if (p.hasCoarse != 0 && dot(initVel, initVel) > 1e-4) {
+		vec2 r = patchCost(currPos, currPos - initVel, invSize);
+		float c = r.x + 0.001 * length(initVel);
+		if (c < bestCost) {
+			bestCost = c;
+			bestVel = initVel;
+			bestValid = r.y;
+		}
+	}
+
+	int R = p.searchRadius;
+	vec2 baseInt = floor(initVel + 0.5);
+	for (int dy = -R; dy <= R; ++dy) {
+		for (int dx = -R; dx <= R; ++dx) {
+			vec2 cand = baseInt + vec2(dx, dy);
+			if (cand.x == 0.0 && cand.y == 0.0) {
+				continue;
+			}
+			vec2 r = patchCost(currPos, currPos - cand, invSize);
+			float c = r.x + 0.001 * length(cand);
+			if (c < bestCost) {
+				bestCost = c;
+				bestVel = cand;
+				bestValid = r.y;
+			}
+		}
+	}
+
+	if (dot(bestVel, bestVel) > 1e-4 && bestCost < costZero - p.zeroMargin) {
+		float cL = patchCost(currPos, currPos - (bestVel + vec2(-1.0, 0.0)), invSize).x;
+		float cR = patchCost(currPos, currPos - (bestVel + vec2(1.0, 0.0)), invSize).x;
+		float cU = patchCost(currPos, currPos - (bestVel + vec2(0.0, -1.0)), invSize).x;
+		float cD = patchCost(currPos, currPos - (bestVel + vec2(0.0, 1.0)), invSize).x;
+		float c0 = patchCost(currPos, currPos - bestVel, invSize).x;
+		float denomX = cL + cR - 2.0 * c0;
+		float denomY = cU + cD - 2.0 * c0;
+		bestVel += vec2(denomX > 1e-4 ? clamp(0.5 * (cL - cR) / denomX, -0.5, 0.5) : 0.0,
+		                denomY > 1e-4 ? clamp(0.5 * (cU - cD) / denomY, -0.5, 0.5) : 0.0);
+	}
+
+	float conf = 0.0;
+	if (bestCost < costZero - p.zeroMargin && bestCost < 0.35 && bestValid >= 0.55) {
+		float gain = (costZero - bestCost) / max(costZero, 0.04);
+		float quality = 1.0 - smoothstep(0.08, 0.35, bestCost);
+		conf = clamp(gain * quality, 0.0, 1.0);
+	} else {
+		bestVel = vec2(0.0);
+		conf = 0.0;
+	}
+
+	vec2 outVel = (p.isFinal != 0) ? (bestVel * invSize) : bestVel;
+	imageStore(outFlow, gid, vec4(outVel, conf, 0.0));
+}

@@ -32,8 +32,10 @@ constexpr uint8_t kAnchorMagic[8] = {'P', 'A', 'R', 'E', 'V', '1', 0, 0};
 constexpr uint32_t kMinInliers = 10;
 constexpr float kMaxRmseM = 0.07f;
 constexpr float kMinPairBaselineM = 0.15f;
+#ifdef XRT_HAVE_OPENCV
 constexpr int64_t kRelocTimeoutNs = 6LL * 1000 * 1000 * 1000;
 constexpr int64_t kMinFrameIntervalNs = 180LL * 1000 * 1000; // ~5.5 Hz
+#endif
 
 inline struct xrt_vec3
 apply_4dof(const struct xrt_vec3 &p, float cy, float sy, float tx, float ty, float tz)

@@ -10,16 +10,19 @@
 #include "render/render_interface.h"
 
 #include "math/m_api.h"
+#include "os/os_time.h"
 #include "util/u_debug.h"
 #include "util/u_logging.h"
 #include "util/u_misc.h"
 #include "vk/vk_mini_helpers.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define DEPTH_MESH_MERGE_LEVELS 5
 #define DEPTH_MESH_FILL_LEVELS 6
+#define DEPTH_MESH_MOTION_LEVELS 3
 
 DEBUG_GET_ONCE_BOOL_OPTION(depth_mesh, "XRT_COMPOSITOR_DEPTH_MESH", false)
 DEBUG_GET_ONCE_NUM_OPTION(depth_mesh_decimation, "XRT_COMPOSITOR_DEPTH_MESH_DECIMATION", 2)
@@ -62,6 +65,28 @@ struct dm_eye_mesh
 	VkDescriptorSet ingest_set;
 	VkDescriptorSet merge_sets[DEPTH_MESH_MERGE_LEVELS];
 	VkDescriptorSet emit_set;
+
+	// ASW residual optical-flow resources (per eye).
+	struct dm_image motion_field; // mesh_w x mesh_h RGBA16F: (uv_vx, uv_vy, conf, dynMask)
+	struct dm_image prev_luma;
+	struct dm_image curr_luma[DEPTH_MESH_MOTION_LEVELS];
+	struct dm_image prev_valid[DEPTH_MESH_MOTION_LEVELS];
+	struct dm_image flow_lvl[2]; // 0 = 1/2 mesh, 1 = 1/4 mesh
+	struct dm_image prev_z;
+	VkFramebuffer prev_reproj_fb;
+	VkDescriptorSet motion_reproj_set;
+	VkDescriptorSet motion_pyr_sets[DEPTH_MESH_MOTION_LEVELS];
+	VkDescriptorSet motion_flow_sets[2];
+	VkDescriptorSet motion_filt_set;
+	VkDescriptorSet asw_color_reproj_set;
+	VkDescriptorSet asw_color_final_set;
+	bool has_prev_luma;
+	bool has_motion;
+	bool inv_depth_cleared;
+	struct xrt_pose prev_pose;
+	struct xrt_fov prev_fov;
+	int64_t curr_submit_ns;
+	int64_t app_dt_ns;
 
 	struct dm_ingest_key cached_key;
 	uint32_t mesh_w;
@@ -108,7 +133,27 @@ struct render_depth_mesh
 	VkRenderPass fill_render_pass;
 	VkPipeline fill_up_pipe;
 
+	// ASW residual optical-flow pipelines.
+	VkRenderPass motion_reproj_pass;
+	VkPipeline motion_reproj_pipe;
+	VkDescriptorSetLayout motion_pyr_dsl;
+	VkPipelineLayout motion_pyr_pl;
+	VkPipeline motion_pyr_pipe;
+	VkDescriptorSetLayout motion_flow_dsl;
+	VkPipelineLayout motion_flow_pl;
+	VkPipeline motion_flow_pipe;
+	VkDescriptorSetLayout motion_filt_dsl;
+	VkPipelineLayout motion_filt_pl;
+	VkPipeline motion_filt_pipe;
+
+	// Color-only ASW 1.0 pipelines (fallback when app submits no depth layer).
+	VkDescriptorSetLayout asw_color_dsl;
+	VkPipelineLayout asw_color_pl;
+	VkPipeline asw_color_reproj_pipe;
+	VkPipeline asw_color_final_pipe;
+
 	VkSampler nearest_sampler;
+	VkSampler linear_sampler;
 
 	VkExtent2D target_extent;
 	struct dm_image out_color[2];
@@ -126,8 +171,10 @@ struct render_depth_mesh
 
 	// Tracks the last seen submission to detect frame reuse even when depth mesh was skipped.
 	bool has_last_seen;
+	VkImageView last_color_views[2];
 	VkImageView last_depth_views[2];
 	struct xrt_pose last_src_poses[2];
+	uint32_t asw_active_frames;
 };
 
 struct dm_ingest_push
@@ -166,6 +213,33 @@ struct dm_fill_down_push
 	int32_t src_size[2];
 	int32_t dst_size[2];
 	int32_t level;
+};
+
+struct dm_motion_pyr_push
+{
+	float color_rect[4];
+	int32_t dst_size[2];
+	int32_t src_size[2];
+	int32_t mode;
+	int32_t pad;
+};
+
+struct dm_motion_flow_push
+{
+	int32_t size[2];
+	int32_t coarse_size[2];
+	int32_t search_radius;
+	int32_t has_coarse;
+	int32_t is_final;
+	float zero_margin;
+};
+
+struct dm_motion_filt_push
+{
+	int32_t size[2];
+	float depth_rel_tol;
+	float dyn_thresh_lo;
+	float dyn_thresh_hi;
 };
 
 static void
@@ -208,6 +282,23 @@ dm_image_init(struct vk_bundle *vk,
 static void
 dm_eye_mesh_fini(struct vk_bundle *vk, struct dm_eye_mesh *em)
 {
+	D(Framebuffer, em->prev_reproj_fb);
+	dm_image_fini(vk, &em->motion_field);
+	dm_image_fini(vk, &em->prev_luma);
+	for (uint32_t l = 0; l < DEPTH_MESH_MOTION_LEVELS; ++l) {
+		dm_image_fini(vk, &em->curr_luma[l]);
+		dm_image_fini(vk, &em->prev_valid[l]);
+	}
+	for (uint32_t l = 0; l < 2; ++l) {
+		dm_image_fini(vk, &em->flow_lvl[l]);
+	}
+	dm_image_fini(vk, &em->prev_z);
+	em->has_prev_luma = false;
+	em->has_motion = false;
+	em->inv_depth_cleared = false;
+	em->curr_submit_ns = 0;
+	em->app_dt_ns = 0;
+
 	dm_image_fini(vk, &em->inv_depth);
 	dm_image_fini(vk, &em->corners);
 	dm_image_fini(vk, &em->sides);
@@ -277,7 +368,25 @@ dm_destroy(struct vk_bundle *vk, struct render_depth_mesh *dm)
 	D(PipelineLayout, dm->fill_up_pl);
 	D(DescriptorSetLayout, dm->fill_up_dsl);
 
+	D(Pipeline, dm->motion_reproj_pipe);
+	D(RenderPass, dm->motion_reproj_pass);
+	D(Pipeline, dm->motion_pyr_pipe);
+	D(PipelineLayout, dm->motion_pyr_pl);
+	D(DescriptorSetLayout, dm->motion_pyr_dsl);
+	D(Pipeline, dm->motion_flow_pipe);
+	D(PipelineLayout, dm->motion_flow_pl);
+	D(DescriptorSetLayout, dm->motion_flow_dsl);
+	D(Pipeline, dm->motion_filt_pipe);
+	D(PipelineLayout, dm->motion_filt_pl);
+	D(DescriptorSetLayout, dm->motion_filt_dsl);
+
+	D(Pipeline, dm->asw_color_reproj_pipe);
+	D(Pipeline, dm->asw_color_final_pipe);
+	D(PipelineLayout, dm->asw_color_pl);
+	D(DescriptorSetLayout, dm->asw_color_dsl);
+
 	D(Sampler, dm->nearest_sampler);
+	D(Sampler, dm->linear_sampler);
 	D(DescriptorPool, dm->pool);
 	free(dm);
 }
@@ -333,6 +442,8 @@ enum dm_stencil_mode
 	DM_STENCIL_PRIMARY = 0,
 	DM_STENCIL_OPPOSITE = 1,
 	DM_STENCIL_ROTATION = 2,
+	DM_STENCIL_NONE = 3,
+	DM_STENCIL_FULLSCREEN_NONE = 4,
 };
 
 static VkResult
@@ -345,7 +456,7 @@ create_warp_pipeline(struct vk_bundle *vk,
                      enum dm_stencil_mode mode,
                      VkPipeline *out_pipe)
 {
-	bool is_mesh = (mode != DM_STENCIL_ROTATION);
+	bool is_mesh = (mode != DM_STENCIL_ROTATION && mode != DM_STENCIL_FULLSCREEN_NONE);
 	VkPipelineShaderStageCreateInfo stages[2] = {
 	    {
 	        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -419,7 +530,7 @@ create_warp_pipeline(struct vk_bundle *vk,
 	    .depthTestEnable = is_mesh ? VK_TRUE : VK_FALSE,
 	    .depthWriteEnable = is_mesh ? VK_TRUE : VK_FALSE,
 	    .depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL,
-	    .stencilTestEnable = VK_TRUE,
+	    .stencilTestEnable = (mode != DM_STENCIL_NONE && mode != DM_STENCIL_FULLSCREEN_NONE) ? VK_TRUE : VK_FALSE,
 	    .front = st,
 	    .back = st,
 	};
@@ -465,15 +576,15 @@ dm_init_pipelines(struct render_resources *r, struct render_depth_mesh *dm)
 		return VK_ERROR_FEATURE_NOT_PRESENT;
 	}
 
-	// Descriptor pool: 2 ingest + 10 merge + 2 emit + 4 warp + 7 fill_down + 1 fill_up = 26 sets.
+	// Descriptor pool: base 26 sets + 14 motion sets = 40 sets.
 	VkDescriptorPoolSize pool_sizes[3] = {
-	    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 48},
-	    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 144},
-	    {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16},
+	    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 128},
+	    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 224},
+	    {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32},
 	};
 	VkDescriptorPoolCreateInfo pool_ci = {
 	    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-	    .maxSets = 32,
+	    .maxSets = 64,
 	    .poolSizeCount = 3,
 	    .pPoolSizes = pool_sizes,
 	};
@@ -483,6 +594,9 @@ dm_init_pipelines(struct render_resources *r, struct render_depth_mesh *dm)
 	ret = vk_create_sampler_with_filter(vk, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_FILTER_NEAREST,
 	                                    &dm->nearest_sampler);
 	VK_CHK_AND_RET(ret, "vk_create_sampler_with_filter(depth_mesh)");
+	ret = vk_create_sampler_with_filter(vk, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_FILTER_LINEAR,
+	                                    &dm->linear_sampler);
+	VK_CHK_AND_RET(ret, "vk_create_sampler_with_filter(depth_mesh_linear)");
 
 	// 1. Ingest pipeline
 	VkDescriptorSetLayoutBinding ingest_b[4] = {
@@ -558,13 +672,14 @@ dm_init_pipelines(struct render_resources *r, struct render_depth_mesh *dm)
 	VK_CHK_AND_RET(ret, "create_compute_pipeline(emit)");
 
 	// 4. Warp render pass & pipelines
-	VkDescriptorSetLayoutBinding warp_b[4] = {
+	VkDescriptorSetLayoutBinding warp_b[5] = {
 	    {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
 	    {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL},
 	    {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL},
 	    {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL},
+	    {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL},
 	};
-	dsl_ci.bindingCount = 4;
+	dsl_ci.bindingCount = 5;
 	dsl_ci.pBindings = warp_b;
 	ret = vk->vkCreateDescriptorSetLayout(vk->device, &dsl_ci, NULL, &dm->warp_dsl);
 	VK_CHK_AND_RET(ret, "vkCreateDescriptorSetLayout(warp)");
@@ -744,6 +859,124 @@ dm_init_pipelines(struct render_resources *r, struct render_depth_mesh *dm)
 	                           DM_STENCIL_ROTATION, &dm->fill_up_pipe);
 	VK_CHK_AND_RET(ret, "create_warp_pipeline(fill_up)");
 
+	// 7. ASW residual optical-flow render pass & compute pipelines.
+	VkAttachmentDescription mr_atts[2] = {
+	    {
+	        .format = VK_FORMAT_R16G16_SFLOAT,
+	        .samples = VK_SAMPLE_COUNT_1_BIT,
+	        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+	        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+	        .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+	        .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+	        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+	        .finalLayout = VK_IMAGE_LAYOUT_GENERAL,
+	    },
+	    {
+	        .format = VK_FORMAT_D32_SFLOAT,
+	        .samples = VK_SAMPLE_COUNT_1_BIT,
+	        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+	        .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+	        .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+	        .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+	        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+	        .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+	    },
+	};
+	VkRenderPassCreateInfo mr_rp_ci = {
+	    .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+	    .attachmentCount = 2,
+	    .pAttachments = mr_atts,
+	    .subpassCount = 1,
+	    .pSubpasses = &subpass,
+	};
+	ret = vk->vkCreateRenderPass(vk->device, &mr_rp_ci, NULL, &dm->motion_reproj_pass);
+	VK_CHK_AND_RET(ret, "vkCreateRenderPass(motion_reproj)");
+	ret = create_warp_pipeline(vk, r->pipeline_cache, dm->motion_reproj_pass, dm->warp_pl,
+	                           r->shaders->depth_mesh_warp_vert, r->shaders->depth_mesh_motion_luma_frag,
+	                           DM_STENCIL_NONE, &dm->motion_reproj_pipe);
+	VK_CHK_AND_RET(ret, "create_warp_pipeline(motion_reproj)");
+
+	VkDescriptorSetLayoutBinding mpyr_b[4] = {
+	    {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	    {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	    {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	    {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	};
+	dsl_ci.bindingCount = 4;
+	dsl_ci.pBindings = mpyr_b;
+	ret = vk->vkCreateDescriptorSetLayout(vk->device, &dsl_ci, NULL, &dm->motion_pyr_dsl);
+	VK_CHK_AND_RET(ret, "vkCreateDescriptorSetLayout(motion_pyr)");
+	VkPushConstantRange mpyr_pc = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(struct dm_motion_pyr_push)};
+	pl_ci.pSetLayouts = &dm->motion_pyr_dsl;
+	pl_ci.pushConstantRangeCount = 1;
+	pl_ci.pPushConstantRanges = &mpyr_pc;
+	ret = vk->vkCreatePipelineLayout(vk->device, &pl_ci, NULL, &dm->motion_pyr_pl);
+	VK_CHK_AND_RET(ret, "vkCreatePipelineLayout(motion_pyr)");
+	ret = create_compute_pipeline(vk, r->pipeline_cache, r->shaders->depth_mesh_motion_pyramid_comp,
+	                              dm->motion_pyr_pl, &dm->motion_pyr_pipe);
+	VK_CHK_AND_RET(ret, "create_compute_pipeline(motion_pyr)");
+
+	VkDescriptorSetLayoutBinding mflow_b[4] = {
+	    {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	    {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	    {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	    {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	};
+	dsl_ci.bindingCount = 4;
+	dsl_ci.pBindings = mflow_b;
+	ret = vk->vkCreateDescriptorSetLayout(vk->device, &dsl_ci, NULL, &dm->motion_flow_dsl);
+	VK_CHK_AND_RET(ret, "vkCreateDescriptorSetLayout(motion_flow)");
+	VkPushConstantRange mflow_pc = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(struct dm_motion_flow_push)};
+	pl_ci.pSetLayouts = &dm->motion_flow_dsl;
+	pl_ci.pPushConstantRanges = &mflow_pc;
+	ret = vk->vkCreatePipelineLayout(vk->device, &pl_ci, NULL, &dm->motion_flow_pl);
+	VK_CHK_AND_RET(ret, "vkCreatePipelineLayout(motion_flow)");
+	ret = create_compute_pipeline(vk, r->pipeline_cache, r->shaders->depth_mesh_motion_flow_comp,
+	                              dm->motion_flow_pl, &dm->motion_flow_pipe);
+	VK_CHK_AND_RET(ret, "create_compute_pipeline(motion_flow)");
+
+	VkDescriptorSetLayoutBinding mfilt_b[3] = {
+	    {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	    {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	    {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	};
+	dsl_ci.bindingCount = 3;
+	dsl_ci.pBindings = mfilt_b;
+	ret = vk->vkCreateDescriptorSetLayout(vk->device, &dsl_ci, NULL, &dm->motion_filt_dsl);
+	VK_CHK_AND_RET(ret, "vkCreateDescriptorSetLayout(motion_filt)");
+	VkPushConstantRange mfilt_pc = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(struct dm_motion_filt_push)};
+	pl_ci.pSetLayouts = &dm->motion_filt_dsl;
+	pl_ci.pPushConstantRanges = &mfilt_pc;
+	ret = vk->vkCreatePipelineLayout(vk->device, &pl_ci, NULL, &dm->motion_filt_pl);
+	VK_CHK_AND_RET(ret, "vkCreatePipelineLayout(motion_filt)");
+	ret = create_compute_pipeline(vk, r->pipeline_cache, r->shaders->depth_mesh_motion_filter_comp,
+	                              dm->motion_filt_pl, &dm->motion_filt_pipe);
+	VK_CHK_AND_RET(ret, "create_compute_pipeline(motion_filt)");
+
+	// 8. Color-only ASW 1.0 pipelines (fallback when app submits no depth layer).
+	VkDescriptorSetLayoutBinding aswc_b[2] = {
+	    {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+	    {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+	};
+	dsl_ci.bindingCount = 2;
+	dsl_ci.pBindings = aswc_b;
+	ret = vk->vkCreateDescriptorSetLayout(vk->device, &dsl_ci, NULL, &dm->asw_color_dsl);
+	VK_CHK_AND_RET(ret, "vkCreateDescriptorSetLayout(asw_color)");
+	VkPushConstantRange aswc_pc = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(struct dm_warp_push)};
+	pl_ci.pSetLayouts = &dm->asw_color_dsl;
+	pl_ci.pushConstantRangeCount = 1;
+	pl_ci.pPushConstantRanges = &aswc_pc;
+	ret = vk->vkCreatePipelineLayout(vk->device, &pl_ci, NULL, &dm->asw_color_pl);
+	VK_CHK_AND_RET(ret, "vkCreatePipelineLayout(asw_color)");
+	ret = create_warp_pipeline(vk, r->pipeline_cache, dm->motion_reproj_pass, dm->asw_color_pl,
+	                           r->shaders->fullscreen_vert, r->shaders->depth_mesh_asw_color_frag,
+	                           DM_STENCIL_FULLSCREEN_NONE, &dm->asw_color_reproj_pipe);
+	VK_CHK_AND_RET(ret, "create_warp_pipeline(asw_color_reproj)");
+	ret = create_warp_pipeline(vk, r->pipeline_cache, dm->render_pass, dm->asw_color_pl,
+	                           r->shaders->fullscreen_vert, r->shaders->depth_mesh_asw_color_frag,
+	                           DM_STENCIL_FULLSCREEN_NONE, &dm->asw_color_final_pipe);
+	VK_CHK_AND_RET(ret, "create_warp_pipeline(asw_color_final)");
+
 	// Allocate all descriptor sets once.
 	VkDescriptorSetAllocateInfo ai = {
 	    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -770,6 +1003,28 @@ dm_init_pipelines(struct render_resources *r, struct render_depth_mesh *dm)
 		ai.pSetLayouts = &dm->fill_down_dsl;
 		ret = vk->vkAllocateDescriptorSets(vk->device, &ai, &dm->fill_down_l0_sets[eye]);
 		VK_CHK_AND_RET(ret, "vkAllocateDescriptorSets(fill_down_l0)");
+
+		ai.pSetLayouts = &dm->warp_dsl;
+		ret = vk->vkAllocateDescriptorSets(vk->device, &ai, &dm->eyes[eye].motion_reproj_set);
+		VK_CHK_AND_RET(ret, "vkAllocateDescriptorSets(motion_reproj)");
+		ai.pSetLayouts = &dm->motion_pyr_dsl;
+		for (uint32_t l = 0; l < DEPTH_MESH_MOTION_LEVELS; ++l) {
+			ret = vk->vkAllocateDescriptorSets(vk->device, &ai, &dm->eyes[eye].motion_pyr_sets[l]);
+			VK_CHK_AND_RET(ret, "vkAllocateDescriptorSets(motion_pyr)");
+		}
+		ai.pSetLayouts = &dm->motion_flow_dsl;
+		for (uint32_t l = 0; l < 2; ++l) {
+			ret = vk->vkAllocateDescriptorSets(vk->device, &ai, &dm->eyes[eye].motion_flow_sets[l]);
+			VK_CHK_AND_RET(ret, "vkAllocateDescriptorSets(motion_flow)");
+		}
+		ai.pSetLayouts = &dm->motion_filt_dsl;
+		ret = vk->vkAllocateDescriptorSets(vk->device, &ai, &dm->eyes[eye].motion_filt_set);
+		VK_CHK_AND_RET(ret, "vkAllocateDescriptorSets(motion_filt)");
+		ai.pSetLayouts = &dm->asw_color_dsl;
+		ret = vk->vkAllocateDescriptorSets(vk->device, &ai, &dm->eyes[eye].asw_color_reproj_set);
+		VK_CHK_AND_RET(ret, "vkAllocateDescriptorSets(asw_color_reproj)");
+		ret = vk->vkAllocateDescriptorSets(vk->device, &ai, &dm->eyes[eye].asw_color_final_set);
+		VK_CHK_AND_RET(ret, "vkAllocateDescriptorSets(asw_color_final)");
 	}
 	ai.pSetLayouts = &dm->fill_down_dsl;
 	for (uint32_t l = 0; l < DEPTH_MESH_FILL_LEVELS - 1; ++l) {
@@ -929,7 +1184,8 @@ dm_ensure_eye_mesh(struct vk_bundle *vk,
 	VkExtent2D ext = {w, h};
 	const VkImageUsageFlags storage = VK_IMAGE_USAGE_STORAGE_BIT;
 	VkResult ret;
-	ret = dm_image_init(vk, &em->inv_depth, ext, VK_FORMAT_R32_SFLOAT, storage, VK_IMAGE_ASPECT_COLOR_BIT);
+	ret = dm_image_init(vk, &em->inv_depth, ext, VK_FORMAT_R32_SFLOAT, storage | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+	                    VK_IMAGE_ASPECT_COLOR_BIT);
 	VK_CHK_AND_RET(ret, "dm_image_init(inv_depth)");
 	ret = dm_image_init(vk, &em->corners, ext, VK_FORMAT_R32G32B32A32_SFLOAT, storage, VK_IMAGE_ASPECT_COLOR_BIT);
 	VK_CHK_AND_RET(ret, "dm_image_init(corners)");
@@ -1038,19 +1294,159 @@ dm_ensure_eye_mesh(struct vk_bundle *vk,
 	};
 	vk->vkUpdateDescriptorSets(vk->device, 8, ew, 0, NULL);
 
-	// Bind this eye's mesh buffers to both its primary warp set (warp_sets[eye][0])
+	// Bind this eye's mesh buffers + motion_field to both its primary warp set (warp_sets[eye][0])
 	// and the other eye's opposite-eye warp set (warp_sets[1 - eye][1]).
-	VkDescriptorSet targets[2] = {dm->warp_sets[eye][0], dm->warp_sets[1 - eye][1]};
-	for (uint32_t t = 0; t < 2; ++t) {
-		VkWriteDescriptorSet ww[3] = {
+	const VkImageUsageFlags m_cs = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+	ret = dm_image_init(vk, &em->motion_field, ext, VK_FORMAT_R16G16B16A16_SFLOAT,
+	                    m_cs | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+	VK_CHK_AND_RET(ret, "dm_image_init(motion_field)");
+	cmd_transition_general(vk, cmd, em->motion_field.image);
+	VkClearColorValue zero_clear = {{0.0f, 0.0f, 0.0f, 0.0f}};
+	VkImageSubresourceRange full_range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+	vk->vkCmdClearColorImage(cmd, em->motion_field.image, VK_IMAGE_LAYOUT_GENERAL, &zero_clear, 1, &full_range);
+
+	ret = dm_image_init(vk, &em->prev_luma, ext, VK_FORMAT_R16_SFLOAT,
+	                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+	VK_CHK_AND_RET(ret, "dm_image_init(prev_luma)");
+	cmd_transition_general(vk, cmd, em->prev_luma.image);
+
+	VkExtent2D m_ext = ext;
+	for (uint32_t l = 0; l < DEPTH_MESH_MOTION_LEVELS; ++l) {
+		ret = dm_image_init(vk, &em->curr_luma[l], m_ext, VK_FORMAT_R16_SFLOAT,
+		                    m_cs | (l == 0 ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0), VK_IMAGE_ASPECT_COLOR_BIT);
+		VK_CHK_AND_RET(ret, "dm_image_init(curr_luma)");
+		cmd_transition_general(vk, cmd, em->curr_luma[l].image);
+		ret = dm_image_init(vk, &em->prev_valid[l], m_ext, VK_FORMAT_R16G16_SFLOAT,
+		                    m_cs | (l == 0 ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0), VK_IMAGE_ASPECT_COLOR_BIT);
+		VK_CHK_AND_RET(ret, "dm_image_init(prev_valid)");
+		cmd_transition_general(vk, cmd, em->prev_valid[l].image);
+		if (l > 0) {
+			ret = dm_image_init(vk, &em->flow_lvl[l - 1], m_ext, VK_FORMAT_R16G16B16A16_SFLOAT, m_cs,
+			                    VK_IMAGE_ASPECT_COLOR_BIT);
+			VK_CHK_AND_RET(ret, "dm_image_init(flow_lvl)");
+			cmd_transition_general(vk, cmd, em->flow_lvl[l - 1].image);
+		}
+		m_ext.width = (m_ext.width + 1) / 2;
+		m_ext.height = (m_ext.height + 1) / 2;
+		if (m_ext.width == 0) m_ext.width = 1;
+		if (m_ext.height == 0) m_ext.height = 1;
+	}
+
+	ret = dm_image_init(vk, &em->prev_z, ext, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+	                    VK_IMAGE_ASPECT_DEPTH_BIT);
+	VK_CHK_AND_RET(ret, "dm_image_init(prev_z)");
+	VkImageView mr_atts[2] = {em->prev_valid[0].view, em->prev_z.view};
+	VkFramebufferCreateInfo mr_fb = {
+	    .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+	    .renderPass = dm->motion_reproj_pass,
+	    .attachmentCount = 2,
+	    .pAttachments = mr_atts,
+	    .width = w,
+	    .height = h,
+	    .layers = 1,
+	};
+	ret = vk->vkCreateFramebuffer(vk->device, &mr_fb, NULL, &em->prev_reproj_fb);
+	VK_CHK_AND_RET(ret, "vkCreateFramebuffer(motion_reproj)");
+
+	VkDescriptorImageInfo mf_info = {dm->linear_sampler, em->motion_field.view, VK_IMAGE_LAYOUT_GENERAL};
+	VkDescriptorImageInfo pl_info = {dm->linear_sampler, em->prev_luma.view, VK_IMAGE_LAYOUT_GENERAL};
+	VkDescriptorSet targets[3] = {dm->warp_sets[eye][0], dm->warp_sets[1 - eye][1], em->motion_reproj_set};
+	for (uint32_t t = 0; t < 3; ++t) {
+		VkWriteDescriptorSet ww[4] = {
 		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, targets[t], 1, 0, 1,
 		     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &cor_info, NULL, NULL},
 		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, targets[t], 2, 0, 1,
 		     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sid_info, NULL, NULL},
 		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, targets[t], 3, 0, 1,
 		     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &list_bi, NULL},
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, targets[t], 4, 0, 1,
+		     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &mf_info, NULL, NULL},
 		};
-		vk->vkUpdateDescriptorSets(vk->device, 3, ww, 0, NULL);
+		vk->vkUpdateDescriptorSets(vk->device, 4, ww, 0, NULL);
+	}
+	VkWriteDescriptorSet mr_b0 = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->motion_reproj_set, 0, 0, 1,
+	                              VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &pl_info, NULL, NULL};
+	vk->vkUpdateDescriptorSets(vk->device, 1, &mr_b0, 0, NULL);
+
+	// Motion pyramid descriptor sets (l=0 binding 0 updated per frame with color_view).
+	{
+		VkDescriptorImageInfo pv0 = {dm->linear_sampler, em->prev_valid[0].view, VK_IMAGE_LAYOUT_GENERAL};
+		VkDescriptorImageInfo cl0 = {VK_NULL_HANDLE, em->curr_luma[0].view, VK_IMAGE_LAYOUT_GENERAL};
+		VkDescriptorImageInfo pv1 = {VK_NULL_HANDLE, em->prev_valid[1].view, VK_IMAGE_LAYOUT_GENERAL};
+		VkWriteDescriptorSet pw[3] = {
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->motion_pyr_sets[0], 1, 0, 1,
+		     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &pv0, NULL, NULL},
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->motion_pyr_sets[0], 2, 0, 1,
+		     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &cl0, NULL, NULL},
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->motion_pyr_sets[0], 3, 0, 1,
+		     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &pv1, NULL, NULL},
+		};
+		vk->vkUpdateDescriptorSets(vk->device, 3, pw, 0, NULL);
+	}
+	for (uint32_t l = 1; l < DEPTH_MESH_MOTION_LEVELS; ++l) {
+		VkDescriptorImageInfo sc = {dm->linear_sampler, em->curr_luma[l - 1].view, VK_IMAGE_LAYOUT_GENERAL};
+		VkDescriptorImageInfo sp = {dm->linear_sampler, em->prev_valid[l - 1].view, VK_IMAGE_LAYOUT_GENERAL};
+		VkDescriptorImageInfo dc = {VK_NULL_HANDLE, em->curr_luma[l].view, VK_IMAGE_LAYOUT_GENERAL};
+		VkDescriptorImageInfo dp = {VK_NULL_HANDLE, em->prev_valid[l].view, VK_IMAGE_LAYOUT_GENERAL};
+		VkWriteDescriptorSet pw[4] = {
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->motion_pyr_sets[l], 0, 0, 1,
+		     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &sc, NULL, NULL},
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->motion_pyr_sets[l], 1, 0, 1,
+		     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &sp, NULL, NULL},
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->motion_pyr_sets[l], 2, 0, 1,
+		     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dc, NULL, NULL},
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->motion_pyr_sets[l], 3, 0, 1,
+		     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dp, NULL, NULL},
+		};
+		vk->vkUpdateDescriptorSets(vk->device, 4, pw, 0, NULL);
+	}
+
+	// Motion flow sets: [0] = 1/2 mesh (coarse = flow_lvl[1]), [1] = 1/4 mesh (dummy coarse = flow_lvl[0]).
+	for (uint32_t f = 0; f < 2; ++f) {
+		uint32_t pyr_l = f + 1;
+		VkDescriptorImageInfo cl = {dm->linear_sampler, em->curr_luma[pyr_l].view, VK_IMAGE_LAYOUT_GENERAL};
+		VkDescriptorImageInfo pv = {dm->linear_sampler, em->prev_valid[pyr_l].view, VK_IMAGE_LAYOUT_GENERAL};
+		VkDescriptorImageInfo cf = {dm->linear_sampler, em->flow_lvl[1 - f].view, VK_IMAGE_LAYOUT_GENERAL};
+		VkDescriptorImageInfo of = {VK_NULL_HANDLE, em->flow_lvl[f].view, VK_IMAGE_LAYOUT_GENERAL};
+		VkWriteDescriptorSet fw[4] = {
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->motion_flow_sets[f], 0, 0, 1,
+		     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cl, NULL, NULL},
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->motion_flow_sets[f], 1, 0, 1,
+		     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &pv, NULL, NULL},
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->motion_flow_sets[f], 2, 0, 1,
+		     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cf, NULL, NULL},
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->motion_flow_sets[f], 3, 0, 1,
+		     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &of, NULL, NULL},
+		};
+		vk->vkUpdateDescriptorSets(vk->device, 4, fw, 0, NULL);
+	}
+
+	// Motion filter set: flow_lvl[0] + inv_depth -> motion_field.
+	{
+		VkDescriptorImageInfo rf = {dm->linear_sampler, em->flow_lvl[0].view, VK_IMAGE_LAYOUT_GENERAL};
+		VkDescriptorImageInfo mf_out = {VK_NULL_HANDLE, em->motion_field.view, VK_IMAGE_LAYOUT_GENERAL};
+		VkWriteDescriptorSet flw[3] = {
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->motion_filt_set, 0, 0, 1,
+		     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &rf, NULL, NULL},
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->motion_filt_set, 1, 0, 1,
+		     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &inv_info, NULL, NULL},
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->motion_filt_set, 2, 0, 1,
+		     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &mf_out, NULL, NULL},
+		};
+		vk->vkUpdateDescriptorSets(vk->device, 3, flw, 0, NULL);
+	}
+
+	// Color-only ASW 1.0 descriptor sets.
+	{
+		VkWriteDescriptorSet cw[3] = {
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->asw_color_reproj_set, 0, 0, 1,
+		     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &pl_info, NULL, NULL},
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->asw_color_reproj_set, 1, 0, 1,
+		     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &mf_info, NULL, NULL},
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->asw_color_final_set, 1, 0, 1,
+		     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &mf_info, NULL, NULL},
+		};
+		vk->vkUpdateDescriptorSets(vk->device, 3, cw, 0, NULL);
 	}
 
 	em->mesh_w = w;
@@ -1119,6 +1515,33 @@ render_depth_mesh_enabled(void)
 	return debug_get_bool_option_depth_mesh();
 }
 
+bool
+render_depth_mesh_asw_motion_enabled(void)
+{
+	const char *v = getenv("XRT_COMPOSITOR_ASW_MOTION");
+	return v != NULL &&
+	       (strcmp(v, "1") == 0 || strcmp(v, "true") == 0 || strcmp(v, "on") == 0 || strcmp(v, "force") == 0);
+}
+
+static bool
+render_depth_mesh_asw_forced(void)
+{
+	const char *v = getenv("XRT_COMPOSITOR_ASW_MOTION");
+	if (v != NULL && strcmp(v, "force") == 0) {
+		return true;
+	}
+	const char *p = getenv("U_PACING_APP_ASW_MODE");
+	return p != NULL && strcmp(p, "force") == 0;
+}
+
+static void
+fill_target_to_source_rot(const struct xrt_pose *src_pose, const struct xrt_pose *dst_pose, float out_col_major[16])
+{
+	struct xrt_pose src_rot = {.orientation = src_pose->orientation, .position = {0, 0, 0}};
+	struct xrt_pose dst_rot = {.orientation = dst_pose->orientation, .position = {0, 0, 0}};
+	fill_source_to_target(&dst_rot, &src_rot, out_col_major);
+}
+
 void
 render_depth_mesh_fini(struct render_resources *r)
 {
@@ -1152,15 +1575,24 @@ render_depth_mesh_run(struct render_resources *r,
                       const struct render_depth_mesh_input *in,
                       VkImageView out_views[2])
 {
-	if (!render_depth_mesh_enabled() || r == NULL || r->view_count != 2 || in == NULL) {
+	const bool asw_motion = render_depth_mesh_asw_motion_enabled();
+	const bool depth_mesh_on = render_depth_mesh_enabled();
+	if ((!depth_mesh_on && !asw_motion) || r == NULL || r->view_count != 2 || in == NULL) {
 		return false;
 	}
+	bool has_depth = true;
 	for (uint32_t i = 0; i < 2; ++i) {
-		if (in->eyes[i].depth_view == VK_NULL_HANDLE || in->eyes[i].color_view == VK_NULL_HANDLE ||
-		    in->eyes[i].depth_extent.width < 32 || in->eyes[i].depth_extent.height < 32 ||
-		    in->eyes[i].target_extent.width == 0 || in->eyes[i].target_extent.height == 0) {
+		if (in->eyes[i].color_view == VK_NULL_HANDLE || in->eyes[i].target_extent.width == 0 ||
+		    in->eyes[i].target_extent.height == 0) {
 			return false;
 		}
+		if (in->eyes[i].depth_view == VK_NULL_HANDLE || in->eyes[i].depth_extent.width < 32 ||
+		    in->eyes[i].depth_extent.height < 32) {
+			has_depth = false;
+		}
+	}
+	if (!has_depth && !asw_motion) {
+		return false;
 	}
 
 	if (r->depth_mesh == NULL) {
@@ -1181,7 +1613,9 @@ render_depth_mesh_run(struct render_resources *r,
 	}
 
 	// Lazy activation: run only on reused frames or when head translation exceeds threshold.
-	bool reused = dm->has_last_seen && dm->last_depth_views[0] == in->eyes[0].depth_view &&
+	bool reused = dm->has_last_seen && dm->last_color_views[0] == in->eyes[0].color_view &&
+	              dm->last_color_views[1] == in->eyes[1].color_view &&
+	              dm->last_depth_views[0] == in->eyes[0].depth_view &&
 	              dm->last_depth_views[1] == in->eyes[1].depth_view &&
 	              pose_equal(&dm->last_src_poses[0], &in->eyes[0].src_pose) &&
 	              pose_equal(&dm->last_src_poses[1], &in->eyes[1].src_pose);
@@ -1199,13 +1633,29 @@ render_depth_mesh_run(struct render_resources *r,
 
 	dm->has_last_seen = true;
 	for (uint32_t i = 0; i < 2; ++i) {
+		dm->last_color_views[i] = in->eyes[i].color_view;
 		dm->last_depth_views[i] = in->eyes[i].depth_view;
 		dm->last_src_poses[i] = in->eyes[i].src_pose;
 	}
 
+	// On-time zero-overhead gate: only keep ASW motion estimation warm when ASW is forced,
+	// explicitly requested (extrapolate_scale > 0), or a frame was recently reused.
+	if (asw_motion && (reused || in->extrapolate_scale > 0.0f || render_depth_mesh_asw_forced())) {
+		dm->asw_active_frames = 30;
+	} else if (dm->asw_active_frames > 0) {
+		dm->asw_active_frames--;
+	}
+	const bool run_asw_motion = asw_motion && (dm->asw_active_frames > 0);
+
 	const float min_trans_m = debug_get_float_option_depth_mesh_min_translation_mm() * 0.001f;
-	if (!reused && max_trans < min_trans_m) {
-		return false;
+	if (!has_depth) {
+		if (!run_asw_motion) {
+			return false;
+		}
+	} else {
+		if (!reused && !run_asw_motion && max_trans < min_trans_m) {
+			return false;
+		}
 	}
 
 	struct vk_bundle *vk = r->vk;
@@ -1228,14 +1678,196 @@ render_depth_mesh_run(struct render_resources *r,
 	}
 
 	// Stage 1: Per-eye ingest (skipped on cache hit for reused frames).
+	// When ASW motion is enabled, Pass 0 runs BEFORE ingest while `em` still holds the
+	// previous frame's adaptive mesh (or rotation-only ATW when !has_depth), then Passes 1-3
+	// estimate residual flow after ingest.
 	bool any_ingested = false;
+	int64_t now_ns = os_monotonic_get_ns();
 	for (uint32_t eye = 0; eye < 2; ++eye) {
 		const struct render_depth_mesh_eye_input *e = &in->eyes[eye];
-		uint32_t mw = (e->depth_extent.width + decimation - 1) / decimation;
-		uint32_t mh = (e->depth_extent.height + decimation - 1) / decimation;
+		uint32_t mw = has_depth ? ((e->depth_extent.width + decimation - 1) / decimation)
+		                        : ((target_ext.width + 3) / 4);
+		uint32_t mh = has_depth ? ((e->depth_extent.height + decimation - 1) / decimation)
+		                        : ((target_ext.height + 3) / 4);
+		if (mw < 32) mw = 32;
+		if (mh < 32) mh = 32;
 		if (dm_ensure_eye_mesh(vk, cmd, dm, eye, mw, mh) != VK_SUCCESS) {
 			dm->failed = true;
 			return false;
+		}
+
+		struct dm_eye_mesh *em = &dm->eyes[eye];
+		if (!has_depth) {
+			if (reused) {
+				continue;
+			}
+			// Color-only ASW 1.0: clear inv_depth to -1.0 once so motion_filter skips depth edges.
+			if (!em->inv_depth_cleared) {
+				VkClearColorValue neg_one = {{-1.0f, -1.0f, -1.0f, -1.0f}};
+				VkImageSubresourceRange rng = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+				vk->vkCmdClearColorImage(cmd, em->inv_depth.image, VK_IMAGE_LAYOUT_GENERAL, &neg_one, 1,
+				                         &rng);
+				cmd_mem_barrier(vk, cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+				                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+				                VK_ACCESS_SHADER_READ_BIT);
+				em->inv_depth_cleared = true;
+			}
+
+			bool can_estimate_motion = run_asw_motion && em->has_prev_luma;
+			if (can_estimate_motion) {
+				// Pass 0 (color-only): rotation-only ATW of prev_luma into current pose.
+				VkViewport mvp = {0.0f, 0.0f, (float)mw, (float)mh, 0.0f, 1.0f};
+				VkRect2D msc = {{0, 0}, {mw, mh}};
+				VkClearValue mclears[2] = {0};
+				VkRenderPassBeginInfo mrp = {
+				    .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+				    .renderPass = dm->motion_reproj_pass,
+				    .framebuffer = em->prev_reproj_fb,
+				    .renderArea = msc,
+				    .clearValueCount = 2,
+				    .pClearValues = mclears,
+				};
+				struct dm_warp_push mp;
+				fill_target_to_source_rot(&em->prev_pose, &e->src_pose, mp.source_to_target);
+				fill_fov_tangents(&em->prev_fov, mp.source_fov);
+				fill_fov_tangents(&e->src_fov, mp.target_fov);
+				mp.color_rect[0] = 0.0f;
+				mp.color_rect[1] = 0.0f;
+				mp.color_rect[2] = 1.0f;
+				mp.color_rect[3] = 1.0f;
+				mp.grid[0] = 0.0f; // alpha
+				mp.grid[1] = 0.0f; // mode 0 = lumaValid
+				mp.grid[2] = 1.0f / (float)mw;
+				mp.grid[3] = 1.0f / (float)mh;
+				vk->vkCmdBeginRenderPass(cmd, &mrp, VK_SUBPASS_CONTENTS_INLINE);
+				vk->vkCmdSetViewport(cmd, 0, 1, &mvp);
+				vk->vkCmdSetScissor(cmd, 0, 1, &msc);
+				vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dm->asw_color_reproj_pipe);
+				vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dm->asw_color_pl, 0,
+				                            1, &em->asw_color_reproj_set, 0, NULL);
+				vk->vkCmdPushConstants(cmd, dm->asw_color_pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+				                       sizeof(mp), &mp);
+				vk->vkCmdDraw(cmd, 3, 1, 0, 0);
+				vk->vkCmdEndRenderPass(cmd);
+				cmd_mem_barrier(vk, cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+				                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+			}
+
+			// Passes 1-3: extract curr_luma, run residual flow, snapshot prev_luma.
+			VkDescriptorImageInfo c_di = {
+			    .sampler = e->color_sampler,
+			    .imageView = e->color_view,
+			    .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			};
+			VkWriteDescriptorSet c_w = {
+			    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+			    .dstSet = em->motion_pyr_sets[0],
+			    .dstBinding = 0,
+			    .descriptorCount = 1,
+			    .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+			    .pImageInfo = &c_di,
+			};
+			vk->vkUpdateDescriptorSets(vk->device, 1, &c_w, 0, NULL);
+
+			vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dm->motion_pyr_pipe);
+			struct dm_motion_pyr_push pp0 = {
+			    .color_rect = {e->color_norm_rect.x, e->color_norm_rect.y, e->color_norm_rect.w,
+			                   e->color_norm_rect.h},
+			    .dst_size = {(int32_t)mw, (int32_t)mh},
+			    .src_size = {(int32_t)mw, (int32_t)mh},
+			    .mode = 0,
+			    .pad = 0,
+			};
+			vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dm->motion_pyr_pl, 0, 1,
+			                            &em->motion_pyr_sets[0], 0, NULL);
+			vk->vkCmdPushConstants(cmd, dm->motion_pyr_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp0),
+			                       &pp0);
+			vk->vkCmdDispatch(cmd, (mw + 7) / 8, (mh + 7) / 8, 1);
+			cmd_mem_barrier(vk, cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+			                VK_ACCESS_SHADER_WRITE_BIT,
+			                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+
+			if (can_estimate_motion) {
+				for (uint32_t l = 1; l < DEPTH_MESH_MOTION_LEVELS; ++l) {
+					struct dm_motion_pyr_push ppl = {
+					    .dst_size = {(int32_t)em->curr_luma[l].extent.width,
+					                 (int32_t)em->curr_luma[l].extent.height},
+					    .src_size = {(int32_t)em->curr_luma[l - 1].extent.width,
+					                 (int32_t)em->curr_luma[l - 1].extent.height},
+					    .mode = 1,
+					    .pad = 0,
+					};
+					vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+					                            dm->motion_pyr_pl, 0, 1, &em->motion_pyr_sets[l], 0,
+					                            NULL);
+					vk->vkCmdPushConstants(cmd, dm->motion_pyr_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+					                       sizeof(ppl), &ppl);
+					vk->vkCmdDispatch(cmd, (em->curr_luma[l].extent.width + 7) / 8,
+					                  (em->curr_luma[l].extent.height + 7) / 8, 1);
+					cmd_mem_barrier(vk, cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+					                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+					                VK_ACCESS_SHADER_READ_BIT);
+				}
+				vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dm->motion_flow_pipe);
+				const int32_t radii[2] = {1, 3};
+				const float margins[2] = {0.012f, 0.015f};
+				for (int32_t f = 1; f >= 0; --f) {
+					uint32_t fw = em->flow_lvl[f].extent.width;
+					uint32_t fh = em->flow_lvl[f].extent.height;
+					struct dm_motion_flow_push fp = {
+					    .size = {(int32_t)fw, (int32_t)fh},
+					    .coarse_size = {f == 0 ? (int32_t)em->flow_lvl[1].extent.width : 0,
+					                    f == 0 ? (int32_t)em->flow_lvl[1].extent.height : 0},
+					    .search_radius = radii[f],
+					    .has_coarse = (f == 0) ? 1 : 0,
+					    .is_final = (f == 0) ? 1 : 0,
+					    .zero_margin = margins[f],
+					};
+					vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+					                            dm->motion_flow_pl, 0, 1, &em->motion_flow_sets[f], 0,
+					                            NULL);
+					vk->vkCmdPushConstants(cmd, dm->motion_flow_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+					                       sizeof(fp), &fp);
+					vk->vkCmdDispatch(cmd, (fw + 7) / 8, (fh + 7) / 8, 1);
+					cmd_mem_barrier(vk, cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+					                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+					                VK_ACCESS_SHADER_READ_BIT);
+				}
+				vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dm->motion_filt_pipe);
+				struct dm_motion_filt_push flp = {
+				    .size = {(int32_t)mw, (int32_t)mh},
+				    .depth_rel_tol = 0.08f,
+				    .dyn_thresh_lo = 0.002f,
+				    .dyn_thresh_hi = 0.008f,
+				};
+				vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dm->motion_filt_pl, 0,
+				                            1, &em->motion_filt_set, 0, NULL);
+				vk->vkCmdPushConstants(cmd, dm->motion_filt_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+				                       sizeof(flp), &flp);
+				vk->vkCmdDispatch(cmd, (mw + 7) / 8, (mh + 7) / 8, 1);
+				cmd_mem_barrier(vk, cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+				                VK_ACCESS_SHADER_READ_BIT);
+				em->has_motion = true;
+			}
+
+			VkImageCopy cp = {
+			    .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+			    .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+			    .extent = {mw, mh, 1},
+			};
+			vk->vkCmdCopyImage(cmd, em->curr_luma[0].image, VK_IMAGE_LAYOUT_GENERAL, em->prev_luma.image,
+			                   VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+			em->prev_pose = e->src_pose;
+			em->prev_fov = e->src_fov;
+			if (em->curr_submit_ns > 0 && now_ns > em->curr_submit_ns) {
+				em->app_dt_ns = now_ns - em->curr_submit_ns;
+			}
+			em->curr_submit_ns = now_ns;
+			em->has_prev_luma = true;
+			continue;
 		}
 
 		struct dm_ingest_key key = {
@@ -1252,10 +1884,54 @@ render_depth_mesh_run(struct render_resources *r,
 		    .decimation = decimation,
 		};
 
-		struct dm_eye_mesh *em = &dm->eyes[eye];
 		if (ingest_key_matches(&em->cached_key, &key)) {
 			continue;
 		}
+
+		// Pass 0 (ASW): warp previous frame's intact adaptive mesh + prev_luma into current pose.
+		bool can_estimate_motion = run_asw_motion && em->has_prev_luma && em->cached_key.valid;
+		if (can_estimate_motion) {
+			VkViewport mvp = {0.0f, 0.0f, (float)mw, (float)mh, 0.0f, 1.0f};
+			VkRect2D msc = {{0, 0}, {mw, mh}};
+			VkClearValue mclears[2] = {0};
+			VkRenderPassBeginInfo mrp = {
+			    .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+			    .renderPass = dm->motion_reproj_pass,
+			    .framebuffer = em->prev_reproj_fb,
+			    .renderArea = msc,
+			    .clearValueCount = 2,
+			    .pClearValues = mclears,
+			};
+			struct dm_warp_push mp;
+			fill_source_to_target(&em->prev_pose, &e->src_pose, mp.source_to_target);
+			fill_fov_tangents(&em->prev_fov, mp.source_fov);
+			fill_fov_tangents(&e->src_fov, mp.target_fov);
+			mp.color_rect[0] = 0.0f;
+			mp.color_rect[1] = 0.0f;
+			mp.color_rect[2] = 1.0f;
+			mp.color_rect[3] = 1.0f;
+			mp.grid[0] = (float)mw;
+			mp.grid[1] = (float)mh;
+			mp.grid[2] = 0.05f;
+			mp.grid[3] = 0.0f;
+			vk->vkCmdBeginRenderPass(cmd, &mrp, VK_SUBPASS_CONTENTS_INLINE);
+			vk->vkCmdSetViewport(cmd, 0, 1, &mvp);
+			vk->vkCmdSetScissor(cmd, 0, 1, &msc);
+			vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dm->motion_reproj_pipe);
+			vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dm->warp_pl, 0, 1,
+			                            &em->motion_reproj_set, 0, NULL);
+			vk->vkCmdPushConstants(cmd, dm->warp_pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+			                       0, sizeof(mp), &mp);
+			dm->cmd_draw_indirect(cmd, em->draw_args.buffer, 0, 1, sizeof(VkDrawIndirectCommand));
+			vk->vkCmdEndRenderPass(cmd);
+			cmd_mem_barrier(vk, cmd,
+			                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+			                    VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+			                VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+			                VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+		}
+
 		em->cached_key = key;
 		any_ingested = true;
 
@@ -1335,6 +2011,193 @@ render_depth_mesh_run(struct render_resources *r,
 		                            NULL);
 		vk->vkCmdPushConstants(cmd, dm->emit_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ep), &ep);
 		vk->vkCmdDispatch(cmd, (((mw + 1) / 2) + 15) / 16, (((mh + 1) / 2) + 15) / 16, 1);
+
+		// Passes 1-3 (ASW): extract curr_luma, run residual flow when previous frame existed, save prev_luma.
+		if (run_asw_motion) {
+			VkDescriptorImageInfo c_di = {
+			    .sampler = e->color_sampler,
+			    .imageView = e->color_view,
+			    .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			};
+			VkWriteDescriptorSet c_w = {
+			    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+			    .dstSet = em->motion_pyr_sets[0],
+			    .dstBinding = 0,
+			    .descriptorCount = 1,
+			    .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+			    .pImageInfo = &c_di,
+			};
+			vk->vkUpdateDescriptorSets(vk->device, 1, &c_w, 0, NULL);
+
+			vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dm->motion_pyr_pipe);
+			struct dm_motion_pyr_push pp0 = {
+			    .color_rect = {e->color_norm_rect.x, e->color_norm_rect.y, e->color_norm_rect.w,
+			                   e->color_norm_rect.h},
+			    .dst_size = {(int32_t)mw, (int32_t)mh},
+			    .src_size = {(int32_t)mw, (int32_t)mh},
+			    .mode = 0,
+			    .pad = 0,
+			};
+			vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dm->motion_pyr_pl, 0, 1,
+			                            &em->motion_pyr_sets[0], 0, NULL);
+			vk->vkCmdPushConstants(cmd, dm->motion_pyr_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pp0), &pp0);
+			vk->vkCmdDispatch(cmd, (mw + 7) / 8, (mh + 7) / 8, 1);
+			cmd_mem_barrier(vk, cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+			                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+
+			if (can_estimate_motion) {
+				for (uint32_t l = 1; l < DEPTH_MESH_MOTION_LEVELS; ++l) {
+					struct dm_motion_pyr_push ppl = {
+					    .dst_size = {(int32_t)em->curr_luma[l].extent.width,
+					                 (int32_t)em->curr_luma[l].extent.height},
+					    .src_size = {(int32_t)em->curr_luma[l - 1].extent.width,
+					                 (int32_t)em->curr_luma[l - 1].extent.height},
+					    .mode = 1,
+					    .pad = 0,
+					};
+					vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+					                            dm->motion_pyr_pl, 0, 1, &em->motion_pyr_sets[l], 0,
+					                            NULL);
+					vk->vkCmdPushConstants(cmd, dm->motion_pyr_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+					                       sizeof(ppl), &ppl);
+					vk->vkCmdDispatch(cmd, (em->curr_luma[l].extent.width + 7) / 8,
+					                  (em->curr_luma[l].extent.height + 7) / 8, 1);
+					cmd_mem_barrier(vk, cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+					                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+					                VK_ACCESS_SHADER_READ_BIT);
+				}
+
+				vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dm->motion_flow_pipe);
+				const int32_t radii[2] = {1, 3};
+				const float margins[2] = {0.012f, 0.015f};
+				for (int32_t f = 1; f >= 0; --f) {
+					uint32_t fw = em->flow_lvl[f].extent.width;
+					uint32_t fh = em->flow_lvl[f].extent.height;
+					struct dm_motion_flow_push fp = {
+					    .size = {(int32_t)fw, (int32_t)fh},
+					    .coarse_size = {f == 0 ? (int32_t)em->flow_lvl[1].extent.width : 0,
+					                    f == 0 ? (int32_t)em->flow_lvl[1].extent.height : 0},
+					    .search_radius = radii[f],
+					    .has_coarse = (f == 0) ? 1 : 0,
+					    .is_final = (f == 0) ? 1 : 0,
+					    .zero_margin = margins[f],
+					};
+					vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+					                            dm->motion_flow_pl, 0, 1, &em->motion_flow_sets[f], 0,
+					                            NULL);
+					vk->vkCmdPushConstants(cmd, dm->motion_flow_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+					                       sizeof(fp), &fp);
+					vk->vkCmdDispatch(cmd, (fw + 7) / 8, (fh + 7) / 8, 1);
+					cmd_mem_barrier(vk, cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+					                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+					                VK_ACCESS_SHADER_READ_BIT);
+				}
+
+				vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dm->motion_filt_pipe);
+				struct dm_motion_filt_push flp = {
+				    .size = {(int32_t)mw, (int32_t)mh},
+				    .depth_rel_tol = 0.08f,
+				    .dyn_thresh_lo = 0.002f,
+				    .dyn_thresh_hi = 0.008f,
+				};
+				vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dm->motion_filt_pl, 0,
+				                            1, &em->motion_filt_set, 0, NULL);
+				vk->vkCmdPushConstants(cmd, dm->motion_filt_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+				                       sizeof(flp), &flp);
+				vk->vkCmdDispatch(cmd, (mw + 7) / 8, (mh + 7) / 8, 1);
+				em->has_motion = true;
+			}
+
+			// Snapshot curr_luma[0] -> prev_luma for next fresh frame.
+			VkImageCopy cp = {
+			    .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+			    .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+			    .extent = {mw, mh, 1},
+			};
+			vk->vkCmdCopyImage(cmd, em->curr_luma[0].image, VK_IMAGE_LAYOUT_GENERAL, em->prev_luma.image,
+			                   VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+			em->prev_pose = e->src_pose;
+			em->prev_fov = e->src_fov;
+			if (em->curr_submit_ns > 0 && now_ns > em->curr_submit_ns) {
+				em->app_dt_ns = now_ns - em->curr_submit_ns;
+			}
+			em->curr_submit_ns = now_ns;
+			em->has_prev_luma = true;
+		}
+	}
+
+	// Color-only ASW 1.0: on fresh frames (unless explicit extrapolate_scale > 0), return false so
+	// Monado's direct distortion renders the fresh frame untouched with zero extra resample.
+	if (!has_depth) {
+		if (!reused && in->extrapolate_scale <= 0.0f) {
+			return false;
+		}
+		if (!dm->eyes[0].has_motion || !dm->eyes[1].has_motion) {
+			return false;
+		}
+		VkViewport vp = {0.0f, 0.0f, (float)target_ext.width, (float)target_ext.height, 0.0f, 1.0f};
+		VkRect2D scissor = {{0, 0}, target_ext};
+		VkClearValue clears[2] = {0};
+		for (uint32_t eye = 0; eye < 2; ++eye) {
+			const struct render_depth_mesh_eye_input *te = &in->eyes[eye];
+			struct dm_eye_mesh *em = &dm->eyes[eye];
+			VkDescriptorImageInfo ci = {
+			    .sampler = te->color_sampler,
+			    .imageView = te->color_view,
+			    .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			};
+			VkWriteDescriptorSet cw = {
+			    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+			    .dstSet = em->asw_color_final_set,
+			    .dstBinding = 0,
+			    .descriptorCount = 1,
+			    .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+			    .pImageInfo = &ci,
+			};
+			vk->vkUpdateDescriptorSets(vk->device, 1, &cw, 0, NULL);
+
+			float alpha = 0.0f;
+			if (in->extrapolate_scale > 0.0f) {
+				alpha = in->extrapolate_scale;
+			} else if (em->app_dt_ns > 0 && now_ns > em->curr_submit_ns) {
+				float ratio = (float)(now_ns - em->curr_submit_ns) / (float)em->app_dt_ns;
+				alpha = (ratio > 1.25f) ? 1.25f : (ratio < 0.0f ? 0.0f : ratio);
+			}
+
+			struct dm_warp_push cp;
+			fill_target_to_source_rot(&te->src_pose, &te->target_pose, cp.source_to_target);
+			fill_fov_tangents(&te->src_fov, cp.source_fov);
+			fill_fov_tangents(&te->target_fov, cp.target_fov);
+			cp.color_rect[0] = te->color_norm_rect.x;
+			cp.color_rect[1] = te->color_norm_rect.y;
+			cp.color_rect[2] = te->color_norm_rect.w;
+			cp.color_rect[3] = te->color_norm_rect.h;
+			cp.grid[0] = alpha;
+			cp.grid[1] = 1.0f; // mode 1 = color ATW+ASW
+			cp.grid[2] = 1.0f / (float)target_ext.width;
+			cp.grid[3] = 1.0f / (float)target_ext.height;
+
+			VkRenderPassBeginInfo rp_bi = {
+			    .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+			    .renderPass = dm->render_pass,
+			    .framebuffer = dm->framebuffers[eye],
+			    .renderArea = scissor,
+			    .clearValueCount = 2,
+			    .pClearValues = clears,
+			};
+			vk->vkCmdBeginRenderPass(cmd, &rp_bi, VK_SUBPASS_CONTENTS_INLINE);
+			vk->vkCmdSetViewport(cmd, 0, 1, &vp);
+			vk->vkCmdSetScissor(cmd, 0, 1, &scissor);
+			vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dm->asw_color_final_pipe);
+			vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dm->asw_color_pl, 0, 1,
+			                            &em->asw_color_final_set, 0, NULL);
+			vk->vkCmdPushConstants(cmd, dm->asw_color_pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(cp), &cp);
+			vk->vkCmdDraw(cmd, 3, 1, 0, 0);
+			vk->vkCmdEndRenderPass(cmd);
+			out_views[eye] = dm->out_color[eye].view;
+		}
+		return true;
 	}
 
 	if (any_ingested) {
@@ -1384,6 +2247,16 @@ render_depth_mesh_run(struct render_resources *r,
 		vk->vkCmdSetViewport(cmd, 0, 1, &vp);
 		vk->vkCmdSetScissor(cmd, 0, 1, &scissor);
 
+		float alpha = 0.0f;
+		if (asw_motion && dm->eyes[eye].has_motion) {
+			if (in->extrapolate_scale > 0.0f) {
+				alpha = in->extrapolate_scale;
+			} else if (reused && dm->eyes[eye].app_dt_ns > 0 && now_ns > dm->eyes[eye].curr_submit_ns) {
+				float ratio = (float)(now_ns - dm->eyes[eye].curr_submit_ns) / (float)dm->eyes[eye].app_dt_ns;
+				alpha = (ratio > 1.25f) ? 1.25f : (ratio < 0.0f ? 0.0f : ratio);
+			}
+		}
+
 		// Draw 1: Primary adaptive mesh (writes stencil bit 0).
 		struct dm_warp_push wp;
 		fill_source_to_target(&te->src_pose, &te->target_pose, wp.source_to_target);
@@ -1396,7 +2269,7 @@ render_depth_mesh_run(struct render_resources *r,
 		wp.grid[0] = (float)dm->eyes[eye].mesh_w;
 		wp.grid[1] = (float)dm->eyes[eye].mesh_h;
 		wp.grid[2] = 0.05f; // reversed-Z near plane (5 cm)
-		wp.grid[3] = 0.0f;
+		wp.grid[3] = alpha;
 
 		vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dm->primary_pipe);
 		vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dm->warp_pl, 0, 1,
@@ -1420,7 +2293,7 @@ render_depth_mesh_run(struct render_resources *r,
 			owp.grid[0] = (float)dm->eyes[opp].mesh_w;
 			owp.grid[1] = (float)dm->eyes[opp].mesh_h;
 			owp.grid[2] = 0.05f;
-			owp.grid[3] = 0.0f;
+			owp.grid[3] = (alpha > 0.0f) ? -1.0f : 0.0f;
 
 			vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dm->opposite_pipe);
 			vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dm->warp_pl, 0, 1,

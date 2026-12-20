@@ -25,7 +25,6 @@
 #include "os/os_time.h"
 
 #include "qwerty_device.h"
-#include <stdatomic.h>
 #include <stdlib.h>
 
 #include <stdio.h>
@@ -39,7 +38,7 @@
 #define SPRINT_STEPS 5            // Amount of MOVEMENT_SPEED_STEPs to increase when sprinting
 
 // The desktop input provider has one registered keyboard handler per process.
-static atomic_uint_fast64_t desktop_system_passthrough_count;
+static xrt_atomic_s64_t desktop_system_passthrough_count; // MSVC C has no stdatomic.h.
 
 // clang-format off
 // Values copied from u_device_setup_tracking_origins. CONTROLLER relative to HMD.
@@ -337,7 +336,7 @@ static uint64_t
 qwerty_hmd_get_system_passthrough_toggle_count(struct xrt_device *xd)
 {
 	(void)xd;
-	return atomic_load_explicit(&desktop_system_passthrough_count, memory_order_relaxed);
+	return (uint64_t)xrt_atomic_s64_load(&desktop_system_passthrough_count);
 }
 
 struct qwerty_hmd *
@@ -459,7 +458,7 @@ qwerty_desktop_input(void *ctx, const struct u_desktop_input_event *event)
 {
 	struct qwerty_system *qs = (struct qwerty_system *)ctx;
 	if (event->type == U_DESKTOP_INPUT_KEY_DOWN && event->key == 0x13 && !event->repeat) { // USB HID P
-		atomic_fetch_add_explicit(&desktop_system_passthrough_count, 1, memory_order_relaxed);
+		xrt_atomic_s64_inc_return(&desktop_system_passthrough_count);
 		return;
 	}
 	struct qwerty_device *default_qdev = qs->hmd != NULL ? &qs->hmd->base : &qs->rctrl->base;
@@ -550,7 +549,7 @@ qwerty_system_create(struct qwerty_hmd *qhmd,
 
 	// SIMULATED_DESKTOP: take input from the window that shows the output.
 	if (u_desktop_pose_enabled()) {
-		atomic_store_explicit(&desktop_system_passthrough_count, 0, memory_order_relaxed);
+		xrt_atomic_s64_store(&desktop_system_passthrough_count, 0);
 		u_desktop_input_register(qwerty_desktop_input, qs);
 	}
 
