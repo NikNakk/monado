@@ -872,6 +872,8 @@ crg_distortion_fast_path(struct render_gfx *render,
 	if (data->type == XRT_LAYER_PROJECTION && d->do_timewarp && render_depth_mesh_asw_motion_enabled() &&
 	    d->target.view_count == 2) {
 		struct render_depth_mesh_input dmi = XRT_STRUCT_INIT;
+		dmi.source_display_ns = data->timestamp;
+		dmi.target_display_ns = d->target_display_ns;
 		for (uint32_t i = 0; i < 2; ++i) {
 			struct render_depth_mesh_eye_input *e = &dmi.eyes[i];
 			e->color_sampler = md.views[i].src_sampler;
@@ -895,9 +897,11 @@ crg_distortion_fast_path(struct render_gfx *render,
 		}
 	}
 
-	if (data->type == XRT_LAYER_PROJECTION_DEPTH && d->do_timewarp && render_depth_mesh_enabled() &&
-	    d->target.view_count == 2) {
+	if (data->type == XRT_LAYER_PROJECTION_DEPTH && d->do_timewarp && d->target.view_count == 2 &&
+	    (render_depth_mesh_enabled() || render_depth_mesh_asw_motion_enabled())) {
 		struct render_depth_mesh_input dmi = XRT_STRUCT_INIT;
+		dmi.source_display_ns = data->timestamp;
+		dmi.target_display_ns = d->target_display_ns;
 		bool depth_ok = true;
 		for (uint32_t i = 0; i < 2; ++i) {
 			const struct xrt_layer_projection_view_data *vd = NULL;
@@ -1168,6 +1172,15 @@ err_layer:
 
 
 
+static void
+crg_pass_timestamp(struct render_gfx *render, uint32_t query)
+{
+	if (render->r->gpu_pass_timing) {
+		render->r->vk->vkCmdWriteTimestamp(render->r->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+		                                   render->r->query_pool, query);
+	}
+}
+
 void
 comp_render_gfx_dispatch(struct render_gfx *render,
                          const struct comp_layer *layers,
@@ -1192,6 +1205,13 @@ comp_render_gfx_dispatch(struct render_gfx *render,
 
 	// We want to read from the images afterwards.
 	VkImageLayout transition_to = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+	crg_pass_timestamp(render, 2);
+	render->r->gpu_pass_path = layer_count == 0 ? 0 : fast_path ? 1 : 2;
+	if (fast_path || layer_count == 0) {
+		crg_pass_timestamp(render, 3);
+		crg_pass_timestamp(render, 4);
+	}
 
 	// The compositor only sets fast_path with two layers for an eligible quad-view pair.
 	if (fast_path && layer_count == 2) {
@@ -1242,6 +1262,8 @@ comp_render_gfx_dispatch(struct render_gfx *render,
 		/*
 		 * Distortion.
 		 */
+		crg_pass_timestamp(render, 3);
+		crg_pass_timestamp(render, 4);
 		crg_distortion_after_squash( //
 		    render,                  //
 		    d);
@@ -1252,4 +1274,5 @@ comp_render_gfx_dispatch(struct render_gfx *render,
 		    render,       //
 		    d);           //
 	}
+	crg_pass_timestamp(render, 5);
 }

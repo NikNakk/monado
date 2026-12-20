@@ -1301,21 +1301,25 @@ renderer_wait_for_last_fence(struct comp_renderer *r)
 			}
 			uint64_t composition_ns = 0;
 			uint64_t distortion_ns = 0;
-			if (r->settings->use_compute &&
-			    render_resources_get_pass_durations(&r->c->nr, &composition_ns, &distortion_ns)) {
+			uint64_t ingest_ns = 0;
+			uint64_t warp_ns = 0;
+			if (render_resources_get_pass_durations(&r->c->nr, &composition_ns, &distortion_ns,
+			                                       &ingest_ns, &warp_ns)) {
 				if (r->compositor_gpu_pass_trace == NULL) {
 					r->compositor_gpu_pass_trace =
 					    u_timing_trace_open("compositor_gpu_pass", 64 * 1024);
 					if (r->compositor_gpu_pass_trace != NULL) {
-						fputs("frame_id,path,composition_ns,distortion_ns,feedback_ns\n",
+						fputs("frame_id,path,composition_ns,distortion_ns,feedback_ns,mesh_mode,reused,ingest_ns,warp_ns,motion_scale\n",
 						      r->compositor_gpu_pass_trace);
 					}
 				}
 				if (r->compositor_gpu_pass_trace != NULL) {
-					fprintf(r->compositor_gpu_pass_trace, "%lld,%u,%llu,%llu,%llu\n",
+					fprintf(r->compositor_gpu_pass_trace, "%lld,%u,%llu,%llu,%llu,%u,%u,%llu,%llu,%.4f\n",
 					        (long long)r->fenced_frame_id, r->c->nr.gpu_pass_path,
 					        (unsigned long long)composition_ns, (unsigned long long)distortion_ns,
-					        (unsigned long long)os_monotonic_get_ns());
+					        (unsigned long long)os_monotonic_get_ns(), r->c->nr.gpu_mesh_mode,
+					        (unsigned)r->c->nr.gpu_mesh_reused, (unsigned long long)ingest_ns,
+					        (unsigned long long)warp_ns, r->c->nr.gpu_mesh_scale);
 					if (!u_timing_trace_fully_buffered()) {
 						fflush(r->compositor_gpu_pass_trace);
 					}
@@ -1991,6 +1995,7 @@ comp_renderer_draw(struct comp_renderer *r)
 	}
 	renderer_release_pending_frame(r);
 
+	frame_state.data.target_display_ns = c->frame.rendering.predicted_display_time_ns;
 	struct u_gpu_trace_cpu_interval dispatch_begin_ns = renderer_stage_begin(r, "draw_dispatch");
 	if (use_compute) {
 		if (render_compute_init(&render_c, &c->nr)) {

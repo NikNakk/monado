@@ -172,6 +172,7 @@ struct comp_render_view_data
  */
 struct comp_render_dispatch_data
 {
+	int64_t target_display_ns;
 	struct comp_render_view_data views[XRT_MAX_VIEWS];
 
 	/*!

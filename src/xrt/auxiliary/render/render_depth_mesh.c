@@ -23,6 +23,8 @@
 #define DEPTH_MESH_MERGE_LEVELS 5
 #define DEPTH_MESH_FILL_LEVELS 6
 #define DEPTH_MESH_MOTION_LEVELS 3
+// Stop predicting object motion during stalls, while retaining ordinary head reprojection.
+#define ASW_HISTORY_LIMIT_NS 100000000
 
 DEBUG_GET_ONCE_BOOL_OPTION(depth_mesh, "XRT_COMPOSITOR_DEPTH_MESH", false)
 DEBUG_GET_ONCE_NUM_OPTION(depth_mesh_decimation, "XRT_COMPOSITOR_DEPTH_MESH_DECIMATION", 2)
@@ -175,6 +177,8 @@ struct render_depth_mesh
 	VkImageView last_depth_views[2];
 	struct xrt_pose last_src_poses[2];
 	uint32_t asw_active_frames;
+	int64_t last_source_ns;
+	bool last_has_depth;
 };
 
 struct dm_ingest_push
@@ -1569,15 +1573,30 @@ render_depth_mesh_get_output_format(const struct render_resources *r)
 	return r->depth_mesh->color_format;
 }
 
-bool
-render_depth_mesh_run(struct render_resources *r,
-                      VkCommandBuffer cmd,
-                      const struct render_depth_mesh_input *in,
-                      VkImageView out_views[2])
+static float
+motion_scale(const struct render_depth_mesh_input *in, const struct dm_eye_mesh *em, bool reused, int64_t target_ns)
+{
+	if (!em->has_motion || (in->source_display_ns > 0 && in->target_display_ns > 0 &&
+	                        target_ns - in->source_display_ns > ASW_HISTORY_LIMIT_NS)) {
+		return 0.0f;
+	}
+	if (in->extrapolate_scale > 0.0f) {
+		return in->extrapolate_scale;
+	}
+	if (!reused || em->app_dt_ns <= 0 || target_ns <= em->curr_submit_ns) {
+		return 0.0f;
+	}
+	return fminf(1.25f, (float)(target_ns - em->curr_submit_ns) / (float)em->app_dt_ns);
+}
+
+static bool
+dm_run(struct render_resources *r,
+       VkCommandBuffer cmd,
+       const struct render_depth_mesh_input *in,
+       VkImageView out_views[2])
 {
 	const bool asw_motion = render_depth_mesh_asw_motion_enabled();
-	const bool depth_mesh_on = render_depth_mesh_enabled();
-	if ((!depth_mesh_on && !asw_motion) || r == NULL || r->view_count != 2 || in == NULL) {
+	if (r == NULL || r->view_count != 2 || in == NULL) {
 		return false;
 	}
 	bool has_depth = true;
@@ -1591,7 +1610,8 @@ render_depth_mesh_run(struct render_resources *r,
 			has_depth = false;
 		}
 	}
-	if (!has_depth && !asw_motion) {
+	const bool depth_mesh_on = has_depth && render_depth_mesh_enabled();
+	if (!depth_mesh_on && !asw_motion) {
 		return false;
 	}
 
@@ -1613,7 +1633,11 @@ render_depth_mesh_run(struct render_resources *r,
 	}
 
 	// Lazy activation: run only on reused frames or when head translation exceeds threshold.
-	bool reused = dm->has_last_seen && dm->last_color_views[0] == in->eyes[0].color_view &&
+	const bool timed = in->source_display_ns > 0 && in->target_display_ns > 0;
+	const int64_t source_ns = timed ? in->source_display_ns : 0;
+	// A static head and recycled image views do not imply a repeated submission.
+	bool reused = dm->has_last_seen && source_ns == dm->last_source_ns && has_depth == dm->last_has_depth &&
+	              dm->last_color_views[0] == in->eyes[0].color_view &&
 	              dm->last_color_views[1] == in->eyes[1].color_view &&
 	              dm->last_depth_views[0] == in->eyes[0].depth_view &&
 	              dm->last_depth_views[1] == in->eyes[1].depth_view &&
@@ -1631,6 +1655,13 @@ render_depth_mesh_run(struct render_resources *r,
 		}
 	}
 
+	// Invalidate both the adaptive mesh and flow when switching sources or after a long pause.
+	const bool discontinuity = dm->has_last_seen &&
+	                           (has_depth != dm->last_has_depth || timed != (dm->last_source_ns > 0) ||
+	                            (timed && !reused && (source_ns <= dm->last_source_ns ||
+	                                                  source_ns - dm->last_source_ns > ASW_HISTORY_LIMIT_NS)));
+	dm->last_source_ns = source_ns;
+	dm->last_has_depth = has_depth;
 	dm->has_last_seen = true;
 	for (uint32_t i = 0; i < 2; ++i) {
 		dm->last_color_views[i] = in->eyes[i].color_view;
@@ -1648,14 +1679,24 @@ render_depth_mesh_run(struct render_resources *r,
 	const bool run_asw_motion = asw_motion && (dm->asw_active_frames > 0);
 
 	const float min_trans_m = debug_get_float_option_depth_mesh_min_translation_mm() * 0.001f;
-	if (!has_depth) {
-		if (!run_asw_motion) {
-			return false;
+	for (uint32_t i = 0; i < 2; ++i) {
+		struct dm_eye_mesh *em = &dm->eyes[i];
+		if (discontinuity || (!reused && !run_asw_motion)) {
+			em->cached_key.valid = false;
 		}
-	} else {
-		if (!reused && !run_asw_motion && max_trans < min_trans_m) {
-			return false;
+		if (discontinuity || !run_asw_motion) {
+			em->has_prev_luma = false;
+			em->has_motion = false;
+			em->curr_submit_ns = 0;
+			em->app_dt_ns = 0;
 		}
+		if (has_depth) {
+			em->inv_depth_cleared = false;
+		}
+	}
+
+	if (!run_asw_motion && (!depth_mesh_on || !has_depth || (!reused && max_trans < min_trans_m))) {
+		return false;
 	}
 
 	struct vk_bundle *vk = r->vk;
@@ -1665,9 +1706,9 @@ render_depth_mesh_run(struct render_resources *r,
 		return false;
 	}
 
-	int64_t dec_opt = debug_get_num_option_depth_mesh_decimation();
+	int64_t dec_opt = has_depth ? debug_get_num_option_depth_mesh_decimation() : 1;
 	uint32_t decimation = (dec_opt <= 1) ? 1 : 2;
-	bool use_opposite = debug_get_bool_option_depth_mesh_opposite_eye();
+	bool use_opposite = has_depth && debug_get_bool_option_depth_mesh_opposite_eye();
 
 	if (!dm->logged_init) {
 		dm->logged_init = true;
@@ -1677,12 +1718,17 @@ render_depth_mesh_run(struct render_resources *r,
 		        use_opposite ? "on" : "off", min_trans_m * 1000.0f);
 	}
 
+	if (r->gpu_pass_timing) {
+		vk->vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, r->query_pool, 6);
+	}
+
 	// Stage 1: Per-eye ingest (skipped on cache hit for reused frames).
 	// When ASW motion is enabled, Pass 0 runs BEFORE ingest while `em` still holds the
 	// previous frame's adaptive mesh (or rotation-only ATW when !has_depth), then Passes 1-3
 	// estimate residual flow after ingest.
 	bool any_ingested = false;
-	int64_t now_ns = os_monotonic_get_ns();
+	const int64_t sample_ns = timed ? source_ns : os_monotonic_get_ns();
+	const int64_t target_ns = timed ? in->target_display_ns : sample_ns;
 	for (uint32_t eye = 0; eye < 2; ++eye) {
 		const struct render_depth_mesh_eye_input *e = &in->eyes[eye];
 		uint32_t mw = has_depth ? ((e->depth_extent.width + decimation - 1) / decimation)
@@ -1862,10 +1908,10 @@ render_depth_mesh_run(struct render_resources *r,
 			                   VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
 			em->prev_pose = e->src_pose;
 			em->prev_fov = e->src_fov;
-			if (em->curr_submit_ns > 0 && now_ns > em->curr_submit_ns) {
-				em->app_dt_ns = now_ns - em->curr_submit_ns;
+			if (em->curr_submit_ns > 0 && sample_ns > em->curr_submit_ns) {
+				em->app_dt_ns = sample_ns - em->curr_submit_ns;
 			}
-			em->curr_submit_ns = now_ns;
+			em->curr_submit_ns = sample_ns;
 			em->has_prev_luma = true;
 			continue;
 		}
@@ -1884,7 +1930,7 @@ render_depth_mesh_run(struct render_resources *r,
 		    .decimation = decimation,
 		};
 
-		if (ingest_key_matches(&em->cached_key, &key)) {
+		if (reused && ingest_key_matches(&em->cached_key, &key)) {
 			continue;
 		}
 
@@ -2119,21 +2165,28 @@ render_depth_mesh_run(struct render_resources *r,
 			                   VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
 			em->prev_pose = e->src_pose;
 			em->prev_fov = e->src_fov;
-			if (em->curr_submit_ns > 0 && now_ns > em->curr_submit_ns) {
-				em->app_dt_ns = now_ns - em->curr_submit_ns;
+			if (em->curr_submit_ns > 0 && sample_ns > em->curr_submit_ns) {
+				em->app_dt_ns = sample_ns - em->curr_submit_ns;
 			}
-			em->curr_submit_ns = now_ns;
+			em->curr_submit_ns = sample_ns;
 			em->has_prev_luma = true;
 		}
+	}
+
+	// Both eyes must have usable history before advancing the scene.
+	const float alpha = fminf(motion_scale(in, &dm->eyes[0], reused, target_ns),
+	                          motion_scale(in, &dm->eyes[1], reused, target_ns));
+	if (r->gpu_pass_timing) {
+		vk->vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, r->query_pool, 7);
+		r->gpu_mesh_mode = run_asw_motion ? (has_depth ? 3 : 2) : 1;
+		r->gpu_mesh_reused = reused;
+		r->gpu_mesh_scale = alpha;
 	}
 
 	// Color-only ASW 1.0: on fresh frames (unless explicit extrapolate_scale > 0), return false so
 	// Monado's direct distortion renders the fresh frame untouched with zero extra resample.
 	if (!has_depth) {
-		if (!reused && in->extrapolate_scale <= 0.0f) {
-			return false;
-		}
-		if (!dm->eyes[0].has_motion || !dm->eyes[1].has_motion) {
+		if (alpha <= 0.0f) {
 			return false;
 		}
 		VkViewport vp = {0.0f, 0.0f, (float)target_ext.width, (float)target_ext.height, 0.0f, 1.0f};
@@ -2156,14 +2209,6 @@ render_depth_mesh_run(struct render_resources *r,
 			    .pImageInfo = &ci,
 			};
 			vk->vkUpdateDescriptorSets(vk->device, 1, &cw, 0, NULL);
-
-			float alpha = 0.0f;
-			if (in->extrapolate_scale > 0.0f) {
-				alpha = in->extrapolate_scale;
-			} else if (em->app_dt_ns > 0 && now_ns > em->curr_submit_ns) {
-				float ratio = (float)(now_ns - em->curr_submit_ns) / (float)em->app_dt_ns;
-				alpha = (ratio > 1.25f) ? 1.25f : (ratio < 0.0f ? 0.0f : ratio);
-			}
 
 			struct dm_warp_push cp;
 			fill_target_to_source_rot(&te->src_pose, &te->target_pose, cp.source_to_target);
@@ -2246,16 +2291,6 @@ render_depth_mesh_run(struct render_resources *r,
 		vk->vkCmdBeginRenderPass(cmd, &rp_bi, VK_SUBPASS_CONTENTS_INLINE);
 		vk->vkCmdSetViewport(cmd, 0, 1, &vp);
 		vk->vkCmdSetScissor(cmd, 0, 1, &scissor);
-
-		float alpha = 0.0f;
-		if (asw_motion && dm->eyes[eye].has_motion) {
-			if (in->extrapolate_scale > 0.0f) {
-				alpha = in->extrapolate_scale;
-			} else if (reused && dm->eyes[eye].app_dt_ns > 0 && now_ns > dm->eyes[eye].curr_submit_ns) {
-				float ratio = (float)(now_ns - dm->eyes[eye].curr_submit_ns) / (float)dm->eyes[eye].app_dt_ns;
-				alpha = (ratio > 1.25f) ? 1.25f : (ratio < 0.0f ? 0.0f : ratio);
-			}
-		}
 
 		// Draw 1: Primary adaptive mesh (writes stencil bit 0).
 		struct dm_warp_push wp;
@@ -2350,4 +2385,17 @@ render_depth_mesh_run(struct render_resources *r,
 	}
 
 	return true;
+}
+
+bool
+render_depth_mesh_run(struct render_resources *r,
+                      VkCommandBuffer cmd,
+                      const struct render_depth_mesh_input *in,
+                      VkImageView out_views[2])
+{
+	bool warped = dm_run(r, cmd, in, out_views);
+	if (r != NULL && r->gpu_pass_timing && r->gpu_mesh_mode != 0) {
+		r->vk->vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, r->query_pool, 8);
+	}
+	return warped;
 }

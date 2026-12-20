@@ -1350,7 +1350,7 @@ render_resources_init(struct render_resources *r,
 	    .pNext = NULL,
 	    .flags = 0, // Reserved.
 	    .queryType = VK_QUERY_TYPE_TIMESTAMP,
-	    .queryCount = r->gpu_pass_timing ? 6 : 2, // Frame and optional pass pairs.
+	    .queryCount = r->gpu_pass_timing ? 9 : 2, // Frame and optional pass pairs.
 	    .pipelineStatistics = 0,                  // Not used.
 	};
 
@@ -1562,18 +1562,23 @@ render_resources_get_duration(struct render_resources *r, uint64_t *out_gpu_dura
 bool
 render_resources_get_pass_durations(struct render_resources *r,
                                     uint64_t *out_composition_ns,
-                                    uint64_t *out_distortion_ns)
+                                    uint64_t *out_distortion_ns,
+                                    uint64_t *out_ingest_ns,
+                                    uint64_t *out_warp_ns)
 {
 	if (!r->gpu_pass_timing) {
 		return false;
 	}
-	uint64_t ticks[4] = {0};
+	uint64_t ticks[7] = {0};
 	struct vk_bundle *vk = r->vk;
-	VkResult ret = vk->vkGetQueryPoolResults(vk->device, r->query_pool, 2, 4, sizeof(ticks), ticks,
+	VkResult ret = vk->vkGetQueryPoolResults(vk->device, r->query_pool, 2, r->gpu_mesh_mode ? 7 : 4,
+	                                         sizeof(ticks), ticks,
 	                                         sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
 	if (ret != VK_SUCCESS) {
 		return false;
 	}
+	*out_ingest_ns = (uint64_t)((double)(ticks[5] - ticks[4]) * vk->features.timestamp_period);
+	*out_warp_ns = (uint64_t)((double)(ticks[6] - ticks[5]) * vk->features.timestamp_period);
 	*out_composition_ns = (uint64_t)((double)(ticks[1] - ticks[0]) * vk->features.timestamp_period);
 	*out_distortion_ns = (uint64_t)((double)(ticks[3] - ticks[2]) * vk->features.timestamp_period);
 	return true;

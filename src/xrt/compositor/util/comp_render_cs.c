@@ -875,6 +875,8 @@ crc_distortion_fast_path(struct render_compute *render,
 	} else if (data->type == XRT_LAYER_PROJECTION && render_depth_mesh_asw_motion_enabled() &&
 	           d->target.view_count == 2) {
 		struct render_depth_mesh_input dmi = XRT_STRUCT_INIT;
+		dmi.source_display_ns = data->timestamp;
+		dmi.target_display_ns = d->target_display_ns;
 		for (uint32_t i = 0; i < 2; ++i) {
 			struct render_depth_mesh_eye_input *e = &dmi.eyes[i];
 			e->color_sampler = src_samplers[i];
@@ -923,8 +925,11 @@ crc_distortion_fast_path(struct render_compute *render,
 			    d->target.cs.final_layout,      //
 			    target_viewport_datas);         //
 		}
-	} else if (data->type == XRT_LAYER_PROJECTION_DEPTH && render_depth_mesh_enabled() && d->target.view_count == 2) {
+	} else if (data->type == XRT_LAYER_PROJECTION_DEPTH && d->target.view_count == 2 &&
+	           (render_depth_mesh_enabled() || render_depth_mesh_asw_motion_enabled())) {
 		struct render_depth_mesh_input dmi = XRT_STRUCT_INIT;
+		dmi.source_display_ns = data->timestamp;
+		dmi.target_display_ns = d->target_display_ns;
 		bool depth_ok = true;
 		for (uint32_t i = 0; i < 2; ++i) {
 			if (depth_datas[i].sub.rect.extent.w <= 0 || depth_datas[i].sub.rect.extent.h <= 0) {

@@ -4,7 +4,10 @@
 #include "render/render_depth_mesh.h"
 #include "render_shaders_interface.h"
 
+#include <algorithm>
 #include <array>
+#include <cstdio>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -17,6 +20,11 @@ static int
 setenv(const char *name, const char *value, int)
 {
 	return _putenv_s(name, value);
+}
+static int
+unsetenv(const char *name)
+{
+	return _putenv_s(name, "");
 }
 #endif
 
@@ -477,7 +485,8 @@ TEST_CASE("Depth mesh ASW residual motion extrapolates moving foreground object"
 	render_shaders_fini(&shaders, &vk);
 }
 
-TEST_CASE("Color-only ASW 1.0 extrapolates moving foreground without depth", "[render_depth_mesh][asw_color][gpu]")
+static void
+run_color_asw(bool benchmark)
 {
 	setenv("XRT_COMPOSITOR_ASW_MOTION", "force", 1);
 	struct AswEnvReset
@@ -500,7 +509,7 @@ TEST_CASE("Color-only ASW 1.0 extrapolates moving foreground without depth", "[r
 	VkSampler linear_sampler{};
 	REQUIRE(vk_create_sampler(&vk, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, &linear_sampler) == VK_SUCCESS);
 
-	const uint32_t W = 128, H = 128;
+	const uint32_t W = benchmark ? 2000 : 128, H = benchmark ? 2040 : 128;
 	const float eye_x[2] = {-0.032f, +0.032f};
 	const float fov_angle = 0.78539816339f;
 
@@ -560,70 +569,129 @@ TEST_CASE("Color-only ASW 1.0 extrapolates moving foreground without depth", "[r
 	};
 
 	VkImageView out_views[2] = {};
-	// Fresh frames in color-only ASW return false (direct distortion renders them untouched) while updating motion.
-	{
-		auto in1 = make_input(f1_color, 0.0f);
+	auto submit = [&](const std::array<Image, 2> &images, int64_t source, int64_t target, bool expect_warp) {
+		auto in = make_input(images, 0.0f);
+		in.source_display_ns = source;
+		in.target_display_ns = target;
 		auto cmd = f.begin();
-		REQUIRE_FALSE(render_depth_mesh_run(&r, cmd, &in1, out_views));
+		if (r.gpu_pass_timing) {
+			vk.vkCmdResetQueryPool(cmd, r.query_pool, 0, 9);
+			for (unsigned q : {2u, 3u, 4u}) {
+				vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, r.query_pool, q);
+			}
+		}
+		REQUIRE(render_depth_mesh_run(&r, cmd, &in, out_views) == expect_warp);
+		if (r.gpu_pass_timing) {
+			vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, r.query_pool, 5);
+		}
 		f.finish(cmd);
+	};
+
+	if (benchmark) {
+		REQUIRE(f.queries != VK_NULL_HANDLE);
+		VkQueryPoolCreateInfo info{};
+		info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+		info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+		info.queryCount = 9;
+		REQUIRE(vk.vkCreateQueryPool(vk.device, &info, nullptr, &r.query_pool) == VK_SUCCESS);
+		// Compare complete serial submissions with and without the profiling work.
+		// A pass timestamp alone cannot tell us how much the queries themselves cost.
+		for (bool instrument : {false, true}) {
+			r.gpu_pass_timing = instrument;
+			std::vector<uint64_t> fresh, repeated, ingest, warp;
+			constexpr int64_t refresh = 11111111;
+			constexpr int warmup = 60;
+			for (int frame = 1; frame <= warmup + 30; ++frame) {
+				const auto &images = frame % 2 ? f1_color : f2_color;
+				const int64_t source = 2 * frame * refresh;
+				for (bool repeat : {false, true}) {
+					const auto start = std::chrono::steady_clock::now();
+					submit(images, source, source + (repeat ? refresh : 0), repeat && frame > 1);
+					const auto elapsed = std::chrono::steady_clock::now() - start;
+					if (frame <= warmup) continue;
+					(repeat ? repeated : fresh).push_back(
+					    std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+					if (instrument) {
+						REQUIRE(r.gpu_mesh_mode == 2);
+						REQUIRE(r.gpu_mesh_reused == repeat);
+						uint64_t composition, distortion, ingest_ns, warp_ns;
+						REQUIRE(render_resources_get_pass_durations(
+						    &r, &composition, &distortion, &ingest_ns, &warp_ns));
+						(repeat ? warp : ingest).push_back(repeat ? warp_ns : ingest_ns);
+					}
+				}
+			}
+			auto report = [&](const char *name, std::vector<uint64_t> &samples) {
+				std::sort(samples.begin(), samples.end());
+				std::printf("Stereo %ux%u per eye %s (queries %s, 30 samples) median %.3f ms, p95 %.3f ms\n",
+				            W, H, name, instrument ? "on" : "off",
+				            (samples[14] + samples[15]) / 2e6, samples[28] / 1e6);
+			};
+			report("fresh wall", fresh);
+			report("repeat wall", repeated);
+			if (instrument) {
+				report("GPU ingest/flow", ingest);
+				report("GPU warp", warp);
+			}
+		}
+		vk.vkDestroyQueryPool(vk.device, r.query_pool, nullptr);
+	} else {
+		// A full source interval of extrapolation, independent of host scheduling.
+		submit(f1_color, 20000000, 20000000, false);
+		submit(f2_color, 40000000, 40000000, false);
+		submit(f2_color, 40000000, 60000000, true);
+
+		VkImage out_img = render_depth_mesh_get_output_image(&r, 0);
+		VkFormat out_fmt = render_depth_mesh_get_output_format(&r);
+		const size_t bpp = (out_fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32) ? 4 : 8;
+		render_buffer rb{};
+		REQUIRE(render_buffer_init(&vk, &rb, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_memory, size_t(W) * H * bpp) ==
+		        VK_SUCCESS);
+		{
+			auto cmd = f.begin();
+			VkImageMemoryBarrier b{};
+			b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+			b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+			b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+			b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			b.image = out_img;
+			b.subresourceRange = color_range;
+			vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+			                        nullptr, 0, nullptr, 1, &b);
+			VkBufferImageCopy copy{};
+			copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+			copy.imageExtent = {W, H, 1};
+			vk.vkCmdCopyImageToBuffer(cmd, out_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, 1, &copy);
+			f.finish(cmd);
+		}
+
+		void *mapped = nullptr;
+		REQUIRE(vk.vkMapMemory(vk.device, rb.memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+		const auto *bytes = static_cast<const uint8_t *>(mapped);
+
+		float rgb[3];
+		unpack_pixel(bytes, out_fmt, size_t(64) * W + 80, rgb);
+		INFO("Color-only ASW leading edge (x=80, y=64) rgb=(" << rgb[0] << "," << rgb[1] << "," << rgb[2] << ")");
+		CHECK(rgb[0] > 0.6f);
+		CHECK(rgb[2] < 0.3f);
+
+		unpack_pixel(bytes, out_fmt, size_t(64) * W + 16, rgb);
+		INFO("Color-only ASW static bg (x=16, y=64) rgb=(" << rgb[0] << "," << rgb[1] << "," << rgb[2] << ")");
+		CHECK(rgb[2] > 0.7f);
+		CHECK(rgb[0] < 0.3f);
+
+		vk.vkUnmapMemory(vk.device, rb.memory);
+		render_buffer_fini(&vk, &rb);
+
+		// New content can reuse the same views and pose. A pause must discard old motion.
+		submit(f2_color, 60000000, 60000000, false);
+		submit(f2_color, 60000000, 70000000, true);
+		submit(f2_color, 60000000, 200000000, false);
+		submit(f2_color, 300000000, 300000000, false);
+		submit(f2_color, 300000000, 310000000, false);
 	}
-	{
-		auto in2 = make_input(f2_color, 0.0f);
-		auto cmd = f.begin();
-		REQUIRE_FALSE(render_depth_mesh_run(&r, cmd, &in2, out_views));
-		f.finish(cmd);
-	}
-	// Reused Frame 3 with alpha = 1.0 returns true and outputs extrapolated color-only ASW!
-	{
-		auto in3 = make_input(f2_color, 1.0f);
-		auto cmd = f.begin();
-		REQUIRE(render_depth_mesh_run(&r, cmd, &in3, out_views));
-		f.finish(cmd);
-	}
-
-	VkImage out_img = render_depth_mesh_get_output_image(&r, 0);
-	VkFormat out_fmt = render_depth_mesh_get_output_format(&r);
-	const size_t bpp = (out_fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32) ? 4 : 8;
-	render_buffer rb{};
-	REQUIRE(render_buffer_init(&vk, &rb, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_memory, size_t(W) * H * bpp) ==
-	        VK_SUCCESS);
-	{
-		auto cmd = f.begin();
-		VkImageMemoryBarrier b{};
-		b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-		b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-		b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-		b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-		b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-		b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		b.image = out_img;
-		b.subresourceRange = color_range;
-		vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
-		                        nullptr, 0, nullptr, 1, &b);
-		VkBufferImageCopy copy{};
-		copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-		copy.imageExtent = {W, H, 1};
-		vk.vkCmdCopyImageToBuffer(cmd, out_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, 1, &copy);
-		f.finish(cmd);
-	}
-
-	void *mapped = nullptr;
-	REQUIRE(vk.vkMapMemory(vk.device, rb.memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
-	const auto *bytes = static_cast<const uint8_t *>(mapped);
-
-	float rgb[3];
-	unpack_pixel(bytes, out_fmt, size_t(64) * W + 80, rgb);
-	INFO("Color-only ASW leading edge (x=80, y=64) rgb=(" << rgb[0] << "," << rgb[1] << "," << rgb[2] << ")");
-	CHECK(rgb[0] > 0.6f);
-	CHECK(rgb[2] < 0.3f);
-
-	unpack_pixel(bytes, out_fmt, size_t(64) * W + 16, rgb);
-	INFO("Color-only ASW static bg (x=16, y=64) rgb=(" << rgb[0] << "," << rgb[1] << "," << rgb[2] << ")");
-	CHECK(rgb[2] > 0.7f);
-	CHECK(rgb[0] < 0.3f);
-
-	vk.vkUnmapMemory(vk.device, rb.memory);
-	render_buffer_fini(&vk, &rb);
 	render_depth_mesh_fini(&r);
 	for (uint32_t i = 0; i < 2; ++i) {
 		for (Image *img : {&f1_color[i], &f2_color[i]}) {
@@ -634,4 +702,14 @@ TEST_CASE("Color-only ASW 1.0 extrapolates moving foreground without depth", "[r
 	}
 	vk.vkDestroySampler(vk.device, linear_sampler, nullptr);
 	render_shaders_fini(&shaders, &vk);
+}
+
+TEST_CASE("Color-only ASW 1.0 extrapolates moving foreground without depth", "[render_depth_mesh][asw_color][gpu]")
+{
+	run_color_asw(false);
+}
+
+TEST_CASE("Stereo color ASW pass timings at PS VR2 resolution", "[.asw_benchmark][gpu]")
+{
+	run_color_asw(true);
 }
