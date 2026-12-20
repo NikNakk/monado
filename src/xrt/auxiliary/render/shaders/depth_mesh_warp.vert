@@ -12,6 +12,7 @@ layout(set = 0, binding = 3, std430) readonly buffer DrawList
 	uint entries[];
 }
 drawList;
+layout(set = 0, binding = 4) uniform sampler2D motionField;
 
 layout(push_constant) uniform WarpPush
 {
@@ -19,7 +20,7 @@ layout(push_constant) uniform WarpPush
 	vec4 sourceFov;  // L, R, D, U (tangents)
 	vec4 targetFov;  // L, R, D, U (tangents)
 	vec4 colorRect;  // xy: offset, zw: scale (supports sub-rect and flip_y)
-	vec4 grid;       // x: meshW, y: meshH, z: nearZ, w: unused
+	vec4 grid;       // x: meshW, y: meshH, z: nearZ, w: extrapolateScale (>0 primary ASW, <0 opposite-eye skip dynamic)
 }
 u;
 
@@ -60,7 +61,23 @@ main()
 	}
 
 	vec2 uv = (vec2(float(i), float(j)) + offset) / u.grid.xy;
-	vec3 ray = vec3(mix(u.sourceFov.x, u.sourceFov.y, uv.x), mix(u.sourceFov.w, u.sourceFov.z, uv.y), -1.0);
+	vec2 rayUV = uv;
+	if (u.grid.w != 0.0) {
+		// Sample residual motion at quad center so merged planar quads translate rigidly.
+		vec2 quadCenterUV = (vec2(float(i), float(j)) + 0.5 * float(span)) / u.grid.xy;
+		vec4 mv = textureLod(motionField, quadCenterUV, 0.0);
+		if (u.grid.w < 0.0 && mv.w > 0.5) {
+			gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+			outSourceUV = uv;
+			outSides = 0u;
+			outUvBounds = vec4(0.0);
+			return;
+		}
+		if (u.grid.w > 0.0) {
+			rayUV = uv + mv.xy * (u.grid.w * mv.z);
+		}
+	}
+	vec3 ray = vec3(mix(u.sourceFov.x, u.sourceFov.y, rayUV.x), mix(u.sourceFov.w, u.sourceFov.z, rayUV.y), -1.0);
 	vec4 point = u.sourceToTarget * vec4(ray, id);
 	float z = -point.z;
 	vec4 f = u.targetFov;

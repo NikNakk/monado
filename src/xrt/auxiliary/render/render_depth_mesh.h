@@ -42,11 +42,17 @@ struct render_depth_mesh_eye_input
 struct render_depth_mesh_input
 {
 	struct render_depth_mesh_eye_input eyes[2];
+	//! Optional explicit ASW extrapolation scale (>0 overrides timestamp ratio on reused frames; 0 = auto).
+	float extrapolate_scale;
 };
 
 //! Returns true if `XRT_COMPOSITOR_DEPTH_MESH=1` is enabled.
 bool
 render_depth_mesh_enabled(void);
+
+//! Returns true if `XRT_COMPOSITOR_ASW_MOTION=1` is enabled.
+bool
+render_depth_mesh_asw_motion_enabled(void);
 
 //! Destroys any lazily allocated depth-mesh resources owned by `r`.
 void

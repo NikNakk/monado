@@ -869,6 +869,32 @@ crg_distortion_fast_path(struct render_gfx *render,
 		            : "depth reprojection off (XRT_COMPOSITOR_DEPTH_REPROJECTION)");
 	}
 
+	if (data->type == XRT_LAYER_PROJECTION && d->do_timewarp && render_depth_mesh_asw_motion_enabled() &&
+	    d->target.view_count == 2) {
+		struct render_depth_mesh_input dmi = XRT_STRUCT_INIT;
+		for (uint32_t i = 0; i < 2; ++i) {
+			struct render_depth_mesh_eye_input *e = &dmi.eyes[i];
+			e->color_sampler = md.views[i].src_sampler;
+			e->color_view = md.views[i].src_image_view;
+			e->color_norm_rect = md.views[i].src_norm_rect;
+			e->src_pose = md.views[i].src_pose;
+			e->src_fov = md.views[i].src_fov;
+			e->target_pose = d->views[i].world_pose_scanout_begin;
+			e->target_fov = md.views[i].src_fov;
+			e->target_extent.width = d->views[i].target.viewport_data.w;
+			e->target_extent.height = d->views[i].target.viewport_data.h;
+		}
+		VkImageView warped_views[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+		if (render_depth_mesh_run(render->r, render->r->cmd, &dmi, warped_views)) {
+			struct xrt_normalized_rect full_rect = {0.0f, 0.0f, 1.0f, 1.0f};
+			for (uint32_t i = 0; i < 2; ++i) {
+				md.views[i].src_image_view = warped_views[i];
+				md.views[i].src_pose = d->views[i].world_pose_scanout_begin;
+				md.views[i].src_norm_rect = full_rect;
+			}
+		}
+	}
+
 	if (data->type == XRT_LAYER_PROJECTION_DEPTH && d->do_timewarp && render_depth_mesh_enabled() &&
 	    d->target.view_count == 2) {
 		struct render_depth_mesh_input dmi = XRT_STRUCT_INIT;

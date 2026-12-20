@@ -338,6 +338,15 @@ struct pacing_app
 		uint32_t count;
 		uint32_t next;
 	} adaptive;
+
+	//! Opt-in ASW half-rate lock with hysteresis (U_PACING_APP_ASW_MODE=off|auto|force).
+	struct
+	{
+		int mode; // 0 = off, 1 = auto, 2 = force
+		bool locked;
+		uint32_t over_count;
+		uint32_t under_count;
+	} asw;
 };
 
 
@@ -514,11 +523,50 @@ total_app_and_compositor_time_ns(const struct pacing_app *pa)
 	return total_app_time_ns(pa) + total_compositor_time_ns(pa);
 }
 
+static void
+asw_hysteresis_update(struct pacing_app *pa, int64_t frame_total_ns, bool late)
+{
+	if (pa->asw.mode != 1) {
+		return;
+	}
+	int64_t period_ns = display_period(pa);
+	if (period_ns <= 0) {
+		return;
+	}
+	const int64_t enter_thresh_ns = (period_ns * 88) / 100;
+	const int64_t exit_thresh_ns = (period_ns * 72) / 100;
+
+	if (late || frame_total_ns > enter_thresh_ns) {
+		pa->asw.over_count++;
+		pa->asw.under_count = 0;
+		if (!pa->asw.locked && pa->asw.over_count >= 3) {
+			pa->asw.locked = true;
+			U_LOG_I("App pacing: ASW half-rate locked (frame %.2fms, period %.2fms)",
+			        time_ns_to_ms_f(frame_total_ns), time_ns_to_ms_f(period_ns));
+		}
+	} else if (frame_total_ns < exit_thresh_ns) {
+		pa->asw.under_count++;
+		pa->asw.over_count = 0;
+		if (pa->asw.locked && pa->asw.under_count >= 25) {
+			pa->asw.locked = false;
+			U_LOG_I("App pacing: ASW half-rate unlocked (frame %.2fms, period %.2fms)",
+			        time_ns_to_ms_f(frame_total_ns), time_ns_to_ms_f(period_ns));
+		}
+	} else {
+		pa->asw.over_count = 0;
+		pa->asw.under_count = 0;
+	}
+}
+
 static int64_t
 calc_app_period(const struct pacing_app *pa, int64_t display_period_ns)
 {
 	// Calculate the using both values separately.
 	int64_t app_period_ns = display_period_ns;
+
+	if (pa->asw.mode == 2 || (pa->asw.mode == 1 && pa->asw.locked)) {
+		app_period_ns = display_period_ns * 2;
+	}
 
 	/*
 	 * We can either limit the application to a calculated frame rate that
@@ -915,6 +963,12 @@ pa_mark_gpu_done(struct u_pacing_app *upa, int64_t frame_id, int64_t when_ns)
 		adaptive_margin_update(pa, when_ns - f->predicted_gpu_done_time_ns);
 	}
 
+	if (pa->asw.mode == 1) {
+		int64_t frame_total_ns =
+		    diff_cpu_ns + diff_draw_ns + diff_gpu_ns + min_margin_time(pa) + pa->last_input.extra_ns;
+		asw_hysteresis_update(pa, frame_total_ns, late);
+	}
+
 	macos_app_pacing_trace_event("gpu_done", pa->session_id, frame_id, when_ns, f->predicted_wake_up_time_ns,
 	                             f->predicted_display_time_ns, f->predicted_display_period_ns, f->display_time_ns,
 	                             pa->app.cpu_time_ns, pa->app.draw_time_ns, pa->app.gpu_time_ns, diff_cpu_ns,
@@ -1053,6 +1107,16 @@ pa_create(int64_t session_id, struct u_pacing_app **out_upa)
 		pa->adaptive.max_ns = (int64_t)(max_ms * (double)U_TIME_1MS_IN_NS);
 		U_LOG_W("App pacing: adaptive margin quantile=%.3f min=%.2fms max=%.2fms window=%d", quantile,
 		        pa->min_margin_ms.val, max_ms, ADAPTIVE_WINDOW);
+	}
+
+	const char *asw_mode = getenv("U_PACING_APP_ASW_MODE");
+	if (asw_mode != NULL) {
+		if (strcmp(asw_mode, "auto") == 0 || strcmp(asw_mode, "1") == 0) {
+			pa->asw.mode = 1;
+		} else if (strcmp(asw_mode, "force") == 0) {
+			pa->asw.mode = 2;
+			pa->asw.locked = true;
+		}
 	}
 
 	for (size_t i = 0; i < ARRAY_SIZE(pa->frames); i++) {
