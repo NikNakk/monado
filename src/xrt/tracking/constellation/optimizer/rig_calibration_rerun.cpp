@@ -291,11 +291,13 @@ RerunContext::logKeyframeObservations(const CalibrationResult &result, const Key
 		if (observation == nullptr) {
 			/*
 			 * This camera did not see the device at this keyframe, so drop the previous keyframe's
-			 * observation instead of leaving it on screen. Nothing below these entities is logged
-			 * statically, since static data would shadow the clear.
+			 * observation instead of leaving it on screen. Clears are flat, so every entity logged below
+			 * has to be cleared on its own. None of them are logged statically, since static data would
+			 * shadow the clear.
 			 */
-			this->stream->log(observation_entity, rerun::Clear::RECURSIVE);
-			this->stream->log(matched_leds_entity, rerun::Clear::RECURSIVE);
+			this->stream->log(observation_entity, rerun::Clear::FLAT);
+			this->stream->log(observation_entity + "/axes", rerun::Clear::FLAT);
+			this->stream->log(matched_leds_entity, rerun::Clear::FLAT);
 			continue;
 		}
 

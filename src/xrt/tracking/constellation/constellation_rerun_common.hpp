@@ -189,7 +189,7 @@ inline rerun::Rotation3D
 toRerunRotation(const xrt_quat &orientation)
 {
 	return rerun::Rotation3D(
-	    rerun::datatypes::Quaternion::from_xyzw(orientation.x, orientation.y, orientation.z, orientation.w));
+	    rerun::Quaternion::from_xyzw(orientation.x, orientation.y, orientation.z, orientation.w));
 }
 
 inline rerun::Transform3D

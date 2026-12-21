@@ -356,8 +356,8 @@ RerunContext::logDeviceWindow(const SolveSnapshot &snapshot)
 	const std::string window_entity = getDeviceWindowEntityName();
 
 	if (positions.empty()) {
-		this->stream->log(window_entity + "/line", rerun::Clear::RECURSIVE);
-		this->stream->log(window_entity + "/points", rerun::Clear::RECURSIVE);
+		this->stream->log(window_entity + "/line", rerun::Clear::FLAT);
+		this->stream->log(window_entity + "/points", rerun::Clear::FLAT);
 		return;
 	}
 
