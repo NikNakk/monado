@@ -20,6 +20,7 @@
 
 #include "vk/vk_helpers.h"
 
+#include "render/render_depth_mesh.h"
 #include "render/render_interface.h"
 
 #include "util/comp_render.h"
@@ -138,6 +139,10 @@ static const VkClearColorValue background_color_idle = {
 
 static const VkClearColorValue background_color_active = {
     .float32 = {0.0f, 0.0f, 0.0f, 1.0f},
+};
+
+static const VkClearColorValue background_color_transparent = {
+    .float32 = {0.0f, 0.0f, 0.0f, 0.0f},
 };
 
 
@@ -566,10 +571,8 @@ do_quad_layer(struct render_gfx *render,
 static void
 crg_clear_output(struct render_gfx *render, const struct comp_render_dispatch_data *d)
 {
-	render_gfx_begin_target(     //
-	    render,                  //
-	    d->target.gfx.rtr,       //
-	    &background_color_idle); //
+	render_gfx_begin_target(render, d->target.gfx.rtr,
+	                        d->preserve_alpha ? &background_color_transparent : &background_color_idle);
 
 	render_gfx_end_target(render);
 }
@@ -614,6 +617,7 @@ crg_distortion_common(struct render_gfx *render,
 		struct render_gfx_mesh_ubo_data data = {
 		    .vertex_rot = d->views[i].target.gfx.vertex_rot,
 		    .post_transform = md->views[i].src_norm_rect,
+		    .has_inset.preserve_alpha = d->preserve_alpha,
 		};
 
 		// Extra arguments for timewarp.
@@ -677,10 +681,8 @@ crg_distortion_common(struct render_gfx *render,
 	 * Do command writing here.
 	 */
 
-	render_gfx_begin_target(       //
-	    render,                    //
-	    d->target.gfx.rtr,         //
-	    &background_color_active); //
+	render_gfx_begin_target(render, d->target.gfx.rtr,
+	                        d->preserve_alpha ? &background_color_transparent : &background_color_active);
 
 	for (uint32_t i = 0; i < d->target.view_count; i++) {
 		// Convenience.
@@ -867,6 +869,90 @@ crg_distortion_fast_path(struct render_gfx *render,
 		            : "depth reprojection off (XRT_COMPOSITOR_DEPTH_REPROJECTION)");
 	}
 
+	const uint32_t asw_policy =
+	    ((uint32_t)data->flags & XRT_LAYER_COMPOSITION_ASW_MASK) >> XRT_LAYER_COMPOSITION_ASW_SHIFT;
+
+	if (data->type == XRT_LAYER_PROJECTION && d->do_timewarp &&
+	    render_depth_mesh_asw_motion_for_policy(asw_policy, false) && d->target.view_count == 2) {
+		struct render_depth_mesh_input dmi = XRT_STRUCT_INIT;
+		dmi.source_display_ns = data->timestamp;
+		dmi.target_display_ns = d->target_display_ns;
+		dmi.asw_policy = asw_policy;
+		for (uint32_t i = 0; i < 2; ++i) {
+			struct render_depth_mesh_eye_input *e = &dmi.eyes[i];
+			e->color_sampler = md.views[i].src_sampler;
+			e->color_view = md.views[i].src_image_view;
+			e->color_norm_rect = md.views[i].src_norm_rect;
+			e->src_pose = md.views[i].src_pose;
+			e->src_fov = md.views[i].src_fov;
+			e->target_pose = d->views[i].world_pose_scanout_begin;
+			e->target_fov = md.views[i].src_fov;
+			e->target_extent.width = d->views[i].target.viewport_data.w;
+			e->target_extent.height = d->views[i].target.viewport_data.h;
+		}
+		VkImageView warped_views[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+		if (render_depth_mesh_run(render->r, render->r->cmd, &dmi, warped_views)) {
+			struct xrt_normalized_rect full_rect = {0.0f, 0.0f, 1.0f, 1.0f};
+			for (uint32_t i = 0; i < 2; ++i) {
+				md.views[i].src_image_view = warped_views[i];
+				md.views[i].src_pose = d->views[i].world_pose_scanout_begin;
+				md.views[i].src_norm_rect = full_rect;
+			}
+		}
+	}
+
+	if (data->type == XRT_LAYER_PROJECTION_DEPTH && d->do_timewarp && d->target.view_count == 2 &&
+	    (render_depth_mesh_enabled() || render_depth_mesh_asw_motion_for_policy(asw_policy, true))) {
+		struct render_depth_mesh_input dmi = XRT_STRUCT_INIT;
+		dmi.source_display_ns = data->timestamp;
+		dmi.target_display_ns = d->target_display_ns;
+		dmi.asw_policy = asw_policy;
+		bool depth_ok = true;
+		for (uint32_t i = 0; i < 2; ++i) {
+			const struct xrt_layer_projection_view_data *vd = NULL;
+			const struct xrt_layer_depth_data *dvd = NULL;
+			view_index_to_depth_data(i, data, &vd, &dvd);
+			const struct comp_swapchain *dsc =
+			    (const struct comp_swapchain *)comp_layer_get_depth_swapchain(layer, i);
+			if (dsc == NULL || dvd == NULL || dvd->sub.rect.extent.w <= 0 || dvd->sub.rect.extent.h <= 0) {
+				depth_ok = false;
+				break;
+			}
+			const struct comp_swapchain_image *d_image = &dsc->images[dvd->sub.image_index];
+			struct render_depth_mesh_eye_input *e = &dmi.eyes[i];
+			e->color_sampler = md.views[i].src_sampler;
+			e->color_view = md.views[i].src_image_view;
+			e->color_norm_rect = md.views[i].src_norm_rect;
+			e->depth_sampler = render->r->samplers.nearest_clamp_to_edge;
+			e->depth_view = get_image_view(d_image, data->flags, dvd->sub.array_index);
+			e->depth_norm_rect = dvd->sub.norm_rect;
+			if (data->flip_y) {
+				e->depth_norm_rect.y += e->depth_norm_rect.h;
+				e->depth_norm_rect.h = -e->depth_norm_rect.h;
+			}
+			e->depth_data = *dvd;
+			e->depth_extent.width = (uint32_t)dvd->sub.rect.extent.w;
+			e->depth_extent.height = (uint32_t)dvd->sub.rect.extent.h;
+			e->src_pose = md.views[i].src_pose;
+			e->src_fov = md.views[i].src_fov;
+			e->target_pose = d->views[i].world_pose_scanout_begin;
+			e->target_fov = md.views[i].src_fov;
+			e->target_extent.width = d->views[i].target.viewport_data.w;
+			e->target_extent.height = d->views[i].target.viewport_data.h;
+		}
+		VkImageView warped_views[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+		if (depth_ok && render_depth_mesh_run(render->r, render->r->cmd, &dmi, warped_views)) {
+			struct xrt_normalized_rect full_rect = {0.0f, 0.0f, 1.0f, 1.0f};
+			for (uint32_t i = 0; i < 2; ++i) {
+				md.views[i].src_image_view = warped_views[i];
+				md.views[i].src_pose = d->views[i].world_pose_scanout_begin;
+				md.views[i].src_norm_rect = full_rect;
+				md.views[i].depth_image_view = VK_NULL_HANDLE;
+				md.views[i].depth_sampler = VK_NULL_HANDLE;
+			}
+		}
+	}
+
 	crg_distortion_common( //
 	    render,            //
 	    d->do_timewarp,    //
@@ -1011,6 +1097,9 @@ comp_render_gfx_layers(struct render_gfx *render,
 	 */
 
 	const VkClearColorValue *color = layer_count == 0 ? &background_color_idle : &background_color_active;
+	if (d->preserve_alpha) {
+		color = &background_color_transparent;
+	}
 
 	for (uint32_t view = 0; view < d->squash_view_count; view++) {
 
@@ -1088,6 +1177,15 @@ err_layer:
 
 
 
+static void
+crg_pass_timestamp(struct render_gfx *render, uint32_t query)
+{
+	if (render->r->gpu_pass_timing) {
+		render->r->vk->vkCmdWriteTimestamp(render->r->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+		                                   render->r->query_pool, query);
+	}
+}
+
 void
 comp_render_gfx_dispatch(struct render_gfx *render,
                          const struct comp_layer *layers,
@@ -1108,9 +1206,17 @@ comp_render_gfx_dispatch(struct render_gfx *render,
 
 	// Consistency check.
 	assert(!fast_path || layer_count >= 1);
+	assert(!d->preserve_alpha || !fast_path); // The squasher supplies premultiplied layer coverage.
 
 	// We want to read from the images afterwards.
 	VkImageLayout transition_to = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+	crg_pass_timestamp(render, 2);
+	render->r->gpu_pass_path = layer_count == 0 ? 0 : fast_path ? 1 : 2;
+	if (fast_path || layer_count == 0) {
+		crg_pass_timestamp(render, 3);
+		crg_pass_timestamp(render, 4);
+	}
 
 	// The compositor only sets fast_path with two layers for an eligible quad-view pair.
 	if (fast_path && layer_count == 2) {
@@ -1161,6 +1267,8 @@ comp_render_gfx_dispatch(struct render_gfx *render,
 		/*
 		 * Distortion.
 		 */
+		crg_pass_timestamp(render, 3);
+		crg_pass_timestamp(render, 4);
 		crg_distortion_after_squash( //
 		    render,                  //
 		    d);
@@ -1171,4 +1279,5 @@ comp_render_gfx_dispatch(struct render_gfx *render,
 		    render,       //
 		    d);           //
 	}
+	crg_pass_timestamp(render, 5);
 }

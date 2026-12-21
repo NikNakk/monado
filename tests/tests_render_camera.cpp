@@ -19,6 +19,7 @@ struct CameraFixture
 	VkShaderModule vert{}, frag{}, output_shader{};
 	render_camera *renderer{};
 	render_output *output{};
+	VkFormat format{VK_FORMAT_R8G8B8A8_UNORM};
 	std::array<std::vector<float>, 2> maps;
 	std::array<u_passthrough_camera, 2> calibration{};
 	static constexpr unsigned map_size = 5, width = 34, height = 13, cw = 12, ch = 8;
@@ -39,10 +40,10 @@ struct CameraFixture
 	{
 		auto &vk = f.vk();
 		image.extent = {width, height};
-		REQUIRE(vk_create_image_simple(&vk, image.extent, VK_FORMAT_R8G8B8A8_UNORM, usage, &image.memory,
-		                               &image.image) == VK_SUCCESS);
-		REQUIRE(vk_create_view(&vk, image.image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, color_range,
-		                       &image.view) == VK_SUCCESS);
+		REQUIRE(vk_create_image_simple(&vk, image.extent, format, usage, &image.memory, &image.image) ==
+		        VK_SUCCESS);
+		REQUIRE(vk_create_view(&vk, image.image, VK_IMAGE_VIEW_TYPE_2D, format, color_range, &image.view) ==
+		        VK_SUCCESS);
 		auto cmd = f.begin();
 		f.barrier(cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
 		          VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -110,10 +111,12 @@ struct CameraFixture
 			}
 		}
 		if (private_output) {
-			output = render_output_create(&vk, vk.main_queue, vert, output_shader, VK_FORMAT_R8G8B8A8_UNORM,
-			                              {width, height},
-			                              VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-			                              destinations, VK_IMAGE_LAYOUT_GENERAL, 3);
+			const VkImageUsageFlags renderer_usage = format == VK_FORMAT_R8G8B8A8_SRGB
+			                                             ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+			                                             : VK_IMAGE_USAGE_STORAGE_BIT;
+			output = render_output_create(&vk, vk.main_queue, vert, output_shader, format, {width, height},
+			                              renderer_usage | VK_IMAGE_USAGE_TRANSFER_DST_BIT, destinations,
+			                              VK_IMAGE_LAYOUT_GENERAL, 3);
 			REQUIRE(output != nullptr);
 			for (unsigned i = 0; i < 3; i++) {
 				images[i] = render_output_image(output, i);
@@ -127,9 +130,9 @@ struct CameraFixture
 			}
 		}
 		const float *mapping[2] = {maps[0].data(), maps[1].data()};
-		renderer = render_camera_create(&vk, vk.main_queue, vert, frag, VK_FORMAT_R8G8B8A8_UNORM,
-		                                {width, height}, {cw, ch}, map_size, mapping, images, views,
-		                                VK_IMAGE_LAYOUT_GENERAL, destinations, VK_IMAGE_LAYOUT_GENERAL, 3);
+		renderer = render_camera_create(&vk, vk.main_queue, vert, frag, format, {width, height}, {cw, ch},
+		                                map_size, mapping, images, views, VK_IMAGE_LAYOUT_GENERAL, destinations,
+		                                VK_IMAGE_LAYOUT_GENERAL, 3);
 		REQUIRE(renderer != nullptr);
 	}
 
@@ -379,6 +382,40 @@ TEST_CASE("Vulkan camera composition preserves stereo, alpha and calibrated rota
 			CHECK(max_error <= 1);
 		}
 	}
+}
+
+TEST_CASE("Vulkan camera blends a private sRGB graphics output in linear light", "[aux_render][gpu][camera]")
+{
+	CameraFixture cf;
+	cf.format = VK_FORMAT_R8G8B8A8_SRGB;
+	cf.init(true, true);
+	cf.clear(0, 128);
+
+	render_camera_params params{};
+	params.map_size = cf.map_size;
+	params.mode = RENDER_CAMERA_MODE_ROOM;
+	params.has_app = 1;
+	// The ray points forward at the room's blue wall. Start off any grid line.
+	for (auto &view : params.views) {
+		view.orientation[3] = 1;
+		view.position[0] = 0.25f;
+		view.position[1] = 1.25f;
+	}
+	bool submitted = false;
+	cf.signal(0);
+	REQUIRE(render_camera_submit(cf.renderer, 0, cf.complete[0], nullptr, &params, &submitted) == VK_SUCCESS);
+	REQUIRE(submitted);
+	cf.consume(0);
+
+	const auto pixels = cf.pixels(0);
+	const size_t center = (cf.height / 2 * cf.width + cf.width / 4) * 4;
+	const double wall_color[] = {0.35, 0.45, 0.75};
+	for (unsigned channel = 0; channel < 3; ++channel) {
+		const double linear = (40 - channel * 10) / 255.0 + wall_color[channel] * (1 - 128 / 255.0);
+		const int encoded = int(std::lround((1.055 * std::pow(linear, 1.0 / 2.4) - 0.055) * 255));
+		CHECK(std::abs(int(pixels[center + channel]) - encoded) <= 1);
+	}
+	CHECK(pixels[center + 3] == 255);
 }
 
 TEST_CASE("Camera input rejection leaves the producer semaphore available", "[aux_render][gpu][camera]")

@@ -14,10 +14,10 @@ XrTime located_time;
 XrSpace located_base;
 uint32_t synced_sets;
 
-application
-mock_controller_app()
+// application holds a thread owner and cannot be copied or moved.
+void
+mock_controller_app(application &app)
 {
-	application app;
 	app.test_generic_controller = true;
 	app.controller_hand_paths = {1, 2};
 	app.app_space = reinterpret_cast<XrSpace>(10);
@@ -40,13 +40,13 @@ mock_controller_app()
 	located_time = 0;
 	flags = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT |
 	        XR_SPACE_LOCATION_POSITION_TRACKED_BIT | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
-	return app;
 }
 } // namespace
 
 TEST_CASE("Controller visuals locate both hands in app space at display time")
 {
-	auto app = mock_controller_app();
+	application app;
+	mock_controller_app(app);
 	append_controller_markers(app, 123456);
 	REQUIRE(app.frame_instances.size() == 4);
 	CHECK(located_time == 123456);
@@ -62,7 +62,8 @@ TEST_CASE("Controller visuals locate both hands in app space at display time")
 
 TEST_CASE("Controller visuals hide unusable poses and mark valid untracked poses grey")
 {
-	auto app = mock_controller_app();
+	application app;
+	mock_controller_app(app);
 	SECTION("inactive action")
 	{
 		active = false;
@@ -96,7 +97,8 @@ TEST_CASE("Controller visuals hide unusable poses and mark valid untracked poses
 
 TEST_CASE("Controller and gaze action sets stay active together")
 {
-	auto app = mock_controller_app();
+	application app;
+	mock_controller_app(app);
 	app.controller_action_set = reinterpret_cast<XrActionSet>(1);
 	app.gaze_action_set = reinterpret_cast<XrActionSet>(2);
 	app.xr.sync_actions = [](XrSession, const XrActionsSyncInfo *info) {
@@ -111,7 +113,8 @@ TEST_CASE("Controller and gaze action sets stay active together")
 
 TEST_CASE("Controller input panels remain visible without controller poses")
 {
-	auto app = mock_controller_app();
+	application app;
+	mock_controller_app(app);
 	app.controller_pose_flags = {};
 	app.controller_inputs[0].active = {true, true, true, true, true};
 	app.controller_inputs[0].primary = true;
@@ -179,7 +182,8 @@ TEST_CASE("Controller survey progresses through missing positions and pauses wit
 
 TEST_CASE("Survey captions and hidden-target guidance fit the existing instance buffer")
 {
-	auto app = mock_controller_app();
+	application app;
+	mock_controller_app(app);
 	app.session_state = XR_SESSION_STATE_FOCUSED;
 	app.view_space = reinterpret_cast<XrSpace>(42);
 	XrPosef head = {{0, 0, 0, 1}, {0, 1.6f, 0}};
@@ -212,7 +216,8 @@ TEST_CASE("Survey saves missing pose samples rather than substituting zeros or d
 	REQUIRE(mkdtemp(temporary) != nullptr);
 	const auto directory = std::filesystem::path(temporary) / "capture";
 	{
-		auto app = mock_controller_app();
+		application app;
+		mock_controller_app(app);
 		app.controller_survey.open(directory.c_str());
 		app.session_state = XR_SESSION_STATE_FOCUSED;
 		app.view_space = reinterpret_cast<XrSpace>(42);
@@ -266,7 +271,8 @@ TEST_CASE("Survey reports summary write failure")
 
 TEST_CASE("Survey preview and forward cue stay fixed while the wearer glances aside")
 {
-	auto app = mock_controller_app();
+	application app;
+	mock_controller_app(app);
 	app.session_state = XR_SESSION_STATE_FOCUSED;
 	app.view_space = reinterpret_cast<XrSpace>(42);
 	static XrPosef test_head;
@@ -338,7 +344,8 @@ TEST_CASE("Survey reference reset preserves the trial and returns directly to re
 
 TEST_CASE("Survey keeps a solid hand target box visible when controller poses are lost")
 {
-	auto app = mock_controller_app();
+	application app;
+	mock_controller_app(app);
 	app.session_state = XR_SESSION_STATE_FOCUSED;
 	app.view_space = reinterpret_cast<XrSpace>(42);
 	active = false;

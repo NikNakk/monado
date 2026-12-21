@@ -293,6 +293,9 @@ struct xrt_space_overseer
 	                                           enum xrt_reference_space_type type,
 	                                           const struct xrt_pose *offset);
 
+	//! Notify existing sessions of new STAGE bounds without changing the space transform.
+	void (*notify_stage_bounds_changed)(struct xrt_space_overseer *xso);
+
 	/*!
 	 * Create a localspace and a localfloorspace.
 	 *

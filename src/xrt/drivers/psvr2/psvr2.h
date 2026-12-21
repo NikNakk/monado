@@ -26,6 +26,7 @@ extern "C" {
 #include "xrt/xrt_prober.h"
 #include "xrt/xrt_tracking.h"
 #include "tracking/t_constellation.h"
+#include "psvr2_function_button.h"
 
 #include "os/os_threading.h"
 #include "os/os_time.h"
@@ -234,6 +235,8 @@ struct psvr2_et_combined_data
 	struct xrt_vec3 unk_float_18;
 };
 
+#include "psvr2_eye_fit.h"
+
 struct psvr2_et_data
 {
 	struct os_thread_helper eye_tracking_thread;
@@ -249,6 +252,9 @@ struct psvr2_et_data
 
 	struct os_mutex data_mutex;
 	bool data_mutex_created;
+
+	struct psvr2_eye_fit eye_fit;
+	int64_t eye_fit_updated_ns;
 
 	struct psvr2_et_eye_data eyes[2];
 	struct psvr2_et_combined_data combined;
@@ -297,6 +303,7 @@ struct psvr2_hmd
 	uint8_t dprx_status;               //< DisplayPort receiver status
 	xrt_atomic_s32_t proximity_sensor; //< Atomic state for whether the proximity sensor is triggered
 	bool function_button;              //< Boolean state for whether the function button is pressed
+	struct psvr2_function_button_gesture function_button_gesture;
 
 	bool ipd_updated; //< Whether the IPD has been updated, and an HMD info refresh is needed
 	uint8_t ipd_mm;   //< IPD dial value in mm, from 59 to 72mm
@@ -355,6 +362,8 @@ struct psvr2_hmd
 	struct xrt_frame_sink *passthrough_sinks[2];
 	//! Mode-4 conversion/pushes outside data_lock; detach drains these before freeing sinks.
 	uint32_t mode4_passthrough_pushes_in_flight;
+	//! True while a compositor passthrough consumer is actively displaying camera frames.
+	bool passthrough_demand;
 
 	/* USB communication */
 	libusb_context *ctx;
@@ -525,6 +534,9 @@ psvr2_get_face_tracking(struct xrt_device *xdev,
 
 xrt_result_t
 psvr2_set_passthrough_sinks(struct xrt_device *xdev, struct xrt_frame_sink *left, struct xrt_frame_sink *right);
+
+xrt_result_t
+psvr2_set_passthrough_active(struct xrt_device *xdev, bool active);
 
 //! Whether the LED detector stream, not the camera frames, announces exposures for Sense LED timing.
 //! True with PSVR2_LED_DETECTOR_BLOBS in any camera mode other than 4. Caller holds data_lock.

@@ -17,6 +17,7 @@
 
 #include "vk/vk_mini_helpers.h"
 
+#include "render/render_depth_mesh.h"
 #include "render/render_interface.h"
 #include "util/u_debug.h"
 #include "util/u_logging.h"
@@ -1349,7 +1350,7 @@ render_resources_init(struct render_resources *r,
 	    .pNext = NULL,
 	    .flags = 0, // Reserved.
 	    .queryType = VK_QUERY_TYPE_TIMESTAMP,
-	    .queryCount = r->gpu_pass_timing ? 6 : 2, // Frame and optional pass pairs.
+	    .queryCount = r->gpu_pass_timing ? 9 : 2, // Frame and optional pass pairs.
 	    .pipelineStatistics = 0,                  // Not used.
 	};
 
@@ -1387,6 +1388,8 @@ render_resources_fini(struct render_resources *r)
 
 	render_buffer_fini(vk, &r->apple_target_debug.buffer);
 #endif
+
+	render_depth_mesh_fini(r);
 
 	D(Sampler, r->samplers.mock);
 	D(Sampler, r->samplers.repeat);
@@ -1470,18 +1473,28 @@ render_resources_get_timestamps(struct render_resources *r, uint64_t *out_gpu_st
 	 * Query how long things took.
 	 */
 
-	VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
+	/*
+	 * Callers read these only after the frame's fence or a queue idle, so
+	 * the results are already available. Do not wait: a driver that has
+	 * not made them available (KosmicKrisp after a GPU stall) would turn
+	 * a missing timing sample into VK_ERROR_DEVICE_LOST. Skip the sample.
+	 */
+	VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT;
 	uint64_t timestamps[2] = {0};
 
-	vk->vkGetQueryPoolResults( //
-	    vk->device,            // device
-	    r->query_pool,         // queryPool
-	    0,                     // firstQuery
-	    2,                     // queryCount
-	    sizeof(uint64_t) * 2,  // dataSize
-	    timestamps,            // pData
-	    sizeof(uint64_t),      // stride
-	    flags);                // flags
+	ret = vk->vkGetQueryPoolResults( //
+	    vk->device,                  // device
+	    r->query_pool,               // queryPool
+	    0,                           // firstQuery
+	    2,                           // queryCount
+	    sizeof(uint64_t) * 2,        // dataSize
+	    timestamps,                  // pData
+	    sizeof(uint64_t),            // stride
+	    flags);                      // flags
+
+	if (ret != VK_SUCCESS) {
+		return false;
+	}
 
 
 	/*
@@ -1517,7 +1530,8 @@ render_resources_get_duration(struct render_resources *r, uint64_t *out_gpu_dura
 	 * Query how long things took.
 	 */
 
-	VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
+	// No wait, see render_resources_get_timestamps.
+	VkQueryResultFlags flags = VK_QUERY_RESULT_64_BIT;
 	uint64_t timestamps[2] = {0};
 
 	ret = vk->vkGetQueryPoolResults( //
@@ -1548,18 +1562,23 @@ render_resources_get_duration(struct render_resources *r, uint64_t *out_gpu_dura
 bool
 render_resources_get_pass_durations(struct render_resources *r,
                                     uint64_t *out_composition_ns,
-                                    uint64_t *out_distortion_ns)
+                                    uint64_t *out_distortion_ns,
+                                    uint64_t *out_ingest_ns,
+                                    uint64_t *out_warp_ns)
 {
 	if (!r->gpu_pass_timing) {
 		return false;
 	}
-	uint64_t ticks[4] = {0};
+	uint64_t ticks[7] = {0};
 	struct vk_bundle *vk = r->vk;
-	VkResult ret = vk->vkGetQueryPoolResults(vk->device, r->query_pool, 2, 4, sizeof(ticks), ticks,
+	VkResult ret = vk->vkGetQueryPoolResults(vk->device, r->query_pool, 2, r->gpu_mesh_mode ? 7 : 4,
+	                                         sizeof(ticks), ticks,
 	                                         sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
 	if (ret != VK_SUCCESS) {
 		return false;
 	}
+	*out_ingest_ns = (uint64_t)((double)(ticks[5] - ticks[4]) * vk->features.timestamp_period);
+	*out_warp_ns = (uint64_t)((double)(ticks[6] - ticks[5]) * vk->features.timestamp_period);
 	*out_composition_ns = (uint64_t)((double)(ticks[1] - ticks[0]) * vk->features.timestamp_period);
 	*out_distortion_ns = (uint64_t)((double)(ticks[3] - ticks[2]) * vk->features.timestamp_period);
 	return true;

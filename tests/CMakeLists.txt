@@ -11,7 +11,6 @@ set(tests
     tests_present_wait_delay
     tests_cxx_wrappers
     tests_macos_display_timing
-    tests_macos_presenter
     tests_deque
     tests_dead_reckoning
     tests_desktop_pose
@@ -111,8 +110,20 @@ foreach(testname ${tests})
 	set_target_properties(${testname} PROPERTIES FOLDER monado_tests)
 endforeach()
 
+# Covers macOS-only code: presenter, room scan, play area and Sense calibration.
 if(APPLE)
-	target_sources(tests_macos_presenter PRIVATE ../src/xrt/compositor/main/comp_macos_presenter.c)
+	add_executable(
+		tests_macos_presenter tests_macos_presenter.cpp
+				      ../src/xrt/compositor/main/comp_macos_presenter.c
+		)
+	target_link_libraries(
+		tests_macos_presenter PRIVATE xrt-external-catch2 aux_util aux_util_room_scan
+		)
+	add_test(
+		NAME tests_macos_presenter
+		COMMAND tests_macos_presenter --success --allow-running-no-tests
+		)
+	set_target_properties(tests_macos_presenter PROPERTIES FOLDER monado_tests)
 	foreach(mode native wsi wsi-adaptive invalid)
 		add_test(NAME tests_macos_presenter_${mode} COMMAND tests_macos_presenter "[presenter-runtime]")
 		set_tests_properties(tests_macos_presenter_${mode} PROPERTIES
@@ -252,6 +263,7 @@ if(XRT_HAVE_VULKAN)
 		tests_projection_quad.cpp
 		tests_layer_specialization.cpp
 		tests_render_gfx_foveation.cpp
+		tests_render_depth_mesh.cpp
 		${_distortion_bench_headers}
 		)
 	target_link_libraries(tests_render_compute PRIVATE aux_render aux_render_cache comp_util aux_vk aux_shaders xrt-external-catch2)
@@ -730,7 +742,11 @@ if(XRT_BUILD_DRIVER_PSSENSE)
 endif()
 
 if(APPLE AND TARGET psvr2-openxr-test)
-	add_executable(tests_psvr2_controller_visuals tests_psvr2_controller_visuals.mm)
+	add_executable(
+		tests_psvr2_controller_visuals
+		tests_psvr2_controller_visuals.mm
+		../src/xrt/targets/psvr2_openxr_test/psvr2_eye_fit_client.c
+		)
 	target_compile_features(tests_psvr2_controller_visuals PRIVATE cxx_std_17)
 	target_link_libraries(
 		tests_psvr2_controller_visuals
@@ -738,6 +754,7 @@ if(APPLE AND TARGET psvr2-openxr-test)
 			xrt-external-catch2
 			xrt-external-openxr
 			aux_metal_foveation
+			aux_util
 			"-framework Foundation"
 			"-framework Metal"
 			"-framework CoreGraphics"
@@ -768,6 +785,11 @@ if(UNIX AND XRT_FEATURE_OPENXR AND TARGET ipc_server AND TARGET target_instance)
 endif()
 
 if(APPLE)
+ add_executable(tests_play_area_reloc tests_play_area_reloc.cpp)
+ target_compile_features(tests_play_area_reloc PRIVATE cxx_std_17)
+ target_link_libraries(tests_play_area_reloc PRIVATE aux_util_room_scan aux_util aux_os xrt-external-catch2)
+ add_test(NAME tests_play_area_reloc COMMAND tests_play_area_reloc)
+
  add_executable(tests_metal_foveation_angular tests_metal_foveation_angular.mm)
  target_compile_features(tests_metal_foveation_angular PRIVATE cxx_std_17)
  target_link_libraries(tests_metal_foveation_angular PRIVATE aux_metal_foveation xrt-external-openxr xrt-external-catch2 "-framework Metal")

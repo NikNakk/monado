@@ -475,19 +475,15 @@ create_layer_pipeline(struct vk_bundle *vk,
 	    VK_COLOR_COMPONENT_B_BIT |               //
 	    VK_COLOR_COMPONENT_A_BIT;                //
 
-	/*
-	 * We are using VK_BLEND_FACTOR_ONE for the dst alpha write
-	 * to make sure that there is a valid value there, makes
-	 * the debug UI work when inspecting the scratch images.
-	 */
+	// Porter-Duff source over: alpha tracks the combined layer coverage.
 	const VkPipelineColorBlendAttachmentState blend_attachment_state = {
 	    .blendEnable = VK_TRUE,
 	    .colorWriteMask = all_components,
 	    .srcColorBlendFactor = src_blend_factor,
 	    .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
 	    .colorBlendOp = VK_BLEND_OP_ADD,
-	    .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
-	    .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+	    .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+	    .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
 	    .alphaBlendOp = VK_BLEND_OP_ADD,
 	};
 
@@ -1099,11 +1095,14 @@ render_gfx_begin(struct render_gfx *render)
 	    &begin_info);               //
 	VK_CHK_WITH_RET(ret, "vkBeginCommandBuffer", false);
 
+	render->r->gpu_mesh_mode = 0;
+	render->r->gpu_mesh_reused = false;
+	render->r->gpu_mesh_scale = 0.0f;
 	vk->vkCmdResetQueryPool(   //
 	    render->r->cmd,        //
 	    render->r->query_pool, //
 	    0,                     // firstQuery
-	    2);                    // queryCount
+	    render->r->gpu_pass_timing ? 9 : 2); // queryCount
 
 	vk->vkCmdWriteTimestamp(               //
 	    render->r->cmd,                    //

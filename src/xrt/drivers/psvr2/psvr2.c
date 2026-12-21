@@ -770,6 +770,16 @@ psvr2_hmd_update_inputs(struct xrt_device *xdev)
 }
 
 #ifdef XRT_OS_OSX
+static uint64_t
+psvr2_get_system_passthrough_toggle_count(struct xrt_device *xdev)
+{
+	struct psvr2_hmd *hmd = psvr2_hmd(xdev);
+	os_mutex_lock(&hmd->data_lock);
+	uint64_t count = hmd->function_button_gesture.toggle_count;
+	os_mutex_unlock(&hmd->data_lock);
+	return count;
+}
+
 /* Caller holds data_lock. One publication per USB batch or SLAM record. */
 static void
 psvr2_publish_tracking_locked(struct psvr2_hmd *hmd)
@@ -1031,9 +1041,21 @@ psvr2_hmd_get_tracked_pose(struct xrt_device *xdev,
 	// Push the eye pose before the head pose if required, so that we're returning the gaze relative to the head
 	if (name == XRT_INPUT_GENERIC_EYE_GAZE_POSE) {
 		if (hmd->et_data.gaze_relation_history == NULL) {
+			os_mutex_unlock(&hmd->data_lock);
 			*out_relation = (struct xrt_space_relation)XRT_SPACE_RELATION_ZERO;
 			return XRT_SUCCESS;
 		}
+#ifdef XRT_OS_OSX
+		struct xrt_space_relation newest_gaze = XRT_SPACE_RELATION_ZERO;
+		int64_t newest_gaze_ns = 0;
+		const int64_t stale_after_ns = 150 * U_TIME_1MS_IN_NS;
+		if (!m_relation_history_get_latest(hmd->et_data.gaze_relation_history, &newest_gaze_ns, &newest_gaze) ||
+		    prediction_ns_hw - newest_gaze_ns > stale_after_ns) {
+			os_mutex_unlock(&hmd->data_lock);
+			*out_relation = (struct xrt_space_relation)XRT_SPACE_RELATION_ZERO;
+			return XRT_SUCCESS;
+		}
+#endif
 		m_relation_history_get(hmd->et_data.gaze_relation_history, prediction_ns_hw,
 		                       m_relation_chain_reserve(&chain));
 	}
@@ -1208,6 +1230,11 @@ process_status_report(struct psvr2_hmd *hmd, uint8_t *buf, int bytes_read, timep
 
 	hmd->dprx_status = hdr->dprx_status;
 	hmd->proximity_sensor = hdr->prox_sensor_flag;
+#ifdef XRT_OS_OSX
+	if (hdr->function_button && !hmd->function_button) {
+		psvr2_function_button_press(&hmd->function_button_gesture, received_ns);
+	}
+#endif
 	hmd->function_button = hdr->function_button;
 
 	hmd->ipd_updated |= (hmd->ipd_mm != hdr->ipd_dial_mm);
@@ -2904,6 +2931,10 @@ psvr2_hmd_create(struct xrt_prober_device *xpdev)
 	hmd->base.set_output = psvr2_hmd_set_output;
 	hmd->base.get_compositor_info = psvr2_hmd_get_compositor_info;
 	hmd->base.set_passthrough_sinks = psvr2_set_passthrough_sinks;
+	hmd->base.set_passthrough_active = psvr2_set_passthrough_active;
+#ifdef XRT_OS_OSX
+	hmd->base.get_system_passthrough_toggle_count = psvr2_get_system_passthrough_toggle_count;
+#endif
 	if (hmd->gaze_streams_enabled) {
 		hmd->base.begin_feature = psvr2_begin_feature;
 		hmd->base.end_feature = psvr2_end_feature;
@@ -3137,6 +3168,39 @@ psvr2_set_passthrough_sinks(struct xrt_device *xdev, struct xrt_frame_sink *left
 	hmd->passthrough_sinks[0] = left;
 	hmd->passthrough_sinks[1] = right;
 	os_mutex_unlock(&hmd->data_lock);
+
+	return XRT_SUCCESS;
+}
+
+xrt_result_t
+psvr2_set_passthrough_active(struct xrt_device *xdev, bool active)
+{
+	if (xdev == NULL || xdev->name != XRT_DEVICE_PSVR2) {
+		return XRT_ERROR_NOT_IMPLEMENTED;
+	}
+
+	struct psvr2_hmd *hmd = psvr2_hmd(xdev);
+	if (!hmd->camera_streams_enabled) {
+		return XRT_SUCCESS;
+	}
+
+	bool should_toggle = false;
+	enum psvr2_camera_mode target_mode = PSVR2_CAMERA_MODE_OFF;
+	os_mutex_lock(&hmd->data_lock);
+	hmd->passthrough_demand = active;
+	if (hmd->camera_mode == PSVR2_CAMERA_MODE_BOTTOM_SBS_BC4 && !hmd->auxiliary_streams_enabled &&
+	    hmd->dev != NULL && hmd->camera_enable != active) {
+		hmd->camera_enable = active;
+		should_toggle = true;
+		target_mode = active ? hmd->camera_mode : PSVR2_CAMERA_MODE_OFF;
+	}
+	os_mutex_unlock(&hmd->data_lock);
+
+	if (should_toggle) {
+		PSVR2_INFO(hmd, "%s passthrough camera stream (mode 0x%x)", active ? "Starting" : "Pausing",
+		           (unsigned)hmd->camera_mode);
+		(void)set_camera_mode(hmd, target_mode);
+	}
 
 	return XRT_SUCCESS;
 }

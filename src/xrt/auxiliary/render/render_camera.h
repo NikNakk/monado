@@ -79,6 +79,10 @@ render_camera_submit(struct render_camera *rc,
                      const struct render_camera_params *params,
                      bool *submitted);
 
+//! Wait for the camera pixels for a display handoff. The caller serializes this with submit.
+VkResult
+render_camera_wait(struct render_camera *rc, uint32_t index, uint64_t timeout_ns);
+
 //! Bounded drain. On timeout retain *rc and all GPU-visible storage; retry after
 //! completion or retain until device destruction. Never free pending resources.
 VkResult

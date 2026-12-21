@@ -20,6 +20,12 @@
 #include "vk/vk_cmd_pool.h"
 #include "xrt/xrt_device.h"
 
+#ifdef XRT_OS_OSX
+#include "util/comp_layer_accum.h"
+#include "util/comp_render.h"
+#include "util/comp_swapchain.h"
+#endif
+
 #include <cmath>
 #include <cstdlib>
 #include <vector>
@@ -781,3 +787,75 @@ TEST_CASE("Mesh encodes sRGB for packed 10-bit targets", "[aux_render][gpu]")
 	// More than half of all 10-bit codes lie between 8-bit ones.
 	CHECK(not_8bit > kDstSize * kDstSize / 4);
 }
+
+#ifdef XRT_OS_OSX
+TEST_CASE("Graphics stereo ASW uses the layer clock and retires pass timestamps", "[gpu][asw_graphics]")
+{
+	GfxFixture f;
+	f.init();
+	auto &r = f.r;
+	auto &vk = f.vk();
+	if (!r.gpu_pass_timing) {
+		VkQueryPoolCreateInfo info{};
+		info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+		info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+		info.queryCount = 9;
+		vk.vkDestroyQueryPool(vk.device, r.query_pool, nullptr);
+		r.query_pool = VK_NULL_HANDLE;
+		REQUIRE(vk.vkCreateQueryPool(vk.device, &info, nullptr, &r.query_pool) == VK_SUCCESS);
+		r.gpu_pass_timing = true;
+	}
+	struct Reset
+	{
+		~Reset() { unsetenv("XRT_COMPOSITOR_ASW_MOTION"); }
+	} reset;
+	setenv("XRT_COMPOSITOR_ASW_MOTION", "force", 1);
+	struct comp_swapchain sc{};
+	sc.images[0].views.no_alpha = &f.src.view;
+	sc.images[0].array_size = 1;
+	comp_render_dispatch_data d{};
+	comp_render_initial_init(&d, true, true);
+	comp_render_gfx_add_target(&d, &f.rtr);
+	comp_layer layer{};
+	layer.data.type = XRT_LAYER_PROJECTION;
+	layer.data.view_count = 2;
+	for (uint32_t i = 0; i < 2; ++i) {
+		layer.sc_array[i] = &sc.base.base;
+		auto &v = layer.data.proj.v[i];
+		v.pose = XRT_POSE_IDENTITY;
+		v.fov = f.hmd.distortion.fov[i];
+		v.sub.norm_rect = {0, 0, 1, 1};
+		const render_viewport_data vp = {i * kDstSize / 2, 0, kDstSize / 2, kDstSize};
+		const xrt_matrix_2x2 rot = {{{1, 0, 0, 1}}};
+		comp_render_gfx_add_squash_view(&d, &v.pose, &v.pose, &v.pose, &v.fov, VK_NULL_HANDLE, nullptr, &vp);
+		comp_render_gfx_add_target_view(&d, VK_NULL_HANDLE, &v.sub.norm_rect, &rot, &vp, &vp);
+	}
+	auto draw = [&](int64_t source, int64_t target, float scale) {
+		layer.data.timestamp = source;
+		d.target_display_ns = target;
+		render_gfx render{};
+		REQUIRE(render_gfx_init(&render, &r));
+		REQUIRE(render_gfx_begin(&render));
+		comp_render_gfx_dispatch(&render, &layer, 1, &d);
+		REQUIRE(render_gfx_end(&render));
+		VkSubmitInfo submit{};
+		submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+		submit.commandBufferCount = 1;
+		submit.pCommandBuffers = &r.cmd;
+		REQUIRE(vk.vkQueueSubmit(vk.main_queue->queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
+		REQUIRE(vk.vkQueueWaitIdle(vk.main_queue->queue) == VK_SUCCESS);
+		render_gfx_fini(&render);
+		uint64_t composition, distortion, ingest, warp;
+		REQUIRE(render_resources_get_pass_durations(&r, &composition, &distortion, &ingest, &warp));
+		CHECK(r.gpu_pass_path == 1);
+		CHECK(r.gpu_mesh_mode == 2);
+		CHECK(r.gpu_mesh_scale == scale);
+		CHECK(ingest + warp <= distortion);
+	};
+	draw(20000000, 20000000, 0);
+	draw(40000000, 40000000, 0);
+	draw(40000000, 50000000, 0.5f);
+	draw(40000000, 80000000, 1.25f);
+	draw(40000000, 200000000, 0);
+}
+#endif

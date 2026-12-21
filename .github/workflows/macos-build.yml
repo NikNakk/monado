@@ -5,7 +5,7 @@ name: macOS build
 on:
   push:
     branches-ignore:
-      - 'codex/threshold-releases'
+      - 'codex/threshold-release*'
   pull_request:
   workflow_dispatch:
 
@@ -23,7 +23,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26]
+        # Same runner image as the threshold release build.
+        os: [xcode-27]
         name: [default, all features]
         include:
           - name: default

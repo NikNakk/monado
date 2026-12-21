@@ -45,6 +45,9 @@ endif()
 
 if(XRT_FEATURE_SERVICE AND NOT WIN32)
 	add_subdirectory(ctl)
+	if(XRT_HAVE_OPENCV AND Eigen3_FOUND)
+		add_subdirectory(sense_calibrate)
+	endif()
 endif()
 
 if(XRT_FEATURE_SERVICE AND XRT_FEATURE_OPENXR)

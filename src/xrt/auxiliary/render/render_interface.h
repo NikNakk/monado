@@ -21,6 +21,7 @@
 
 
 struct render_distortion_pipeline_cache;
+struct render_depth_mesh;
 struct render_layer_pipeline_cache;
 struct render_blit_ms_pipeline_cache;
 
@@ -405,10 +406,14 @@ struct render_resources
 
 	VkQueryPool query_pool;
 
-	//! Opt-in compute pass queries, read only after the submission fence signals.
+	//! Opt-in compositor pass queries, read only after the submission fence signals.
 	bool gpu_pass_timing;
 	//! 0: clear, 1: projection fast path, 2: layer composition then distortion.
 	uint32_t gpu_pass_path;
+	//! Additional timestamps 6..8 bracket mesh ingest/flow and warp within distortion.
+	uint32_t gpu_mesh_mode; // 0 off, 1 depth only, 2 color ASW, 3 depth ASW
+	bool gpu_mesh_reused;
+	float gpu_mesh_scale;
 
 
 	/*
@@ -608,6 +613,9 @@ struct render_resources
 		VkBool32 use_identity_distortion;
 	} compute;
 
+	//! Lazily allocated opt-in depth-mesh reprojection state (`XRT_COMPOSITOR_DEPTH_MESH=1`).
+	struct render_depth_mesh *depth_mesh;
+
 	struct
 	{
 		//! Transform to go from UV to tangle angles.
@@ -770,7 +778,9 @@ render_resources_get_duration(struct render_resources *r, uint64_t *out_gpu_dura
 bool
 render_resources_get_pass_durations(struct render_resources *r,
                                     uint64_t *out_composition_ns,
-                                    uint64_t *out_distortion_ns);
+                                    uint64_t *out_distortion_ns,
+                                    uint64_t *out_ingest_ns,
+                                    uint64_t *out_warp_ns);
 
 
 /*
@@ -1073,7 +1083,9 @@ struct render_gfx_mesh_ubo_data
 		uint32_t value;
 		//! Depth reprojection: the second source is the depth image instead of an inset.
 		uint32_t has_depth;
-		uint32_t padding[2];
+		//! Preserve the squashed image's alpha in the distortion output.
+		uint32_t preserve_alpha;
+		uint32_t padding;
 	} has_inset;
 
 	// Depth reprojection (has_inset.has_depth), as in the compute distortion

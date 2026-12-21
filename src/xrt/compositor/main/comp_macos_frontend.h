@@ -6,10 +6,31 @@
 #import <QuartzCore/CAMetalLayer.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include "xrt/xrt_defines.h"
 
 struct comp_compositor;
 struct u_macos_hosted_client;
 struct comp_macos_frontend;
+
+enum comp_macos_system_view
+{
+	COMP_MACOS_SYSTEM_VIEW_OFF,
+	COMP_MACOS_SYSTEM_VIEW_PREPARING,
+	COMP_MACOS_SYSTEM_VIEW_VISIBLE,
+};
+
+bool
+comp_macos_frontend_has_active_host(struct comp_macos_frontend *frontend);
+
+void
+comp_macos_frontend_set_system_view(struct comp_macos_frontend *frontend, enum comp_macos_system_view view);
+struct u_play_area_view;
+void
+comp_macos_frontend_draw_play_area(struct comp_macos_frontend *frontend,
+                                   const struct u_play_area_view *view,
+                                   const struct xrt_pose *eye_poses,
+                                   const struct xrt_fov *fovs);
+
 struct comp_macos_frontend_info
 {
 	//! Borrowed until frontend destruction.

@@ -275,13 +275,17 @@ make_launch_environment(bool capture_current_environment, NSDictionary *saved_en
 	 * development bootstrap mode.
 	 */
 	set_default_environment_value(filtered, @"IPC_EXIT_WHEN_IDLE", @"1");
-	set_default_environment_value(filtered, @"IPC_EXIT_WHEN_IDLE_DELAY_MS", @"5000");
+	set_default_environment_value(filtered, @"IPC_EXIT_WHEN_IDLE_DELAY_MS", @"1800000");
 	set_default_environment_value(filtered, @"XRT_MACOS_EXIT_ON_DISPLAY_LOSS", @"1");
 	set_default_environment_value(filtered, @"XRT_MACOS_DISPLAY_LOSS_DELAY_MS", @"3000");
 	set_default_environment_value(filtered, @"XRT_MACOS_DISPLAY_LOSS_SHUTDOWN_WATCHDOG_MS", @"5000");
 	set_default_environment_value(filtered, @"XRT_MACOS_PREVENT_DISPLAY_SLEEP", @"1");
 	set_default_environment_value(filtered, @"PSSENSE_RECONNECT", @"1");
 	set_default_environment_value(filtered, @"XRT_PSSENSE_STAGE_RECENTER", @"1");
+	/* Enable Sense 6DoF via the headset's hardware LED detector stream (interface 8)
+	 * by default; cameras remain off unless passthrough is explicitly enabled. */
+	set_default_environment_value(filtered, @"PSVR2_SENSE_6DOF", @"1");
+	set_default_environment_value(filtered, @"PSVR2_LED_DETECTOR_BLOBS", @"1");
 
 	return filtered;
 }

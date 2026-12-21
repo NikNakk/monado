@@ -573,15 +573,22 @@ TEST_CASE("6DoF defaults enable the position hold, coast and prior re-acquisitio
 	setenv("PSVR2_SENSE_6DOF", "1", 1);
 	unsetenv("PSSENSE_HOLD_POSITION");
 	unsetenv("PSSENSE_COAST_POSITION");
+	unsetenv("PSVR2_LED_DETECTOR_BLOBS");
+	unsetenv("PSVR2_CAMERA_STREAMS");
+	unsetenv("PSVR2_CAMERA_MODE");
 	setenv("CONSTELLATION_TRACKER_PRIOR_REACQUIRE", "0", 1);
 
 	REQUIRE(psvr2_sense_tracking_requested());
 	auto value = [](const char *name) { return std::string(getenv(name) ? getenv(name) : ""); };
 	CHECK(value("PSSENSE_HOLD_POSITION") == "1");
 	CHECK(value("PSSENSE_COAST_POSITION") == "1");
+	CHECK(value("PSVR2_LED_DETECTOR_BLOBS") == "1");
+	CHECK(value("PSVR2_CAMERA_STREAMS") == "");
+	CHECK(value("PSVR2_CAMERA_MODE") == "");
 	CHECK(value("CONSTELLATION_TRACKER_PRIOR_REACQUIRE") == "0"); // an explicit setting wins
 
 	for (const char *name : {"PSVR2_SENSE_6DOF", "PSSENSE_HOLD_POSITION", "PSSENSE_COAST_POSITION",
+	                         "PSVR2_LED_DETECTOR_BLOBS", "PSVR2_CAMERA_STREAMS", "PSVR2_CAMERA_MODE",
 	                         "CONSTELLATION_TRACKER_PRIOR_REACQUIRE"}) {
 		unsetenv(name);
 	}

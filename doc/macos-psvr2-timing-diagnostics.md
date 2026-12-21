@@ -6,6 +6,299 @@ SPDX-License-Identifier: BSL-1.0
 
 # macOS PS VR2 timing diagnostics
 
+## Depth ASW gaps and yaw — 20 December 2026
+
+The user observed yaw judder on stationary objects and small gaps inside
+orbiting cubes with `--animate --depth-layer`, including 45 fps at 90 Hz.
+The last service session in the 23:46 log identified `86f225674`, PSVR2
+OpenXR Test and 2800 × 2856 IOSurfaces. Its render code matches `9008a7d11`.
+Of 8313 late-present warnings, 6555 reported 10–13 ms. These are waits
+relative to the desired present time. They cannot count dropped refreshes
+or identify which frames used depth ASW. There was no matching pass trace.
+
+Local changes on `9008a7d11` sample motion at shared vertices and keep the
+mesh fine wherever motion could displace an edge midpoint. A moving
+checkerboard card previously exposed four background pixels in the checked
+interior. The patched run exposed zero. A solid card at half extrapolation
+also passed. A stationary world-space card with eye yaw −0.1, 0 and +0.1
+radians landed at the predicted edge on the repeat. This checks projection
+math only. Live scanout timing still needs a headset comparison.
+
+ASW now records history without drawing the fresh depth warp below the
+existing translation threshold. Meshes at least 896 × 896 search at quarter
+and eighth resolution, retaining full mesh resolution for depth and filtered
+motion. This trades fine motion detail for a wider search and lower cost.
+Moving regions cost more to rasterize on repeats.
+
+Apple M5, service KK `ci-a37afe3d2873`, stereo 2800 × 2856 source to
+2000 × 2040 per eye, decimation 2, zero head translation, simulated 45→90.
+Two runs per version in alternating order (original, patched, patched,
+original). Serial host milliseconds include recording, submission and waiting
+for the mesh pass, excluding app work, distortion and presentation.
+
+| Version | Fresh median | Fresh p95 | Repeat median |
+| --- | ---: | ---: | ---: |
+| Original | 11.38–15.09 | 15.04–15.32 | 1.58–1.61 |
+| Patched | 7.65–9.07 | 11.31–11.46 | 3.19–3.20 |
+
+Run the depth benchmark in its own process because decimation is read once.
+It warms 60 pairs and measures 30. Use the ICD selection below.
+
+```sh
+XRT_COMPOSITOR_COMPUTE=0 build/arm64/tests/tests_render_compute '[.asw_depth_benchmark]'
+```
+
+Eight focused tests passed on KK and MoltenVK, all 37 regular render tests
+on MoltenVK and 16 pacing tests. TXR CLI local overrides now select the patched
+service and native client under `build/txr-asw-9008a7d11/macos-arm64` and
+matching arm64 and x86_64 Windows clients. These are staged copies, so
+rebuilding alone does not update them. No patched headset run yet.
+For yaw, compare the same slow sweep without animation at fixed half rate
+with motion off and forced, holding the standalone depth mesh setting
+constant. Check actual presentation callbacks and mesh mode as described below.
+
+## ASW offscreen checks — 20 December 2026
+
+Local changes on `72d1e0af4`, Apple M5, arm64 RelWithDebInfo. Prefer the
+graphics compositor and KosmicKrisp (KK) for WSI. The installed service
+already selects both. No service, driver or launcher was replaced.
+
+The offscreen graphics test drives a stereo projection through
+`comp_render_gfx_dispatch` with a stationary pose and recycled views.
+Changing the application display timestamp must count as a fresh frame.
+For a 20 ms source interval, the test checks a 10 ms repeat (scale 0.5),
+a 40 ms repeat (clamped to 1.25) and a stalled frame (zero). The display
+timestamp supplements image and pose identity. It is not a unique client
+submission ID. Callers missing either timestamp fall back to host timing.
+A gap over 100 ms between new samples resets flow. Extrapolation stops
+when a timed sample is over 100 ms old. This cutoff is provisional.
+
+With `VK_DRIVER_FILES` pointing at the desired arm64 ICD, run
+
+```sh
+cmake --build build/arm64 --target tests_render_compute tests_pacing comp_main
+XRT_COMPOSITOR_COMPUTE=0 build/arm64/tests/tests_render_compute \
+  '[asw_graphics],[render_depth_mesh],[timestamps],[.asw_benchmark]'
+build/arm64/tests/tests_pacing
+```
+
+The separate colour-only benchmark calls the shared pre-pass directly,
+alternating two synthetic stereo images at 2000 × 2040 per eye with
+simulated 45→90 Hz timestamps. The benchmark measures serial host time around
+recording, submitting and waiting for completion, first with queries off
+and then with queries on. Each phase warms up for 60 pairs and measures
+30 pairs. A shorter five-pair warmup showed a cold KK outlier (3.385 ms
+fresh). The ranges below are medians in ms across two runs per driver,
+ordered KK, MoltenVK, MoltenVK, KK. KK was the service's
+`upstream-20261217-2b65a3187` build and MoltenVK was 1.4.2.
+
+| Measurement | KK fresh | MoltenVK fresh | KK repeat | MoltenVK repeat |
+| --- | ---: | ---: | ---: | ---: |
+| Host, queries off | 1.784–1.787 | 1.294–1.304 | 1.005–1.008 | 0.751–0.753 |
+| Host, queries on | 2.180–2.201 | 1.357–1.375 | 1.446–1.457 | 0.769–0.821 |
+| GPU pass, queries on | 1.809–1.829 | 0.980–0.983 | 1.098–1.123 | 0.446–0.447 |
+
+GPU columns isolate ingest/flow on fresh frames and warp on repeats.
+Each occurs on a different refresh. All measurements exclude game rendering,
+lens distortion, presentation and concurrent GPU load. The query overhead
+is materially larger on KK. Its local Mesa source records extra compute
+work for out-of-pass timestamps and queues sample resolution
+(`src/kosmickrisp/vulkan/kk_query_pool.c`, `kk_CmdWriteTimestamp2`).
+This is a plausible contributor. The remaining uninstrumented gap has
+not been attributed to a particular shader or synchronization point.
+
+All seven focused tests passed on each driver and all 16 pacing tests passed.
+The broader render suite including the benchmark passed 36/36 on MoltenVK
+and 34/36 on KK. The camera pending-storage and private-output blocked-slot
+tests also failed on an isolated build of unmodified `72d1e0af4` on KK
+with the same seven failed assertions.
+
+The local Threshold Wine bridge on `feaa630` now gates projection depth
+on `MWXR_DEPTH_LAYERS=1` and runtime support. Use matching PE and Unix
+modules and, for D3D11, DXMT with depth imports (local changes on
+`39d9cba`). The x64 and Win32 builds, arm64 and x86_64 host modules,
+stub depth gate and bridge CTest suite passed. The rebuilt DXMT DLL is
+x64. No deployment or live Wine depth verification was performed.
+See the bridge's `docs/build-and-run.md` for supported formats and limits.
+
+For a headset comparison use graphics WSI, KK and unfoveated stereo first.
+Hold `U_PACING_APP_ASW_MODE=force` constant and compare motion off with
+`XRT_COMPOSITOR_ASW_MOTION=force`. Also capture normal pacing as a control.
+Enable `PSVR2_TIMING_TRACE=1` and `XRT_MACOS_GPU_PASS_TIMING=1` in the
+rendering process. In `compositor_gpu_pass.csv`, `mesh_mode` is 0 for
+no mesh work, 1 for depth only, 2 for colour ASW and 3 for depth ASW.
+`reused` describes mesh inputs only. Positive `motion_scale` indicates
+requested motion extrapolation. Pixel confidence can still suppress it.
+`ingest_ns` and `warp_ns` are **included** in `distortion_ns`. Subtract
+both for the remaining distortion work. Use nonzero Metal presentation
+callbacks to assess cadence and compare a trace-disabled run for overhead.
+No physical display or game cadence is established by the offscreen tests.
+
+## HL2 VR recorded motion on PS VR2 — 19 December 2026
+
+The private replay service at `11a75251d` used recorded head and controller
+poses with the physical PS VR2 display, gaze and Sense tracking disabled.
+The physical display measurements in this section used **unfoveated** rendering. The
+private launcher omitted the NotProton foveation settings, including
+`KK_IMPLICIT_FDM=auto` and `KK_IMPLICIT_FRAME_DISCARD=1`. The tested KK
+client supports the HL2 VR fix (Mesa `ab65c73c99d`). For an off-head
+comparison use the fixed-centre option and verify mapped eye passes.
+Live gaze tracking requires a separate worn test with live head poses.
+On Apple M5 with KosmicKrisp, WSI selected three images at 4000 × 2040,
+11.122208 ms per refresh and the non-feedback pacer with a 3 ms budget.
+
+Exclude the locked-screen startup (`psvr2-bench-20261219/base3`). The
+display initially woke, then macOS made it unavailable and Monado hid the
+window. All 472 Metal callbacks reported zero presentation time. Check
+that the session is unlocked before replay and keep the display awake
+during the run. WSI submits alone cannot verify display cadence.
+
+With `caffeinate -du` the displays stayed awake during locked-session
+replays, but Metal still returned zero presentation timestamps. These
+results measure application and compositor work only. Do not interpret
+GPU completion past desired present as a missed physical refresh. The
+predicted display time was 4 ms after desired present throughout.
+
+HL2 VR, 32-bit DXVK, KK, xrizer, service-side graphics WSI. Use the
+25–27 s clip from `session-20261125-001925`, height offset +1.2 m, 120
+warmup submissions, checkpoints at samples 0, 78 and 156. Compare the
+60 app intervals ending 11–70 client frames after each of the first two
+stereo captures, excluding synchronous capture work. Keep minimum app
+period enabled and change only the non-feedback compositor minimum and
+immediate wait return below refresh. One run per setting.
+
+| Budget | Early return | App fps | GPU past desired present | Median GPU headroom | Median scheduled wake to first predicted display |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 3 ms | off | 41.55 | 92/260 | +0.44 ms | 37.14 ms |
+| 3 ms | on | 47.83 | 152/224 | −0.40 ms | 44.04 ms |
+| 5 ms | off | 41.50 | 17/259 | +2.26 ms | 39.05 ms |
+| 5 ms | on | 47.74 | 21/225 | +1.72 ms | 45.95 ms |
+| 6 ms | off | 41.38 | 2/259 | +2.98 ms | 39.98 ms |
+| 6 ms | on | 47.99 | 2/224 | +2.57 ms | 46.85 ms |
+
+The six runs used identical service, runtime, driver and game hashes.
+All 30 eye/checkpoint comparisons against the 3 ms baseline scored at
+least 0.9865 SSIM. Steam state hashes were unchanged. Artifacts are
+under `psvr2-bench-20261219/{awake,early}{3,5,6}`.
+
+In the locked runs early return bought about 16% more app frames at 6 ms while
+extending the scheduled wake-to-display interval by about 7 ms. That
+interval is a prediction, not a measurement of motion-to-photon latency.
+
+### Unlocked 6 ms repeat
+
+Same private service `11a75251d`, clip, three WSI images and measurement
+windows. Exclude `unlocked6` after Wine reported a stack overflow and
+Monado kept reusing client frame 206. Both `unlockedEarly6` and the
+retry `unlockedOff6` completed 289 submissions. Every sampled WSI submit
+matched a nonzero Metal presentation callback. Count each client frame
+once at its first presentation for distinct game fps. Compositor rates
+include reprojected frames. Exclude the gap between measurement windows.
+
+| Early return | App fps | Distinct game fps shown | Compositor presents/s | Reused frames | Median scheduled wake to first presentation | GPU past target |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Off | 29.25 | 29.31 | 86.47 | 234/354 | 66.61 ms | 77/354 |
+| On | 34.57 | 34.21 | 81.65 | 165/284 | 75.55 ms | 41/284 |
+
+Median time between distinct game frames fell from 33.37 to 22.89 ms
+while p95 remained 44.49 ms. Median presentation was about 22.24 ms
+after desired present in both runs. GPU target overruns alone did not
+predict compositor cadence. Keep early return opt-in pending longer,
+counterbalanced runs. Scheduled wake to first presentation excludes
+tracking and panel scanout and is not motion-to-photon latency.
+
+### HL2 VR mirror and resolution sweep
+
+Same unlocked PS VR2 replay at `11a75251d`, early return off, 6 ms
+compositor budget, minimum app period, three WSI images. Keep the
+desktop window at 1280 × 720. Set `XRT_COMPOSITOR_SCALE_PERCENTAGE`
+on the private service and verify the two-layer eye swapchain in
+`wineopenxr.log`. The PS VR2 output stays at 4000 × 2040.
+
+In the disposable game copy, run a cfg before `+load half-life-000`
+that sets `hlvr_skip_mirror_view` to 0 or 1, then queries it. Verify
+the value and the saved map in `console.log`. With either setting the
+game still requested desktop presentation once per sampled frame. For
+the third condition keep the mirror skipped and set
+`MESA_VK_WSI_HEADLESS_SWAPCHAIN=1` **only in the Wine game process**.
+This removes desktop Metal presentation while retaining the game's
+swapchain API calls. Never propagate that flag to the headset service.
+Check the game log for zero desktop Metal callbacks and the service
+log for nonzero presentation times. Exclude the first 140% skip attempt
+(`mirror-140-1`), which hit a Wine stack overflow before loading the save.
+
+Distinct game frames per second at first Metal presentation, one
+successful run per condition. Each run completed 289 submissions and
+had matching component, clip, save and Steam state hashes. The game
+logged 120 desktop presentation requests in each windowed sample
+and zero in every headless sample.
+
+| Scale | Per eye | Mirror on | Mirror skipped | Skipped + headless desktop |
+| ---: | ---: | ---: | ---: | ---: |
+| 70% | 1400 × 1428 | 61.35 | 57.69 | 61.68 |
+| 100% | 2000 × 2040 | 42.96 | 41.61 | 42.44 |
+| 120% | 2400 × 2448 | 39.89 | 36.27 | 35.36 |
+| 140% | 2800 × 2856 | 28.91 | 28.99 | 29.15 |
+
+No consistent distinct-frame gain from removing desktop presentation.
+The compositor presented more often in the headless runs than with the
+mirror on at all four scales, by 1.06–2.56 presents/s. Repeat before
+attributing that small change to the desktop path. With the mirror on,
+median app begin-to-delivery time fell from 26.16 ms at 140% to 7.47 ms
+at 70%. This includes blocking and does not isolate GPU execution.
+See `psvr2-bench-20261219/mirror-results.csv` and `mirror-results.html`.
+
+## Simulated gaze for HL2 VR — 19 December 2026
+
+Private service `1e110627d` on local branch `codex/replay-simulated-gaze`
+adds `REMOTE_REPLAY_GAZE=sweep` to macOS file replay. The synthetic gaze
+is relative to the recorded head and repeats every 120 input samples.
+There is no eye sensor input. The TXR development CLI exposes it through
+`dev probe hl2vr --replay-foveation sweep`. Use `fixed` for a stationary
+centre and omit the option for the unfoveated control. Select the same
+private service for all three.
+
+At 90 Hz simulated refresh, 5 ms minimum compositor budget, minimum app
+period and early return off, the same 120 motion intervals gave the
+following results. The remote simulation uses different optics and
+presentation from the PS VR2. These are application prediction rates.
+
+| Mode | App fps | p95 interval | KK map changes / logged frames |
+| --- | ---: | ---: | ---: |
+| Off | 34.23 | 37.28 ms | — |
+| Fixed | 43.28 | 27.14 ms | 0 / 175 |
+| Sweep | 43.19 | 27.61 ms | 62 / 181 |
+
+One comparison per mode. KK applied the runtime profile to the
+5600 × 2856 side-by-side MSAA target. No logged frame changed maps
+between passes. See `replay-gaze-20261219/{off,cli-fixed,cli-sweep}`.
+Exclude `panel-sweep` and `panel-retry` with the proximity-logging build
+of the same commit. Both stopped before gameplay at USB status interface
+alternate setting 1, with no other Monado service running.
+
+### PS VR2 display retry with synthetic gaze
+
+After USB re-enumeration, the same proximity-logging build of
+`1e110627d` completed three off-head HL2 VR runs. See
+`replay-gaze-20261219/hmd-{sweep,off,fixed}` in run order and
+`analysis/proximity-only.patch`. The private service checked proximity
+before playback. There was no live eye input. The replay used the same
+clip and motion windows as the earlier display tests, 2800 × 2856 per
+eye, 90 Hz, three WSI images, 6 ms compositor minimum, minimum app
+period and early return off. Game, component and Steam state hashes
+matched. All sampled WSI submits had nonzero Metal presentation times.
+
+| Mode | Distinct game fps shown | Presents/s | Median scheduled wake to first presentation | p95 distinct-frame gap |
+| --- | ---: | ---: | ---: | ---: |
+| Off | 29.97 | 86.64 | 65.63 ms | 52.05 ms |
+| Fixed | 40.64 | 84.42 | 56.98 ms | 36.44 ms |
+| Sweep | 42.21 | 85.86 | 57.86 ms | 48.01 ms |
+
+KK logged 62 map changes during the sweep and none in the fixed run.
+No logged frame used conflicting maps. Both foveated modes improved
+distinct game throughput in this sample. One short run per mode cannot
+establish a winner between them or validate worn gaze quality.
+
 ## Half-rate MoltenVK graphics WSI — 11 December 2026
 
 On the user's moving-head runs, the 26 November revision `f9920e9c6` used

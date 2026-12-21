@@ -29,6 +29,7 @@ struct comp_multi_lifecycle_callbacks
 {
 	void (*set_active)(void *ctx, bool active);
 	void (*destroyed)(void *ctx);
+	xrt_result_t (*get_reference_bounds)(void *ctx, enum xrt_reference_space_type type, struct xrt_vec2 *bounds);
 };
 
 //! Only accepts a native compositor created by comp_multi.

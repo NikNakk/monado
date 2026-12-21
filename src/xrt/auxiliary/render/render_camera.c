@@ -122,12 +122,14 @@ render_camera_create(struct vk_bundle *vk,
                      VkImageLayout destination_layout,
                      uint32_t count)
 {
-	// These are linear UNORM views, matching the compositor output, which is
-	// already sRGB-encoded. An SRGB destination would encode it a second time.
-	if ((format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_B8G8R8A8_UNORM) || count == 0 ||
-	    count > XRT_MAX_SWAPCHAIN_IMAGES || extent.width == 0 || extent.height == 0 || camera_extent.width == 0 ||
-	    camera_extent.height == 0 || map_size == 0 || map_size > 4096 || !maps[0] || !maps[1] || !sources ||
-	    !source_views || !destinations ||
+	// Compute uses matching UNORM views. Graphics uses sRGB views, which
+	// decode the application samples and encode the result in hardware.
+	// Alpha stays linear in either case.
+	const bool supported_format = format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_B8G8R8A8_UNORM ||
+	                              format == VK_FORMAT_R8G8B8A8_SRGB || format == VK_FORMAT_B8G8R8A8_SRGB;
+	if (!supported_format || count == 0 || count > XRT_MAX_SWAPCHAIN_IMAGES || extent.width == 0 ||
+	    extent.height == 0 || camera_extent.width == 0 || camera_extent.height == 0 || map_size == 0 ||
+	    map_size > 4096 || !maps[0] || !maps[1] || !sources || !source_views || !destinations ||
 	    !supports(vk, format, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) ||
 	    !supports(vk, VK_FORMAT_BC4_UNORM_BLOCK,
 	              VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) {
@@ -353,6 +355,16 @@ render_camera_submit(struct render_camera *rc,
 done:
 	vk_cmd_pool_unlock(&rc->pool);
 	return ret;
+}
+
+VkResult
+render_camera_wait(struct render_camera *rc, uint32_t index, uint64_t timeout_ns)
+{
+	if (index >= rc->count || !rc->slots[index].pending) {
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
+	struct vk_bundle *vk = rc->vk;
+	return vk->vkWaitForFences(vk->device, 1, &rc->slots[index].fence, VK_TRUE, timeout_ns);
 }
 
 static void

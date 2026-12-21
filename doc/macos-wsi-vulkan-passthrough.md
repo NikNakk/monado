@@ -5,6 +5,28 @@ SPDX-License-Identifier: BSL-1.0
 
 # Vulkan camera composition for macOS WSI
 
+## Graphics passthrough candidate
+
+The 11 December candidate, based on `9033a57ad`, keeps the graphics
+compositor selected when `XRT_MACOS_WSI_PASSTHROUGH=1`. It preserves
+premultiplied layer coverage through the graphics layer pass and distortion
+mesh. The existing Vulkan camera pass samples the private sRGB render target
+and blends the camera behind the application before writing the WSI drawable.
+Graphics passthrough uses 8-bit sRGB to retain enough precision for coverage.
+
+The arm64 desktop simulation recorded 119 successful camera blends behind the
+diagnostic scene on MoltenVK and 119 on KosmicKrisp. The MoltenVK camera-only
+run recorded 118 successful submissions. The GPU pixel test also verifies
+linear-light blending into an sRGB image. PS VR2 camera imagery, head-motion
+stability and refresh cadence remain to be checked on the headset.
+
+For the physical check, start the service with `XRT_MACOS_PRESENTER=wsi`,
+`XRT_MACOS_WSI_PASSTHROUGH=1`, `PSVR2_CAMERA_STREAMS=1` and
+`XRT_COMPOSITOR_COMPUTE=0`. Run `psvr2-openxr-test --passthrough` for the
+blended scene and `--passthrough-only` to isolate the camera.
+
+## October implementation
+
 Updated 18 October 2026: the copy and camera compute pass are replaced by
 [fragment output passes](#fragment-output-pass-18-october-2026). Previously updated 17 October 2026. Worktree `build/review/wsi-integration`, based on
 `ec4c02591` plus the fork checkpoint recorded below. Native remains the default;

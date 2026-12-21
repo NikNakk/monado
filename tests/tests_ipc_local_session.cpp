@@ -113,6 +113,12 @@ struct Fixture
 // Only remote IPC transport is stubbed. Local session and compositor lifecycle are production code.
 extern "C" {
 xrt_result_t
+ipc_call_compositor_get_reference_bounds_rect(ipc_connection *, enum xrt_reference_space_type, xrt_vec2 *)
+{
+	return XRT_SPACE_BOUNDS_UNAVAILABLE;
+}
+
+xrt_result_t
 ipc_call_session_create(ipc_connection *, const xrt_session_info *, bool)
 {
 	++remote_creates;

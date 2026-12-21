@@ -172,6 +172,7 @@ struct comp_render_view_data
  */
 struct comp_render_dispatch_data
 {
+	int64_t target_display_ns;
 	struct comp_render_view_data views[XRT_MAX_VIEWS];
 
 	/*!
@@ -182,6 +183,9 @@ struct comp_render_dispatch_data
 
 	//! Fast path can be disabled for mirroing so needs to be an argument.
 	bool fast_path;
+
+	//! Keep graphics layer coverage for a camera pass after lens distortion.
+	bool preserve_alpha;
 
 	//! Very often true, can be disabled for debugging.
 	bool do_timewarp;

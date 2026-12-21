@@ -14,6 +14,8 @@ add_library(
 	render_output.c
 	render_output.h
 	render_compute.c
+	render_depth_mesh.c
+	render_depth_mesh.h
 	render_fullscreen.c
 	render_fullscreen.h
 	render_distortion.c

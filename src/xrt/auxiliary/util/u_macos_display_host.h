@@ -42,6 +42,7 @@ struct u_macos_display_host_ops
 {
 	xrt_result_t (*attach)(void *ctx, uint32_t client_id, uint32_t context_id);
 	xrt_result_t (*set_visibility)(void *ctx, uint32_t client_id, enum u_macos_display_host_visibility visibility);
+	void (*set_session_active)(void *ctx, uint32_t client_id, bool active);
 	void (*detach)(void *ctx, uint32_t client_id);
 };
 
@@ -66,6 +67,10 @@ u_macos_display_host_attach(uint32_t client_id, uint32_t context_id);
 
 xrt_result_t
 u_macos_display_host_set_visibility(uint32_t client_id, enum u_macos_display_host_visibility visibility);
+
+//! Track session lifetime independently of a hosted layer's visibility or focus.
+void
+u_macos_display_host_set_session_active(uint32_t client_id, bool active);
 
 //! Remove the client's host layer, restoring the service's own layer if needed.
 void

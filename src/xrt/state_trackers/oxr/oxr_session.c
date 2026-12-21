@@ -1762,6 +1762,19 @@ oxr_session_create(struct oxr_logger *log,
 	struct oxr_session *sess = NULL;
 
 	struct xrt_session_info xsi = {0};
+	const char *asw_env = getenv("XRT_ASW");
+	if (asw_env != NULL && asw_env[0] != '\0') {
+		if (strcmp(asw_env, "off") == 0 || strcmp(asw_env, "0") == 0 || strcmp(asw_env, "false") == 0) {
+			xsi.pacing_flags |= XRT_SESSION_PACING_ASW_OFF;
+		} else if (strcmp(asw_env, "depth") == 0 || strcmp(asw_env, "2") == 0) {
+			xsi.pacing_flags |= XRT_SESSION_PACING_ASW_DEPTH;
+		} else if (strcmp(asw_env, "auto") == 0 || strcmp(asw_env, "1") == 0 || strcmp(asw_env, "on") == 0 ||
+		           strcmp(asw_env, "true") == 0) {
+			xsi.pacing_flags |= XRT_SESSION_PACING_ASW_AUTO;
+		} else if (strcmp(asw_env, "force") == 0) {
+			xsi.pacing_flags |= XRT_SESSION_PACING_ASW_FORCE;
+		}
+	}
 	const XrSessionCreateInfoOverlayEXTX *overlay_info = OXR_GET_INPUT_FROM_CHAIN(
 	    createInfo, XR_TYPE_SESSION_CREATE_INFO_OVERLAY_EXTX, XrSessionCreateInfoOverlayEXTX);
 	if (overlay_info) {

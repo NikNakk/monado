@@ -1133,6 +1133,13 @@ multi_compositor_layer_projection(struct xrt_compositor *xc,
 		xrt_swapchain_reference(&mc->progress.layers[index].xscs[i], xsc[i]);
 	}
 	mc->progress.layers[index].data = *data;
+	uint32_t asw_code = (mc->xsi.pacing_flags & XRT_SESSION_PACING_ASW_MASK) >> XRT_SESSION_PACING_ASW_SHIFT;
+	if (asw_code != 0) {
+		mc->progress.layers[index].data.flags =
+		    (enum xrt_layer_composition_flags)((mc->progress.layers[index].data.flags &
+		                                        ~XRT_LAYER_COMPOSITION_ASW_MASK) |
+		                                       (asw_code << XRT_LAYER_COMPOSITION_ASW_SHIFT));
+	}
 	layer_gpu_reuse_claim(&mc->progress.layers[index]);
 
 	return XRT_SUCCESS;
@@ -1155,6 +1162,13 @@ multi_compositor_layer_projection_depth(struct xrt_compositor *xc,
 		xrt_swapchain_reference(&mc->progress.layers[index].xscs[i + data->view_count], d_xsc[i]);
 	}
 	mc->progress.layers[index].data = *data;
+	uint32_t asw_code = (mc->xsi.pacing_flags & XRT_SESSION_PACING_ASW_MASK) >> XRT_SESSION_PACING_ASW_SHIFT;
+	if (asw_code != 0) {
+		mc->progress.layers[index].data.flags =
+		    (enum xrt_layer_composition_flags)((mc->progress.layers[index].data.flags &
+		                                        ~XRT_LAYER_COMPOSITION_ASW_MASK) |
+		                                       (asw_code << XRT_LAYER_COMPOSITION_ASW_SHIFT));
+	}
 	layer_gpu_reuse_claim(&mc->progress.layers[index]);
 
 	return XRT_SUCCESS;
@@ -1358,6 +1372,19 @@ multi_compositor_set_thread_hint(struct xrt_compositor *xc, enum xrt_thread_hint
 {
 	// No-op
 	return XRT_SUCCESS;
+}
+
+static xrt_result_t
+multi_compositor_get_reference_bounds(struct xrt_compositor *xc,
+                                      enum xrt_reference_space_type type,
+                                      struct xrt_vec2 *bounds)
+{
+	struct multi_compositor *mc = multi_compositor(xc);
+	const struct comp_multi_lifecycle_callbacks *callbacks = mc->lifecycle_callbacks;
+	if (callbacks != NULL && callbacks->get_reference_bounds != NULL) {
+		return callbacks->get_reference_bounds(mc->lifecycle_ctx, type, bounds);
+	}
+	return xrt_comp_get_reference_bounds_rect(&mc->msc->xcn->base, type, bounds);
 }
 
 static xrt_result_t
@@ -1577,6 +1604,7 @@ multi_compositor_create(struct multi_system_compositor *msc,
 	mc->base.base.layer_commit_with_semaphore = multi_compositor_layer_commit_with_semaphore;
 	mc->base.base.destroy = multi_compositor_destroy;
 	mc->base.base.set_thread_hint = multi_compositor_set_thread_hint;
+	mc->base.base.get_reference_bounds_rect = multi_compositor_get_reference_bounds;
 	mc->base.base.get_display_refresh_rate = multi_compositor_get_display_refresh_rate;
 	mc->base.base.request_display_refresh_rate = multi_compositor_request_display_refresh_rate;
 	mc->msc = msc;
@@ -1599,6 +1627,13 @@ multi_compositor_create(struct multi_system_compositor *msc,
 	u_paf_create(msc->upaf, &mc->upa);
 	if ((xsi->pacing_flags & XRT_SESSION_PACING_USE_MIN_FRAME_PERIOD_BIT) != 0) {
 		u_pa_set_use_min_frame_period(mc->upa, true);
+	}
+	switch (xsi->pacing_flags & XRT_SESSION_PACING_ASW_MASK) {
+	case XRT_SESSION_PACING_ASW_OFF: u_pa_set_asw_mode(mc->upa, 0); break;
+	case XRT_SESSION_PACING_ASW_DEPTH:
+	case XRT_SESSION_PACING_ASW_AUTO: u_pa_set_asw_mode(mc->upa, 1); break;
+	case XRT_SESSION_PACING_ASW_FORCE: u_pa_set_asw_mode(mc->upa, 2); break;
+	default: break;
 	}
 
 	os_mutex_lock(&msc->list_and_timing_lock);

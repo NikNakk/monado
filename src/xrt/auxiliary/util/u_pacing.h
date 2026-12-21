@@ -528,6 +528,11 @@ struct u_pacing_app
 	void (*set_use_min_frame_period)(struct u_pacing_app *upa, bool enabled);
 
 	/*!
+	 * Override the per-client ASW pacing mode (0 = off, 1 = auto, 2 = force).
+	 */
+	void (*set_asw_mode)(struct u_pacing_app *upa, int mode);
+
+	/*!
 	 * Destroy this u_pacing_app.
 	 */
 	void (*destroy)(struct u_pacing_app *upa);
@@ -638,6 +643,14 @@ static inline void
 u_pa_set_use_min_frame_period(struct u_pacing_app *upa, bool enabled)
 {
 	upa->set_use_min_frame_period(upa, enabled);
+}
+
+static inline void
+u_pa_set_asw_mode(struct u_pacing_app *upa, int mode)
+{
+	if (upa->set_asw_mode != NULL) {
+		upa->set_asw_mode(upa, mode);
+	}
 }
 
 /*!

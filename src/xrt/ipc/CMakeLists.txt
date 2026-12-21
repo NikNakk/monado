@@ -195,8 +195,14 @@ if(APPLE AND XRT_FEATURE_SERVICE)
 		)
 	target_compile_definitions(ipc_client PRIVATE XRT_IPC_MACOS_METAL_IMPORT)
 
-	if(XRT_MODULE_COMPOSITOR_MAIN)
+	option(
+		XRT_FEATURE_MACOS_CLIENT_COMPOSITOR
+		"Compile the opt-in in-process macOS hosted compositor into ipc_client (pulls comp_main, OpenCV, and SDL2 into libopenxr_monado)"
+		OFF
+		)
+	if(XRT_MODULE_COMPOSITOR_MAIN AND XRT_FEATURE_MACOS_CLIENT_COMPOSITOR)
 		# Clients may composite in-process, hosted by the service. Opt-in at
+		# build time with -DXRT_FEATURE_MACOS_CLIENT_COMPOSITOR=ON and at
 		# run time with XRT_MACOS_CLIENT_COMPOSITOR=1.
 		target_sources(
 			ipc_client
@@ -243,7 +249,7 @@ target_include_directories(
 	PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
 	PRIVATE ${CMAKE_CURRENT_BINARY_DIR}
 	)
-target_link_libraries(ipc_server PRIVATE aux_util aux_util_process aux_util_debug_gui ipc_shared)
+target_link_libraries(ipc_server PRIVATE aux_util aux_util_room_scan aux_util_process aux_util_debug_gui ipc_shared)
 
 if(XRT_HAVE_SYSTEMD)
 	target_include_directories(ipc_server PRIVATE ${SYSTEMD_INCLUDE_DIRS})

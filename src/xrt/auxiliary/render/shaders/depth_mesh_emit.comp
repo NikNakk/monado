@@ -1,0 +1,107 @@
+// Copyright 2026, Nick Kennedy
+// SPDX-License-Identifier: BSL-1.0
+#version 450
+
+// Emits the compacted adaptive-mesh draw list (Vulkan 1.0, workgroup atomic compaction).
+// Each thread covers one 2x2 block of depth texels.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0, r32f) uniform readonly image2D invDepth;
+layout(set = 0, binding = 1, r8ui) uniform readonly uimage2D m1;
+layout(set = 0, binding = 2, r8ui) uniform readonly uimage2D m2;
+layout(set = 0, binding = 3, r8ui) uniform readonly uimage2D m3;
+layout(set = 0, binding = 4, r8ui) uniform readonly uimage2D m4;
+layout(set = 0, binding = 5, r8ui) uniform readonly uimage2D m5;
+
+layout(set = 0, binding = 6, std430) buffer DrawIndirect
+{
+	uint vertexCount;
+	uint instanceCount;
+	uint firstVertex;
+	uint firstInstance;
+}
+drawArgs;
+
+layout(set = 0, binding = 7, std430) writeonly buffer DrawList
+{
+	uint entries[];
+}
+drawList;
+
+layout(push_constant) uniform EmitParams
+{
+	ivec2 size;
+	int levels;
+	int pad;
+}
+u;
+
+shared uint s_groupCount;
+shared uint s_groupBase;
+
+#define MERGED_AT(IMG, B) \
+	(((B).x < imageSize(IMG).x && (B).y < imageSize(IMG).y) ? imageLoad((IMG), (B)).r : 0u)
+
+void
+main()
+{
+	if (gl_LocalInvocationIndex == 0u) {
+		s_groupCount = 0u;
+	}
+	barrier();
+
+	ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 origin = gid * 2;
+	uint values[4];
+	uint count = 0u;
+
+	if (origin.x < u.size.x && origin.y < u.size.y) {
+		int top = 0;
+		if (u.levels >= 1 && MERGED_AT(m1, gid) != 0u) {
+			top = 1;
+			if (u.levels >= 2 && MERGED_AT(m2, gid >> 1) != 0u) {
+				top = 2;
+				if (u.levels >= 3 && MERGED_AT(m3, gid >> 2) != 0u) {
+					top = 3;
+					if (u.levels >= 4 && MERGED_AT(m4, gid >> 3) != 0u) {
+						top = 4;
+						if (u.levels >= 5 && MERGED_AT(m5, gid >> 4) != 0u) {
+							top = 5;
+						}
+					}
+				}
+			}
+		}
+
+		if (top > 0) {
+			uint mask = (1u << uint(top)) - 1u;
+			if ((uint(origin.x) & mask) == 0u && (uint(origin.y) & mask) == 0u) {
+				values[0] = (uint(origin.y) * uint(u.size.x) + uint(origin.x)) | (uint(top) << 28);
+				count = 1u;
+			}
+		} else {
+			for (uint k = 0u; k < 4u; ++k) {
+				ivec2 t = origin + ivec2(int(k & 1u), int(k >> 1));
+				if (t.x < u.size.x && t.y < u.size.y && imageLoad(invDepth, t).r >= 0.0) {
+					values[count++] = uint(t.y) * uint(u.size.x) + uint(t.x);
+				}
+			}
+		}
+	}
+
+	uint localOffset = 0u;
+	if (count > 0u) {
+		localOffset = atomicAdd(s_groupCount, count);
+	}
+	barrier();
+
+	if (gl_LocalInvocationIndex == 0u && s_groupCount > 0u) {
+		s_groupBase = atomicAdd(drawArgs.instanceCount, s_groupCount);
+	}
+	barrier();
+
+	for (uint k = 0u; k < count; ++k) {
+		drawList.entries[s_groupBase + localOffset + k] = values[k];
+	}
+}

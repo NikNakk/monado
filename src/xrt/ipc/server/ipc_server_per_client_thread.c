@@ -510,6 +510,7 @@ ipc_server_client_destroy_session_and_compositor(volatile struct ipc_client_stat
 #ifdef __APPLE__
 	// Keep the attachment for a replacement session, but hide its old frame.
 	if (ics->hosted_attached) {
+		u_macos_display_host_set_session_active(ics->hosted_client_id, false);
 		(void)u_macos_display_host_set_visibility(ics->hosted_client_id, U_MACOS_DISPLAY_HOST_HIDDEN);
 		ipc_server_deactivate_session(ics);
 	}

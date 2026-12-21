@@ -7,6 +7,13 @@ SPDX-License-Identifier: BSL-1.0
 
 # macOS Port Tracker
 
+**20 December 2026** — Experimental stereo ASW remains opt-in.
+[Depth ASW coverage and yaw checks](macos-psvr2-timing-diagnostics.md#depth-asw-gaps-and-yaw--20-december-2026)
+cover reported moving-object gaps and late frames. The patch awaits headset validation.
+[Offscreen graphics checks and GPU timings](macos-psvr2-timing-diagnostics.md#asw-offscreen-checks--20-december-2026)
+cover KosmicKrisp and MoltenVK. Headset cadence and Wine depth delivery
+remain unverified.
+
 **3 December 2026: the foveation image-map work is merged** from
 `integration/foveation-image-maps`. It brings angular profiles through
 threshold-foveation, rate maps and profiles published on Metal swapchain
@@ -91,12 +98,11 @@ and an installed compositor driver change remain outstanding (24 October 2026).
 
 WSI became the default presenter on 22 November 2026: an unset or invalid
 `XRT_MACOS_PRESENTER` now selects calibrated CV WSI. `native` remains the
-explicit fallback and is still needed for PS VR2 passthrough, which WSI
-reports as unsupported unless `XRT_MACOS_WSI_PASSTHROUGH=1`; WSI passthrough
-needs compute and still shimmers in motion. The selector is read once per
-process, so switching needs a service restart. Fixing WSI passthrough, then
-retiring the native presenter, is the plan. The user's installed service
-already ran WSI; fresh installs and CI now do too.
+explicit fallback for PS VR2 passthrough. WSI offers an
+[opt-in graphics passthrough path](macos-wsi-vulkan-passthrough.md#graphics-passthrough-candidate)
+with `XRT_MACOS_WSI_PASSTHROUGH=1`. Its headset motion and cadence still need
+validation. The presenter and passthrough opts are read once per process, so
+switching requires a service restart.
 
 Presenter selection now uses `XRT_MACOS_PRESENTER=wsi|wsi-adaptive|native`
 (default `native`). `wsi` selects calibrated CV WSI; the old WSI selection
@@ -467,7 +473,8 @@ lifetimes and bounds pending XPC resources. Compatibility-bridge transport
 authentication now belongs to the external `macos-wine-xr` project. The
 former external-broker runtime override is retired.
 
-Contribution checks and Android/macOS version coverage are automated. Hardware
+Contribution checks (on `standards/*` pull requests and manual runs only) and
+Android/macOS version coverage are automated. Hardware
 regression runs remain user-owned. Human DCO sign-offs
 and upstream MR-specific changelog filenames remain submission prerequisites;
 see [the contribution preparation](macos-upstream-contribution.md).

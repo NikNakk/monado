@@ -1027,3 +1027,89 @@ TEST_CASE("u_pacing_compositor_display_timing keeps cadence without present info
 
 	u_pc_destroy(&upc);
 }
+
+TEST_CASE("u_pacing_app ASW half-rate lock and hysteresis")
+{
+	struct EnvGuard
+	{
+		EnvGuard(const char *val) { setenv("U_PACING_APP_ASW_MODE", val, 1); }
+		~EnvGuard() { unsetenv("U_PACING_APP_ASW_MODE"); }
+	};
+
+	const int64_t display_period_ns = unanoseconds(11111111ns).count(); // 90 Hz
+	const int64_t extra_ns = unanoseconds(1ms).count();
+
+	SECTION("force mode locks immediately to 2x display period")
+	{
+		EnvGuard guard("force");
+		u_pacing_app_factory *upaf = nullptr;
+		REQUIRE(XRT_SUCCESS == u_pa_factory_create(&upaf));
+		u_pacing_app *upa = nullptr;
+		u_paf_create(upaf, &upa);
+		REQUIRE(upa != nullptr);
+
+		int64_t now = unanoseconds(1s).count();
+		u_pa_info(upa, now + display_period_ns, display_period_ns, extra_ns);
+
+		int64_t fid = 0, wake = 0, disp = 0, period = 0;
+		u_pa_predict(upa, now, &fid, &wake, &disp, &period);
+		CHECK(period == display_period_ns * 2);
+
+		u_pa_destroy(&upa);
+		u_paf_destroy(&upaf);
+	}
+
+	SECTION("auto mode enters after 3 heavy frames and exits after 25 light frames without oscillating")
+	{
+		EnvGuard guard("auto");
+		u_pacing_app_factory *upaf = nullptr;
+		REQUIRE(XRT_SUCCESS == u_pa_factory_create(&upaf));
+		u_pacing_app *upa = nullptr;
+		u_paf_create(upaf, &upa);
+		REQUIRE(upa != nullptr);
+
+		int64_t now = unanoseconds(1s).count();
+		auto run_frame = [&](int64_t gpu_ms) {
+			u_pa_info(upa, now + display_period_ns, display_period_ns, extra_ns);
+			int64_t fid = 0, wake = 0, disp = 0, period = 0;
+			u_pa_predict(upa, now, &fid, &wake, &disp, &period);
+			int64_t t = std::max(now, wake);
+			u_pa_mark_point(upa, fid, U_TIMING_POINT_WAKE_UP, t);
+			t += unanoseconds(1ms).count();
+			u_pa_mark_point(upa, fid, U_TIMING_POINT_BEGIN, t);
+			t += unanoseconds(1ms).count();
+			u_pa_mark_delivered(upa, fid, t, disp);
+			t += gpu_ms * unanoseconds(1ms).count();
+			u_pa_mark_gpu_done(upa, fid, t);
+			now = disp;
+			return period;
+		};
+
+		// Light frames stay at 1x display period.
+		for (int i = 0; i < 4; ++i) {
+			CHECK(run_frame(2) == display_period_ns);
+		}
+		// 3 heavy frames trigger half-rate lock on the subsequent predict.
+		for (int i = 0; i < 3; ++i) {
+			run_frame(8);
+		}
+		CHECK(run_frame(8) == display_period_ns * 2);
+
+		// A brief burst of 5 light frames must NOT unlock early (hysteresis).
+		for (int i = 0; i < 5; ++i) {
+			CHECK(run_frame(2) == display_period_ns * 2);
+		}
+		// One heavy frame resets the unlock counter.
+		CHECK(run_frame(8) == display_period_ns * 2);
+
+		// 25 consecutive light frames unlock back to 1x display period.
+		int64_t last_period = 0;
+		for (int i = 0; i < 26; ++i) {
+			last_period = run_frame(2);
+		}
+		CHECK(last_period == display_period_ns);
+
+		u_pa_destroy(&upa);
+		u_paf_destroy(&upaf);
+	}
+}

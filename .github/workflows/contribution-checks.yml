@@ -3,9 +3,6 @@
 name: Contribution checks
 
 on:
-  push:
-    branches-ignore:
-      - 'codex/threshold-releases'
   pull_request:
   workflow_dispatch:
 
@@ -14,6 +11,10 @@ permissions:
 
 jobs:
   style-and-license:
+    # Only upstreaming work (standards/* branches) must meet upstream's rules.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.head_ref, 'standards/')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7

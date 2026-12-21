@@ -25,3 +25,5 @@ comp_psvr2_passthrough_sample(struct comp_psvr2_passthrough *pt,
                               struct comp_psvr2_passthrough_sample *sample);
 void
 comp_psvr2_passthrough_sample_release(struct comp_psvr2_passthrough_sample *sample);
+void
+comp_psvr2_passthrough_set_active(struct comp_psvr2_passthrough *pt, bool active);

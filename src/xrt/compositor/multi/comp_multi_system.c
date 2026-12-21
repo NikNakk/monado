@@ -665,6 +665,12 @@ static void
 update_session_state_locked(struct multi_system_compositor *msc)
 {
 	struct xrt_compositor *xc = &msc->xcn->base;
+	const bool has_active_sessions = msc->sessions.active_count > 0;
+	const bool system_view =
+	    msc->xcn->poll_system_view != NULL && msc->xcn->poll_system_view(msc->xcn, has_active_sessions);
+	const bool needs_frames = has_active_sessions || system_view;
+	const bool system_view_ended = msc->sessions.system_view_active && !system_view;
+	msc->sessions.system_view_active = system_view;
 
 	//! @todo Make this not be hardcoded.
 	const struct xrt_begin_session_info begin_session_info = {
@@ -697,7 +703,7 @@ update_session_state_locked(struct multi_system_compositor *msc)
 		break;
 
 	case MULTI_SYSTEM_STATE_STOPPED:
-		if (msc->sessions.active_count == 0) {
+		if (!needs_frames) {
 			break;
 		}
 
@@ -714,7 +720,15 @@ update_session_state_locked(struct multi_system_compositor *msc)
 		break;
 
 	case MULTI_SYSTEM_STATE_RUNNING:
-		if (msc->sessions.active_count > 0) {
+		if (needs_frames) {
+			break;
+		}
+
+		if (system_view_ended) {
+			// A hosted client can already have reclaimed the display. Don't
+			// try to acquire one more service drawable after restoring it.
+			xrt_comp_end_session(xc);
+			msc->sessions.state = MULTI_SYSTEM_STATE_STOPPED;
 			break;
 		}
 
@@ -724,7 +738,7 @@ update_session_state_locked(struct multi_system_compositor *msc)
 
 	case MULTI_SYSTEM_STATE_STOPPING:
 		// Just in case
-		if (msc->sessions.active_count > 0) {
+		if (needs_frames) {
 			msc->sessions.state = MULTI_SYSTEM_STATE_RUNNING;
 			U_LOG_D("Restarting native session, %u active app session(s).",
 			        (uint32_t)msc->sessions.active_count);
@@ -769,6 +783,14 @@ multi_main_loop(struct multi_system_compositor *msc)
 
 		if (msc->sessions.state == MULTI_SYSTEM_STATE_STOPPED) {
 			// Sleep and wait to be signaled.
+#ifdef XRT_OS_OSX
+			if (msc->xcn->poll_system_view != NULL) {
+				// A hosted client has no active service compositor session to wake us.
+				const struct timespec interval = {.tv_nsec = 25 * U_TIME_1MS_IN_NS};
+				pthread_cond_timedwait_relative_np(&msc->oth.cond, &msc->oth.mutex, &interval);
+				continue;
+			}
+#endif
 			os_thread_helper_wait_locked(&msc->oth);
 
 			// Loop back to running and session check.

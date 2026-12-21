@@ -44,6 +44,19 @@
 #include "layer_quad.frag.h"
 #include "mesh.frag.h"
 #include "mesh.vert.h"
+#include "depth_mesh_ingest.comp.h"
+#include "depth_mesh_merge.comp.h"
+#include "depth_mesh_emit.comp.h"
+#include "depth_mesh_warp.vert.h"
+#include "depth_mesh_warp.frag.h"
+#include "depth_mesh_rotation.frag.h"
+#include "depth_mesh_fill_down.comp.h"
+#include "depth_mesh_fill_up.frag.h"
+#include "depth_mesh_motion_luma.frag.h"
+#include "depth_mesh_motion_pyramid.comp.h"
+#include "depth_mesh_motion_flow.comp.h"
+#include "depth_mesh_motion_filter.comp.h"
+#include "depth_mesh_asw_color.frag.h"
 
 #if defined(__GNUC__)
 #pragma GCC diagnostic pop
@@ -130,6 +143,20 @@ render_shaders_load(struct render_shaders *s, struct vk_bundle *vk)
 	LOAD(layer_quad_vert);
 	LOAD(layer_quad_frag);
 
+	LOAD(depth_mesh_ingest_comp);
+	LOAD(depth_mesh_merge_comp);
+	LOAD(depth_mesh_emit_comp);
+	LOAD(depth_mesh_warp_vert);
+	LOAD(depth_mesh_warp_frag);
+	LOAD(depth_mesh_rotation_frag);
+	LOAD(depth_mesh_fill_down_comp);
+	LOAD(depth_mesh_fill_up_frag);
+	LOAD(depth_mesh_motion_luma_frag);
+	LOAD(depth_mesh_motion_pyramid_comp);
+	LOAD(depth_mesh_motion_flow_comp);
+	LOAD(depth_mesh_motion_filter_comp);
+	LOAD(depth_mesh_asw_color_frag);
+
 	VK_DEBUG(vk, "Shaders loaded!");
 
 	return true;
@@ -157,6 +184,20 @@ render_shaders_fini(struct render_shaders *s, struct vk_bundle *vk)
 	D(ShaderModule, s->layer_projection_frag);
 	D(ShaderModule, s->layer_quad_vert);
 	D(ShaderModule, s->layer_quad_frag);
+
+	D(ShaderModule, s->depth_mesh_ingest_comp);
+	D(ShaderModule, s->depth_mesh_merge_comp);
+	D(ShaderModule, s->depth_mesh_emit_comp);
+	D(ShaderModule, s->depth_mesh_warp_vert);
+	D(ShaderModule, s->depth_mesh_warp_frag);
+	D(ShaderModule, s->depth_mesh_rotation_frag);
+	D(ShaderModule, s->depth_mesh_fill_down_comp);
+	D(ShaderModule, s->depth_mesh_fill_up_frag);
+	D(ShaderModule, s->depth_mesh_motion_luma_frag);
+	D(ShaderModule, s->depth_mesh_motion_pyramid_comp);
+	D(ShaderModule, s->depth_mesh_motion_flow_comp);
+	D(ShaderModule, s->depth_mesh_motion_filter_comp);
+	D(ShaderModule, s->depth_mesh_asw_color_frag);
 
 	VK_DEBUG(vk, "Shaders destroyed!");
 }

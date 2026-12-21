@@ -85,6 +85,7 @@ their input from the same window, not from qwerty's SDL debug window.
 | Hold left Shift | Sprint |
 | Hold left Control / left Option | Focus the left / right controller instead of the head |
 | N, B | Menu, system |
+| P | Toggle the system camera view when WSI and system passthrough are enabled |
 | T F G H, V | Thumbstick up, left, down, right; click |
 | I J K L, M | Trackpad up, left, down, right; click |
 | C | Controllers follow the head, or stop following |
