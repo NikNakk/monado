@@ -301,10 +301,16 @@ TEST_CASE("Depth mesh reprojection lazy activation and opposite-eye disocclusion
 	render_shaders_fini(&shaders, &vk);
 }
 
-TEST_CASE("Depth mesh ASW residual motion extrapolates moving foreground object", "[render_depth_mesh][asw_motion][gpu]")
+enum class DepthScenario { Moving, Solid, Yaw, Benchmark };
+
+static void
+run_depth_asw(DepthScenario scenario)
 {
+	const bool benchmark = scenario == DepthScenario::Benchmark;
+	const bool yaw = scenario == DepthScenario::Yaw;
+	const bool solid = scenario == DepthScenario::Solid;
 	setenv("XRT_COMPOSITOR_DEPTH_MESH", "1", 1);
-	setenv("XRT_COMPOSITOR_DEPTH_MESH_DECIMATION", "1", 1);
+	setenv("XRT_COMPOSITOR_DEPTH_MESH_DECIMATION", benchmark ? "2" : "1", 1);
 	setenv("XRT_COMPOSITOR_DEPTH_MESH_MIN_TRANSLATION_MM", "2.0", 1);
 	setenv("XRT_COMPOSITOR_DEPTH_MESH_OPPOSITE_EYE", "1", 1);
 	setenv("XRT_COMPOSITOR_ASW_MOTION", "force", 1);
@@ -331,12 +337,13 @@ TEST_CASE("Depth mesh ASW residual motion extrapolates moving foreground object"
 	REQUIRE(vk_create_sampler_with_filter(&vk, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_FILTER_NEAREST,
 	                                      &nearest_sampler) == VK_SUCCESS);
 
-	const uint32_t W = 128, H = 128;
+	const uint32_t W = benchmark ? 2800 : 128, H = benchmark ? 2856 : 128;
 	const float near_z = 0.1f, far_z = 100.0f;
 	const float eye_x[2] = {-0.032f, +0.032f};
 	const float fov_angle = 0.78539816339f;
 
-	auto make_frame = [&](float card_x_min, float card_x_max, std::array<Image, 2> &c_imgs,
+	const float angle = yaw ? 0.10f : 0.0f;
+	auto make_frame = [&](float source_yaw, float card_x_min, float card_x_max, std::array<Image, 2> &c_imgs,
 	                      std::array<Image, 2> &d_imgs) {
 		for (uint32_t i = 0; i < 2; ++i) {
 			std::vector<uint8_t> rgba(size_t(W) * H * 4);
@@ -345,26 +352,27 @@ TEST_CASE("Depth mesh ASW residual motion extrapolates moving foreground object"
 				float ty = 1.0f - 2.0f * (float(y) + 0.5f) / float(H);
 				for (uint32_t x = 0; x < W; ++x) {
 					float tx = -1.0f + 2.0f * (float(x) + 0.5f) / float(W);
-					float wx1 = eye_x[i] + tx * 1.0f;
-					float wy1 = ty * 1.0f;
+					float z = cosf(source_yaw) + tx * sinf(source_yaw);
+					float wx1 = eye_x[i] + (tx * cosf(source_yaw) - sinf(source_yaw)) / z;
+					float wy1 = ty / z;
 					bool on_card =
 					    (wx1 >= card_x_min && wx1 <= card_x_max && wy1 >= -0.35f && wy1 <= 0.35f);
 					size_t idx = size_t(y) * W + x;
 					if (on_card) {
 						int cx = int(floorf((wx1 - card_x_min) * 20.0f));
 						int cy = int(floorf((wy1 + 0.35f) * 20.0f));
-						bool bright = ((cx + cy) & 1) == 0;
+						bool bright = solid || ((cx + cy) & 1) == 0;
 						rgba[idx * 4 + 0] = 240;
 						rgba[idx * 4 + 1] = bright ? 200 : 25;
 						rgba[idx * 4 + 2] = 20;
 						rgba[idx * 4 + 3] = 255;
-						depth[idx] = (far_z * (1.0f - near_z)) / (1.0f * (far_z - near_z));
+						depth[idx] = (far_z * (1.0f - z * near_z)) / (1.0f * (far_z - near_z));
 					} else {
 						rgba[idx * 4 + 0] = 20;
 						rgba[idx * 4 + 1] = 30;
 						rgba[idx * 4 + 2] = 220;
 						rgba[idx * 4 + 3] = 255;
-						depth[idx] = (far_z * (5.0f - near_z)) / (5.0f * (far_z - near_z));
+						depth[idx] = (far_z * (5.0f - z * near_z)) / (5.0f * (far_z - near_z));
 					}
 				}
 			}
@@ -376,8 +384,8 @@ TEST_CASE("Depth mesh ASW residual motion extrapolates moving foreground object"
 
 	std::array<Image, 2> f1_color{}, f1_depth{}, f2_color{}, f2_depth{};
 	// Frame 1: card at [-0.30, +0.10]; Frame 2: card moved right +0.08 to [-0.22, +0.18].
-	make_frame(-0.30f, +0.10f, f1_color, f1_depth);
-	make_frame(-0.22f, +0.18f, f2_color, f2_depth);
+	make_frame(-angle, yaw ? -0.22f : -0.30f, yaw ? +0.18f : +0.10f, f1_color, f1_depth);
+	make_frame(0.0f, -0.22f, +0.18f, f2_color, f2_depth);
 
 	auto make_input = [&](const std::array<Image, 2> &c, const std::array<Image, 2> &d, float alpha) {
 		render_depth_mesh_input in{};
@@ -400,78 +408,125 @@ TEST_CASE("Depth mesh ASW residual motion extrapolates moving foreground object"
 			e.src_fov = {-fov_angle, fov_angle, fov_angle, -fov_angle};
 			e.target_pose = e.src_pose;
 			e.target_fov = e.src_fov;
-			e.target_extent = {W, H};
+			e.target_extent = benchmark ? VkExtent2D{2000, 2040} : VkExtent2D{W, H};
 		}
 		return in;
 	};
 
 	VkImageView out_views[2] = {};
-	{
-		auto in1 = make_input(f1_color, f1_depth, 0.0f);
-		auto cmd = f.begin();
-		REQUIRE(render_depth_mesh_run(&r, cmd, &in1, out_views));
-		f.finish(cmd);
+	if (benchmark) {
+		std::array<std::vector<double>, 2> times;
+		for (int n = 1; n <= 90; ++n) {
+			auto in = n % 2 ? make_input(f1_color, f1_depth, 0) : make_input(f2_color, f2_depth, 0);
+			in.source_display_ns = n * 22222222LL;
+			for (int repeat : {0, 1}) {
+				in.target_display_ns = in.source_display_ns + repeat * 11111111LL;
+				auto start = std::chrono::steady_clock::now();
+				auto cmd = f.begin();
+				REQUIRE(render_depth_mesh_run(&r, cmd, &in, out_views) == (repeat != 0));
+				f.finish(cmd);
+				auto elapsed = std::chrono::steady_clock::now() - start;
+				if (n > 60) times[repeat].push_back(std::chrono::duration<double, std::milli>(elapsed).count());
+			}
+		}
+		for (int repeat : {0, 1}) {
+			auto &samples = times[repeat];
+			std::sort(samples.begin(), samples.end());
+			std::printf("Stereo depth %ux%u %s wall median %.3f ms, p95 %.3f ms\n", W, H,
+			            repeat ? "repeat" : "fresh", (samples[14] + samples[15]) / 2, samples[28]);
+		}
+	} else {
+		{
+			auto in1 = make_input(f1_color, f1_depth, 0.0f);
+			for (auto &eye : in1.eyes) {
+				eye.src_pose.orientation = {0, -sinf(angle / 2), 0, cosf(angle / 2)};
+			}
+			auto cmd = f.begin();
+			REQUIRE_FALSE(render_depth_mesh_run(&r, cmd, &in1, out_views));
+			f.finish(cmd);
+		}
+		{
+			auto in2 = make_input(f2_color, f2_depth, 0.0f);
+			auto cmd = f.begin();
+			REQUIRE_FALSE(render_depth_mesh_run(&r, cmd, &in2, out_views));
+			f.finish(cmd);
+		}
+		{
+			auto in3 = make_input(f2_color, f2_depth, solid ? 0.5f : 1.0f);
+			for (auto &eye : in3.eyes) {
+				eye.target_pose.orientation = {0, sinf(angle / 2), 0, cosf(angle / 2)};
+			}
+			auto cmd = f.begin();
+			REQUIRE(render_depth_mesh_run(&r, cmd, &in3, out_views));
+			f.finish(cmd);
+		}
+
+		VkImage out_img = render_depth_mesh_get_output_image(&r, 0);
+		VkFormat out_fmt = render_depth_mesh_get_output_format(&r);
+		const size_t bpp = (out_fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32) ? 4 : 8;
+		render_buffer rb{};
+		REQUIRE(render_buffer_init(&vk, &rb, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_memory, size_t(W) * H * bpp) ==
+		        VK_SUCCESS);
+		{
+			auto cmd = f.begin();
+			VkImageMemoryBarrier b{};
+			b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+			b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+			b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+			b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			b.image = out_img;
+			b.subresourceRange = color_range;
+			vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+			                        nullptr, 0, nullptr, 1, &b);
+			VkBufferImageCopy copy{};
+			copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+			copy.imageExtent = {W, H, 1};
+			vk.vkCmdCopyImageToBuffer(cmd, out_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, 1, &copy);
+			f.finish(cmd);
+		}
+
+		void *mapped = nullptr;
+		REQUIRE(vk.vkMapMemory(vk.device, rb.memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
+		const auto *bytes = static_cast<const uint8_t *>(mapped);
+
+		// The right edge moves from x=77.6 to 80.1 at half scale or 82.7 at full scale.
+		const int edge = solid ? 78 : 80;
+		float rgb[3];
+		unpack_pixel(bytes, out_fmt, size_t(64) * W + edge, rgb);
+		INFO("Extrapolated leading edge (x=" << edge << ", y=64) rgb=(" << rgb[0] << "," << rgb[1] << "," << rgb[2] << ")");
+		CHECK(rgb[0] > 0.6f);
+		CHECK(rgb[2] < 0.3f);
+
+		// Check coverage across the face, including the region swept by the leading edge.
+		int holes = 0;
+		for (int y = 46; y < 82; ++y) {
+			for (int x = 61; x <= edge; ++x) {
+				unpack_pixel(bytes, out_fmt, size_t(y) * W + x, rgb);
+				holes += rgb[0] < 0.5f;
+			}
+		}
+		CAPTURE(yaw);
+		CHECK(holes == 0);
+
+		if (yaw) {
+			// A fixed card's right edge moves from x=77.6 to x=84.4 under +0.1 rad yaw.
+			for (int x : {83, 85}) {
+				unpack_pixel(bytes, out_fmt, size_t(64) * W + x, rgb);
+				CHECK((rgb[0] > rgb[2]) == (x == 83));
+			}
+		}
+
+		// Static background far from the card must remain pure BLUE.
+		unpack_pixel(bytes, out_fmt, size_t(64) * W + 16, rgb);
+		INFO("Static background (x=16, y=64) rgb=(" << rgb[0] << "," << rgb[1] << "," << rgb[2] << ")");
+		CHECK(rgb[2] > 0.7f);
+		CHECK(rgb[0] < 0.3f);
+
+		vk.vkUnmapMemory(vk.device, rb.memory);
+		render_buffer_fini(&vk, &rb);
 	}
-	{
-		auto in2 = make_input(f2_color, f2_depth, 0.0f);
-		auto cmd = f.begin();
-		REQUIRE(render_depth_mesh_run(&r, cmd, &in2, out_views));
-		f.finish(cmd);
-	}
-	{
-		auto in3 = make_input(f2_color, f2_depth, 1.0f);
-		auto cmd = f.begin();
-		REQUIRE(render_depth_mesh_run(&r, cmd, &in3, out_views));
-		f.finish(cmd);
-	}
-
-	VkImage out_img = render_depth_mesh_get_output_image(&r, 0);
-	VkFormat out_fmt = render_depth_mesh_get_output_format(&r);
-	const size_t bpp = (out_fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32) ? 4 : 8;
-	render_buffer rb{};
-	REQUIRE(render_buffer_init(&vk, &rb, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_memory, size_t(W) * H * bpp) ==
-	        VK_SUCCESS);
-	{
-		auto cmd = f.begin();
-		VkImageMemoryBarrier b{};
-		b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-		b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-		b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-		b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-		b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-		b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		b.image = out_img;
-		b.subresourceRange = color_range;
-		vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
-		                        nullptr, 0, nullptr, 1, &b);
-		VkBufferImageCopy copy{};
-		copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-		copy.imageExtent = {W, H, 1};
-		vk.vkCmdCopyImageToBuffer(cmd, out_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, 1, &copy);
-		f.finish(cmd);
-	}
-
-	void *mapped = nullptr;
-	REQUIRE(vk.vkMapMemory(vk.device, rb.memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
-	const auto *bytes = static_cast<const uint8_t *>(mapped);
-
-	// Frame 2 right edge (eye 0 at x=-0.032): wx=+0.18 -> u=0.606 -> x=77.5.
-	// Extrapolated +0.08 -> wx=+0.26 -> u=0.646 -> x=82.7.
-	// So x=80, y=64 (BLUE in Frame 2) must now be RED/YELLOW foreground!
-	float rgb[3];
-	unpack_pixel(bytes, out_fmt, size_t(64) * W + 80, rgb);
-	INFO("Extrapolated leading edge (x=80, y=64) rgb=(" << rgb[0] << "," << rgb[1] << "," << rgb[2] << ")");
-	CHECK(rgb[0] > 0.6f);
-	CHECK(rgb[2] < 0.3f);
-
-	// Static background far from the card must remain pure BLUE.
-	unpack_pixel(bytes, out_fmt, size_t(64) * W + 16, rgb);
-	INFO("Static background (x=16, y=64) rgb=(" << rgb[0] << "," << rgb[1] << "," << rgb[2] << ")");
-	CHECK(rgb[2] > 0.7f);
-	CHECK(rgb[0] < 0.3f);
-
-	vk.vkUnmapMemory(vk.device, rb.memory);
-	render_buffer_fini(&vk, &rb);
 	render_depth_mesh_fini(&r);
 	for (uint32_t i = 0; i < 2; ++i) {
 		for (Image *img : {&f1_color[i], &f1_depth[i], &f2_color[i], &f2_depth[i]}) {
@@ -483,6 +538,26 @@ TEST_CASE("Depth mesh ASW residual motion extrapolates moving foreground object"
 	vk.vkDestroySampler(vk.device, linear_sampler, nullptr);
 	vk.vkDestroySampler(vk.device, nearest_sampler, nullptr);
 	render_shaders_fini(&shaders, &vk);
+}
+
+TEST_CASE("Depth mesh ASW residual motion extrapolates moving foreground object", "[render_depth_mesh][asw_motion][gpu]")
+{
+	run_depth_asw(DepthScenario::Moving);
+}
+
+TEST_CASE("Depth ASW keeps a solid moving face intact at half scale", "[render_depth_mesh][asw_motion][gpu]")
+{
+	run_depth_asw(DepthScenario::Solid);
+}
+
+TEST_CASE("Depth ASW keeps a stationary card fixed in world space during yaw", "[render_depth_mesh][asw_motion][gpu]")
+{
+	run_depth_asw(DepthScenario::Yaw);
+}
+
+TEST_CASE("Stereo depth ASW at PS VR2 resolution", "[.asw_depth_benchmark][gpu]")
+{
+	run_depth_asw(DepthScenario::Benchmark);
 }
 
 static void

@@ -47,15 +47,25 @@ struct render_depth_mesh_input
 	int64_t target_display_ns;
 	//! Optional explicit ASW extrapolation scale (>0 overrides timestamp ratio on reused frames; 0 = auto).
 	float extrapolate_scale;
+	//! Per-session ASW policy (0 = server default, 1 = off, 2 = depth-only, 3 = auto 1+2, 4 = force).
+	uint32_t asw_policy;
 };
 
 //! Returns true if `XRT_COMPOSITOR_DEPTH_MESH=1` is enabled.
 bool
 render_depth_mesh_enabled(void);
 
-//! Returns true if `XRT_COMPOSITOR_ASW_MOTION=1` is enabled.
+//! Returns true if `XRT_COMPOSITOR_ASW_MOTION` is enabled (`1`, `true`, `on`, `force`, `depth`, or `2`).
 bool
 render_depth_mesh_asw_motion_enabled(void);
+
+//! Returns true if color-only ASW 1.0 (without a depth layer) is enabled (`1`, `true`, `on`, or `force`).
+bool
+render_depth_mesh_asw_color_only_enabled(void);
+
+//! Returns true if ASW motion is enabled for the given layer policy (0 = inherit env, 1 = off, 2 = depth, 3 = auto, 4 = force).
+bool
+render_depth_mesh_asw_motion_for_policy(uint32_t policy, bool has_depth);
 
 //! Destroys any lazily allocated depth-mesh resources owned by `r`.
 void
@@ -70,7 +80,7 @@ render_depth_mesh_fini(struct render_resources *r);
  * Reasons include:
  * - `XRT_COMPOSITOR_DEPTH_MESH` and ASW are off,
  * - the submitted frame is fresh AND head translation is below the configured
- *   threshold (zero overhead on on-time frames), or
+ *   threshold (ASW may still prepare the cached mesh), or
  * - resource allocation fails (caller safely falls back to rotation-only).
  */
 bool

@@ -872,11 +872,16 @@ crc_distortion_fast_path(struct render_compute *render,
 		    d->target.cs.storage_view,         //
 		    d->target.cs.final_layout,         //
 		    target_viewport_datas);            //
-	} else if (data->type == XRT_LAYER_PROJECTION && render_depth_mesh_asw_motion_enabled() &&
+	} else if (data->type == XRT_LAYER_PROJECTION &&
+	           render_depth_mesh_asw_motion_for_policy(
+	               ((uint32_t)data->flags & XRT_LAYER_COMPOSITION_ASW_MASK) >> XRT_LAYER_COMPOSITION_ASW_SHIFT,
+	               false) &&
 	           d->target.view_count == 2) {
 		struct render_depth_mesh_input dmi = XRT_STRUCT_INIT;
 		dmi.source_display_ns = data->timestamp;
 		dmi.target_display_ns = d->target_display_ns;
+		dmi.asw_policy =
+		    ((uint32_t)data->flags & XRT_LAYER_COMPOSITION_ASW_MASK) >> XRT_LAYER_COMPOSITION_ASW_SHIFT;
 		for (uint32_t i = 0; i < 2; ++i) {
 			struct render_depth_mesh_eye_input *e = &dmi.eyes[i];
 			e->color_sampler = src_samplers[i];
@@ -926,10 +931,15 @@ crc_distortion_fast_path(struct render_compute *render,
 			    target_viewport_datas);         //
 		}
 	} else if (data->type == XRT_LAYER_PROJECTION_DEPTH && d->target.view_count == 2 &&
-	           (render_depth_mesh_enabled() || render_depth_mesh_asw_motion_enabled())) {
+	           (render_depth_mesh_enabled() ||
+	            render_depth_mesh_asw_motion_for_policy(
+	                ((uint32_t)data->flags & XRT_LAYER_COMPOSITION_ASW_MASK) >> XRT_LAYER_COMPOSITION_ASW_SHIFT,
+	                true))) {
 		struct render_depth_mesh_input dmi = XRT_STRUCT_INIT;
 		dmi.source_display_ns = data->timestamp;
 		dmi.target_display_ns = d->target_display_ns;
+		dmi.asw_policy =
+		    ((uint32_t)data->flags & XRT_LAYER_COMPOSITION_ASW_MASK) >> XRT_LAYER_COMPOSITION_ASW_SHIFT;
 		bool depth_ok = true;
 		for (uint32_t i = 0; i < 2; ++i) {
 			if (depth_datas[i].sub.rect.extent.w <= 0 || depth_datas[i].sub.rect.extent.h <= 0) {

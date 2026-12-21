@@ -1133,6 +1133,13 @@ multi_compositor_layer_projection(struct xrt_compositor *xc,
 		xrt_swapchain_reference(&mc->progress.layers[index].xscs[i], xsc[i]);
 	}
 	mc->progress.layers[index].data = *data;
+	uint32_t asw_code = (mc->xsi.pacing_flags & XRT_SESSION_PACING_ASW_MASK) >> XRT_SESSION_PACING_ASW_SHIFT;
+	if (asw_code != 0) {
+		mc->progress.layers[index].data.flags =
+		    (enum xrt_layer_composition_flags)((mc->progress.layers[index].data.flags &
+		                                        ~XRT_LAYER_COMPOSITION_ASW_MASK) |
+		                                       (asw_code << XRT_LAYER_COMPOSITION_ASW_SHIFT));
+	}
 	layer_gpu_reuse_claim(&mc->progress.layers[index]);
 
 	return XRT_SUCCESS;
@@ -1155,6 +1162,13 @@ multi_compositor_layer_projection_depth(struct xrt_compositor *xc,
 		xrt_swapchain_reference(&mc->progress.layers[index].xscs[i + data->view_count], d_xsc[i]);
 	}
 	mc->progress.layers[index].data = *data;
+	uint32_t asw_code = (mc->xsi.pacing_flags & XRT_SESSION_PACING_ASW_MASK) >> XRT_SESSION_PACING_ASW_SHIFT;
+	if (asw_code != 0) {
+		mc->progress.layers[index].data.flags =
+		    (enum xrt_layer_composition_flags)((mc->progress.layers[index].data.flags &
+		                                        ~XRT_LAYER_COMPOSITION_ASW_MASK) |
+		                                       (asw_code << XRT_LAYER_COMPOSITION_ASW_SHIFT));
+	}
 	layer_gpu_reuse_claim(&mc->progress.layers[index]);
 
 	return XRT_SUCCESS;
@@ -1613,6 +1627,13 @@ multi_compositor_create(struct multi_system_compositor *msc,
 	u_paf_create(msc->upaf, &mc->upa);
 	if ((xsi->pacing_flags & XRT_SESSION_PACING_USE_MIN_FRAME_PERIOD_BIT) != 0) {
 		u_pa_set_use_min_frame_period(mc->upa, true);
+	}
+	switch (xsi->pacing_flags & XRT_SESSION_PACING_ASW_MASK) {
+	case XRT_SESSION_PACING_ASW_OFF: u_pa_set_asw_mode(mc->upa, 0); break;
+	case XRT_SESSION_PACING_ASW_DEPTH:
+	case XRT_SESSION_PACING_ASW_AUTO: u_pa_set_asw_mode(mc->upa, 1); break;
+	case XRT_SESSION_PACING_ASW_FORCE: u_pa_set_asw_mode(mc->upa, 2); break;
+	default: break;
 	}
 
 	os_mutex_lock(&msc->list_and_timing_lock);

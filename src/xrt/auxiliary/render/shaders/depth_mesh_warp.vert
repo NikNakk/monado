@@ -62,19 +62,22 @@ main()
 
 	vec2 uv = (vec2(float(i), float(j)) + offset) / u.grid.xy;
 	vec2 rayUV = uv;
-	if (u.grid.w != 0.0) {
-		// Sample residual motion at quad center so merged planar quads translate rigidly.
+	if (u.grid.w > 0.0) {
+		// Adjacent quads must displace their shared vertex identically. Sample
+		// before the T-junction overlap, which belongs only to raster coverage.
+		vec2 node = vec2(i, j) + corner * float(span);
+		vec4 mv = textureLod(motionField, node / u.grid.xy, 0.0);
+		rayUV += mv.xy * (u.grid.w * mv.z);
+	} else if (u.grid.w < 0.0) {
+		// Reject whole opposite-eye quads, never individual vertices.
 		vec2 quadCenterUV = (vec2(float(i), float(j)) + 0.5 * float(span)) / u.grid.xy;
 		vec4 mv = textureLod(motionField, quadCenterUV, 0.0);
-		if (u.grid.w < 0.0 && mv.w > 0.5) {
+		if (mv.w > 0.5) {
 			gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 			outSourceUV = uv;
 			outSides = 0u;
 			outUvBounds = vec4(0.0);
 			return;
-		}
-		if (u.grid.w > 0.0) {
-			rayUV = uv + mv.xy * (u.grid.w * mv.z);
 		}
 	}
 	vec3 ray = vec3(mix(u.sourceFov.x, u.sourceFov.y, rayUV.x), mix(u.sourceFov.w, u.sourceFov.z, rayUV.y), -1.0);

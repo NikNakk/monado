@@ -1051,6 +1051,16 @@ pa_set_use_min_frame_period(struct u_pacing_app *upa, bool enabled)
 }
 
 static void
+pa_set_asw_mode(struct u_pacing_app *upa, int mode)
+{
+	struct pacing_app *pa = pacing_app(upa);
+	pa->asw.mode = (mode >= 0 && mode <= 2) ? mode : 0;
+	pa->asw.locked = (pa->asw.mode == 2);
+	pa->asw.over_count = 0;
+	pa->asw.under_count = 0;
+}
+
+static void
 pa_destroy(struct u_pacing_app *upa)
 {
 	u_var_remove_root(upa);
@@ -1071,6 +1081,7 @@ pa_create(int64_t session_id, struct u_pacing_app **out_upa)
 	pa->base.retired = pa_retired;
 	pa->base.info = pa_info;
 	pa->base.set_use_min_frame_period = pa_set_use_min_frame_period;
+	pa->base.set_asw_mode = pa_set_asw_mode;
 	pa->base.destroy = pa_destroy;
 	pa->session_id = session_id;
 	pa->app.cpu_time_ns = U_TIME_1MS_IN_NS * 2;

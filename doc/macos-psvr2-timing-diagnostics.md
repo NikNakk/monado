@@ -6,6 +6,57 @@ SPDX-License-Identifier: BSL-1.0
 
 # macOS PS VR2 timing diagnostics
 
+## Depth ASW gaps and yaw — 20 December 2026
+
+The user observed yaw judder on stationary objects and small gaps inside
+orbiting cubes with `--animate --depth-layer`, including 45 fps at 90 Hz.
+The last service session in the 23:46 log identified `86f225674`, PSVR2
+OpenXR Test and 2800 × 2856 IOSurfaces. Its render code matches `9008a7d11`.
+Of 8313 late-present warnings, 6555 reported 10–13 ms. These are waits
+relative to the desired present time. They cannot count dropped refreshes
+or identify which frames used depth ASW. There was no matching pass trace.
+
+Local changes on `9008a7d11` sample motion at shared vertices and keep the
+mesh fine wherever motion could displace an edge midpoint. A moving
+checkerboard card previously exposed four background pixels in the checked
+interior. The patched run exposed zero. A solid card at half extrapolation
+also passed. A stationary world-space card with eye yaw −0.1, 0 and +0.1
+radians landed at the predicted edge on the repeat. This checks projection
+math only. Live scanout timing still needs a headset comparison.
+
+ASW now records history without drawing the fresh depth warp below the
+existing translation threshold. Meshes at least 896 × 896 search at quarter
+and eighth resolution, retaining full mesh resolution for depth and filtered
+motion. This trades fine motion detail for a wider search and lower cost.
+Moving regions cost more to rasterize on repeats.
+
+Apple M5, service KK `ci-a37afe3d2873`, stereo 2800 × 2856 source to
+2000 × 2040 per eye, decimation 2, zero head translation, simulated 45→90.
+Two runs per version in alternating order (original, patched, patched,
+original). Serial host milliseconds include recording, submission and waiting
+for the mesh pass, excluding app work, distortion and presentation.
+
+| Version | Fresh median | Fresh p95 | Repeat median |
+| --- | ---: | ---: | ---: |
+| Original | 11.38–15.09 | 15.04–15.32 | 1.58–1.61 |
+| Patched | 7.65–9.07 | 11.31–11.46 | 3.19–3.20 |
+
+Run the depth benchmark in its own process because decimation is read once.
+It warms 60 pairs and measures 30. Use the ICD selection below.
+
+```sh
+XRT_COMPOSITOR_COMPUTE=0 build/arm64/tests/tests_render_compute '[.asw_depth_benchmark]'
+```
+
+Eight focused tests passed on KK and MoltenVK, all 37 regular render tests
+on MoltenVK and 16 pacing tests. TXR CLI local overrides now select the patched
+service and native client under `build/txr-asw-9008a7d11/macos-arm64` and
+matching arm64 and x86_64 Windows clients. These are staged copies, so
+rebuilding alone does not update them. No patched headset run yet.
+For yaw, compare the same slow sweep without animation at fixed half rate
+with motion off and forced, holding the standalone depth mesh setting
+constant. Check actual presentation callbacks and mesh mode as described below.
+
 ## ASW offscreen checks — 20 December 2026
 
 Local changes on `72d1e0af4`, Apple M5, arm64 RelWithDebInfo. Prefer the

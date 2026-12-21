@@ -869,11 +869,15 @@ crg_distortion_fast_path(struct render_gfx *render,
 		            : "depth reprojection off (XRT_COMPOSITOR_DEPTH_REPROJECTION)");
 	}
 
-	if (data->type == XRT_LAYER_PROJECTION && d->do_timewarp && render_depth_mesh_asw_motion_enabled() &&
-	    d->target.view_count == 2) {
+	const uint32_t asw_policy =
+	    ((uint32_t)data->flags & XRT_LAYER_COMPOSITION_ASW_MASK) >> XRT_LAYER_COMPOSITION_ASW_SHIFT;
+
+	if (data->type == XRT_LAYER_PROJECTION && d->do_timewarp &&
+	    render_depth_mesh_asw_motion_for_policy(asw_policy, false) && d->target.view_count == 2) {
 		struct render_depth_mesh_input dmi = XRT_STRUCT_INIT;
 		dmi.source_display_ns = data->timestamp;
 		dmi.target_display_ns = d->target_display_ns;
+		dmi.asw_policy = asw_policy;
 		for (uint32_t i = 0; i < 2; ++i) {
 			struct render_depth_mesh_eye_input *e = &dmi.eyes[i];
 			e->color_sampler = md.views[i].src_sampler;
@@ -898,10 +902,11 @@ crg_distortion_fast_path(struct render_gfx *render,
 	}
 
 	if (data->type == XRT_LAYER_PROJECTION_DEPTH && d->do_timewarp && d->target.view_count == 2 &&
-	    (render_depth_mesh_enabled() || render_depth_mesh_asw_motion_enabled())) {
+	    (render_depth_mesh_enabled() || render_depth_mesh_asw_motion_for_policy(asw_policy, true))) {
 		struct render_depth_mesh_input dmi = XRT_STRUCT_INIT;
 		dmi.source_display_ns = data->timestamp;
 		dmi.target_display_ns = d->target_display_ns;
+		dmi.asw_policy = asw_policy;
 		bool depth_ok = true;
 		for (uint32_t i = 0; i < 2; ++i) {
 			const struct xrt_layer_projection_view_data *vd = NULL;

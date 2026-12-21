@@ -33,7 +33,7 @@ both graphics and compute fast paths) uses:
 | `U_PACING_APP_ASW_MODE` | off | `force` requests a minimum application period of two refreshes. `auto` uses load hysteresis. Pacing alone does not enable synthesis. With motion enabled, forced pacing also keeps flow warm. |
 | `XRT_COMPOSITOR_DEPTH_MESH` | `0` | Enable lazy, cached torn adaptive depth-mesh reprojection with single-pass stencil opposite-eye recovery and `A2B10G10R10` (10-bit SDR) / `RGBA16F` fallback intermediate targets. |
 | `XRT_COMPOSITOR_DEPTH_MESH_DECIMATION` | `2` | Depth mesh decimation (`1` = full depth resolution, `2` = half resolution, nearest valid depth). |
-| `XRT_COMPOSITOR_DEPTH_MESH_MIN_TRANSLATION_MM` | `2.0` | Minimum head translation (mm) to trigger depth mesh on a fresh frame; reused frames always activate it. Set `0` to run on every frame. |
+| `XRT_COMPOSITOR_DEPTH_MESH_MIN_TRANSLATION_MM` | `2.0` | Minimum head translation (mm) to draw the depth mesh on a fresh frame. ASW can still prepare history below this threshold. Reused depth frames still warp. Set `0` to draw on every frame. |
 | `XRT_COMPOSITOR_DEPTH_MESH_OPPOSITE_EYE` | `1` | Draw the opposite eye's unvalidated adaptive mesh into primary holes via stencil before falling back to rotation-only. |
 
 ## Current opt-in WSI experiment (15 October 2026)

@@ -8,6 +8,8 @@ SPDX-License-Identifier: BSL-1.0
 # macOS Port Tracker
 
 **20 December 2026** — Experimental stereo ASW remains opt-in.
+[Depth ASW coverage and yaw checks](macos-psvr2-timing-diagnostics.md#depth-asw-gaps-and-yaw--20-december-2026)
+cover reported moving-object gaps and late frames. The patch awaits headset validation.
 [Offscreen graphics checks and GPU timings](macos-psvr2-timing-diagnostics.md#asw-offscreen-checks--20-december-2026)
 cover KosmicKrisp and MoltenVK. Headset cadence and Wine depth delivery
 remain unverified.

@@ -153,6 +153,14 @@ enum xrt_layer_composition_flags
 	 * layer below it.
 	 */
 	XRT_LAYER_SPLIT_QUAD_VIEW_INSET = 1u << 13u,
+
+	//! Per-session ASW policy stamped by multi_compositor (0 = inherit server default).
+	XRT_LAYER_COMPOSITION_ASW_SHIFT = 28u,
+	XRT_LAYER_COMPOSITION_ASW_MASK = 0x7u << 28u,
+	XRT_LAYER_COMPOSITION_ASW_OFF = 1u << 28u,
+	XRT_LAYER_COMPOSITION_ASW_DEPTH = 2u << 28u,
+	XRT_LAYER_COMPOSITION_ASW_AUTO = 3u << 28u,
+	XRT_LAYER_COMPOSITION_ASW_FORCE = 4u << 28u,
 };
 
 /*!
@@ -1027,6 +1035,13 @@ enum xrt_session_pacing_flags
 {
 	XRT_SESSION_PACING_DEFAULT = 0,
 	XRT_SESSION_PACING_USE_MIN_FRAME_PERIOD_BIT = 1u << 0,
+	//! Per-session ASW policy (bits 1..3; 0 = inherit server default).
+	XRT_SESSION_PACING_ASW_SHIFT = 1,
+	XRT_SESSION_PACING_ASW_MASK = 0x7u << 1,
+	XRT_SESSION_PACING_ASW_OFF = 1u << 1,
+	XRT_SESSION_PACING_ASW_DEPTH = 2u << 1,
+	XRT_SESSION_PACING_ASW_AUTO = 3u << 1,
+	XRT_SESSION_PACING_ASW_FORCE = 4u << 1,
 };
 
 /*!
