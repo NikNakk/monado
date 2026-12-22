@@ -1563,7 +1563,7 @@ pssense_get_tracked_pose(struct xrt_device *xdev,
 
 	if (name != XRT_INPUT_PSSENSE_AIM_POSE && name != XRT_INPUT_PSSENSE_GRIP_POSE) {
 		U_LOG_XDEV_UNSUPPORTED_INPUT(&pssense->base, pssense->log_level, name);
-		return XRT_ERROR_INPUT_UNSUPPORTED;
+		return XRT_ERROR_POSE_NOT_SUPPORTED;
 	}
 
 	struct xrt_relation_chain xrc = {0};

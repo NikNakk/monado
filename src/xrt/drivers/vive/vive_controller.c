@@ -426,7 +426,7 @@ vive_controller_device_get_tracked_pose(struct xrt_device *xdev,
 	if (name != XRT_INPUT_VIVE_AIM_POSE && name != XRT_INPUT_VIVE_GRIP_POSE && name != XRT_INPUT_INDEX_AIM_POSE &&
 	    name != XRT_INPUT_INDEX_GRIP_POSE) {
 		U_LOG_XDEV_UNSUPPORTED_INPUT(&d->base, d->log_level, name);
-		return XRT_ERROR_INPUT_UNSUPPORTED;
+		return XRT_ERROR_POSE_NOT_SUPPORTED;
 	}
 
 	get_pose(d, name, at_timestamp_ns, out_relation);

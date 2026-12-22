@@ -101,7 +101,7 @@ rift_touch_controller_get_tracked_pose(struct xrt_device *xdev,
 		offset = controller->device_type == RIFT_RADIO_DEVICE_LEFT_TOUCH ? &RIFT_TOUCH_PALM_OFFSET_LEFT
 		                                                                 : &RIFT_TOUCH_PALM_OFFSET_RIGHT;
 		break;
-	default: return XRT_ERROR_INPUT_UNSUPPORTED;
+	default: return XRT_ERROR_POSE_NOT_SUPPORTED;
 	}
 
 	os_mutex_lock(&controller->input.mutex);
@@ -316,7 +316,7 @@ rift_remote_get_tracked_pose(struct xrt_device *xdev,
                              struct xrt_space_relation *out_relation)
 {
 	// The remote has no tracked poses
-	return XRT_ERROR_INPUT_UNSUPPORTED;
+	return XRT_ERROR_POSE_NOT_SUPPORTED;
 }
 
 static void

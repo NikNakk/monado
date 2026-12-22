@@ -768,7 +768,7 @@ contactglove_get_tracked_pose(struct xrt_device *xdev,
 	case XRT_INPUT_HT_UNOBSTRUCTED_RIGHT:
 	case XRT_INPUT_MAGNETRA2_GRIP_POSE:
 	case XRT_INPUT_MAGNETRA2_AIM_POSE: break;
-	default: return XRT_ERROR_INPUT_UNSUPPORTED;
+	default: return XRT_ERROR_POSE_NOT_SUPPORTED;
 	}
 
 	*out_relation = (struct xrt_space_relation)XRT_SPACE_RELATION_ZERO;

@@ -175,7 +175,7 @@ psvr2_hmd_get_tracked_pose(struct xrt_device *xdev,
 	switch (name) {
 	case XRT_INPUT_GENERIC_HEAD_POSE:
 	case XRT_INPUT_GENERIC_EYE_GAZE_POSE: break;
-	default: PSVR2_ERROR(hmd, "unknown input name"); return XRT_ERROR_INPUT_UNSUPPORTED;
+	default: PSVR2_ERROR(hmd, "unknown input name"); return XRT_ERROR_POSE_NOT_SUPPORTED;
 	}
 
 	os_mutex_lock(&hmd->data_lock);

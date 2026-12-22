@@ -49,7 +49,7 @@ struct simulated_device
 	do {                                                                                                           \
 		if (sd->base.name != NAME) {                                                                           \
 			U_LOG_XDEV_UNSUPPORTED_INPUT(&sd->base, u_log_get_global_level(), name);                       \
-			return XRT_ERROR_INPUT_UNSUPPORTED;                                                            \
+			return XRT_ERROR_POSE_NOT_SUPPORTED;                                                           \
 		}                                                                                                      \
 	} while (false)
 
@@ -137,7 +137,7 @@ simulated_device_get_tracked_pose(struct xrt_device *xdev,
 	case XRT_INPUT_ML2_CONTROLLER_AIM_POSE: CHECK_THAT_NAME_IS_AND_ERROR(XRT_DEVICE_ML2_CONTROLLER); break;
 	default:
 		U_LOG_XDEV_UNSUPPORTED_INPUT(&sd->base, u_log_get_global_level(), name);
-		return XRT_ERROR_INPUT_UNSUPPORTED;
+		return XRT_ERROR_POSE_NOT_SUPPORTED;
 	}
 
 	if (!sd->active) {
