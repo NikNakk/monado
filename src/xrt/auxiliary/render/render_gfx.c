@@ -414,6 +414,7 @@ create_layer_pipeline(struct vk_bundle *vk,
                       VkPipelineLayout pipeline_layout,
                       VkPipelineCache pipeline_cache,
                       VkBlendFactor src_blend_factor,
+                      VkCullModeFlags cull_mode,
                       VkShaderModule module_vert,
                       VkShaderModule module_frag,
                       VkPipeline *out_pipeline)
@@ -459,7 +460,7 @@ create_layer_pipeline(struct vk_bundle *vk,
 	    .depthClampEnable = VK_FALSE,
 	    .rasterizerDiscardEnable = VK_FALSE,
 	    .polygonMode = polygonMode,
-	    .cullMode = VK_CULL_MODE_BACK_BIT,
+	    .cullMode = cull_mode,
 	    .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
 	    .lineWidth = 1.0f,
 	};
@@ -875,6 +876,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->gfx.layer.shared.pipeline_layout,        //
 	    r->pipeline_cache,                          //
 	    blend_factor_premultiplied_alpha,           // src_blend_factor
+	    VK_CULL_MODE_BACK_BIT,                      // cull_mode
 	    r->shaders->layer_cylinder_vert,            //
 	    r->shaders->layer_cylinder_frag,            //
 	    &rgrp->layer.cylinder_premultiplied_alpha); // out_pipeline
@@ -888,6 +890,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->gfx.layer.shared.pipeline_layout,          //
 	    r->pipeline_cache,                            //
 	    blend_factor_unpremultiplied_alpha,           // src_blend_factor
+	    VK_CULL_MODE_BACK_BIT,                        // cull_mode
 	    r->shaders->layer_cylinder_vert,              // module_vert
 	    r->shaders->layer_cylinder_frag,              // module_frag
 	    &rgrp->layer.cylinder_unpremultiplied_alpha); // out_pipeline
@@ -902,6 +905,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->gfx.layer.shared.pipeline_layout,         //
 	    r->pipeline_cache,                           //
 	    blend_factor_premultiplied_alpha,            // src_blend_factor
+	    VK_CULL_MODE_BACK_BIT,                       // cull_mode
 	    r->shaders->layer_equirect2_vert,            // module_vert
 	    r->shaders->layer_equirect2_frag,            // module_frag
 	    &rgrp->layer.equirect2_premultiplied_alpha); // out_pipeline
@@ -915,6 +919,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->gfx.layer.shared.pipeline_layout,           //
 	    r->pipeline_cache,                             //
 	    blend_factor_unpremultiplied_alpha,            // src_blend_factor
+	    VK_CULL_MODE_BACK_BIT,                         // cull_mode
 	    r->shaders->layer_equirect2_vert,              // module_vert
 	    r->shaders->layer_equirect2_frag,              // module_frag
 	    &rgrp->layer.equirect2_unpremultiplied_alpha); // out_pipeline
@@ -922,13 +927,15 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	VK_NAME_PIPELINE(vk, rgrp->layer.equirect2_unpremultiplied_alpha,
 	                 "render_gfx_render_pass equirect2 unpremultiplied alpha");
 
-	// Projection.
+	// Projection. Not culled: swapped vertical angles, which mark a flipped image,
+	// reverse the winding, and a rotation-only projection never shows its back.
 	ret = create_layer_pipeline(                //
 	    vk,                                     //
 	    rgrp->render_pass,                      //
 	    r->gfx.layer.shared.pipeline_layout,    //
 	    r->pipeline_cache,                      //
 	    blend_factor_premultiplied_alpha,       // src_blend_factor
+	    VK_CULL_MODE_NONE,                      // cull_mode
 	    r->shaders->layer_projection_vert,      // module_vert
 	    r->shaders->layer_projection_frag,      // module_frag
 	    &rgrp->layer.proj_premultiplied_alpha); // out_pipeline
@@ -942,6 +949,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->gfx.layer.shared.pipeline_layout,      //
 	    r->pipeline_cache,                        //
 	    blend_factor_unpremultiplied_alpha,       // src_blend_factor
+	    VK_CULL_MODE_NONE,                        // cull_mode
 	    r->shaders->layer_projection_vert,        // module_vert
 	    r->shaders->layer_projection_frag,        // module_frag
 	    &rgrp->layer.proj_unpremultiplied_alpha); // out_pipeline
@@ -956,6 +964,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->gfx.layer.shared.pipeline_layout,    //
 	    r->pipeline_cache,                      //
 	    blend_factor_premultiplied_alpha,       // src_blend_factor
+	    VK_CULL_MODE_BACK_BIT,                  // cull_mode
 	    r->shaders->layer_quad_vert,            // module_vert
 	    r->shaders->layer_quad_frag,            // module_frag
 	    &rgrp->layer.quad_premultiplied_alpha); // out_pipeline
@@ -968,6 +977,7 @@ render_gfx_render_pass_init(struct render_gfx_render_pass *rgrp,
 	    r->gfx.layer.shared.pipeline_layout,      //
 	    r->pipeline_cache,                        //
 	    blend_factor_unpremultiplied_alpha,       // src_blend_factor
+	    VK_CULL_MODE_BACK_BIT,                    // cull_mode
 	    r->shaders->layer_quad_vert,              // module_vert
 	    r->shaders->layer_quad_frag,              // module_frag
 	    &rgrp->layer.quad_unpremultiplied_alpha); // out_pipeline
@@ -1098,10 +1108,10 @@ render_gfx_begin(struct render_gfx *render)
 	render->r->gpu_mesh_mode = 0;
 	render->r->gpu_mesh_reused = false;
 	render->r->gpu_mesh_scale = 0.0f;
-	vk->vkCmdResetQueryPool(   //
-	    render->r->cmd,        //
-	    render->r->query_pool, //
-	    0,                     // firstQuery
+	vk->vkCmdResetQueryPool(                 //
+	    render->r->cmd,                      //
+	    render->r->query_pool,               //
+	    0,                                   // firstQuery
 	    render->r->gpu_pass_timing ? 9 : 2); // queryCount
 
 	vk->vkCmdWriteTimestamp(               //

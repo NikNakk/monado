@@ -79,10 +79,23 @@ u_foveation_angular_update(const struct u_foveation_angular_config *c,
 }
 
 #ifdef XRT_HAVE_THRESHOLD_FOVEATION
+/*
+ * OpenXR marks a vertically flipped image by swapping the vertical angles: the
+ * image's first row is then the bottom of the view.
+ */
+static bool
+view_flipped(const struct u_foveation_angular_view *v)
+{
+	return v->up < v->down;
+}
+
+/* The view as it is seen, so angles mean the same whichever way it is stored. */
 static struct tf_view
 to_tf_view(const struct u_foveation_angular_view *v)
 {
-	return (struct tf_view){v->x, v->y, v->width, v->height, v->left, v->right, v->up, v->down};
+	const bool flipped = view_flipped(v);
+	return (struct tf_view){
+	    v->x, v->y, v->width, v->height, v->left, v->right, flipped ? v->down : v->up, flipped ? v->up : v->down};
 }
 
 static struct tf_angular_profile
@@ -147,18 +160,46 @@ u_foveation_angular_build_recipe(const struct u_foveation_angular_config *c,
                                  struct u_foveation_angular_recipe *out)
 {
 	const struct tf_angular_profile p = active_profile(c, h);
-	const struct tf_view views[2] = {to_tf_view(&t->views[0]), to_tf_view(&t->views[1])};
-	const struct tf_angular_request q = {sizeof(struct tf_angular_request),
-	                                     0,
-	                                     t->width,
-	                                     t->height,
-	                                     2,
-	                                     views,
-	                                     h->have_gaze ? h->yaw : 0.f,
-	                                     h->have_gaze ? h->pitch : 0.f,
-	                                     U_FOVEATION_ANGULAR_COLUMNS,
-	                                     U_FOVEATION_ANGULAR_ROWS};
-	return tf_angular_build(&p, &q, out->horizontal, out->vertical) == 0;
+	struct tf_view views[2] = {to_tf_view(&t->views[0]), to_tf_view(&t->views[1])};
+	const bool flipped[2] = {view_flipped(&t->views[0]), view_flipped(&t->views[1])};
+	struct tf_angular_request q = {sizeof(struct tf_angular_request),
+	                               0,
+	                               t->width,
+	                               t->height,
+	                               2,
+	                               views,
+	                               h->have_gaze ? h->yaw : 0.f,
+	                               h->have_gaze ? h->pitch : 0.f,
+	                               U_FOVEATION_ANGULAR_COLUMNS,
+	                               U_FOVEATION_ANGULAR_ROWS};
+	/* The library mirrors the whole target, so give it each flipped rectangle
+	 * mirrored: it then lands where the view really is. */
+	for (unsigned i = 0; i < 2; ++i) {
+		if (flipped[i]) {
+			views[i].y = (int32_t)t->height - views[i].y - views[i].height;
+		}
+	}
+	if (flipped[0] == flipped[1]) {
+		q.flags = flipped[0] ? TF_ANGULAR_FLIP_Y : 0;
+		return tf_angular_build(&p, &q, out->horizontal, out->vertical) == 0;
+	}
+	/* One of each: build them apart and keep the higher rate, as one request does. */
+	struct u_foveation_angular_recipe parts[2];
+	for (unsigned i = 0; i < 2; ++i) {
+		q.view_count = 1;
+		q.views = &views[i];
+		q.flags = flipped[i] ? TF_ANGULAR_FLIP_Y : 0;
+		if (tf_angular_build(&p, &q, parts[i].horizontal, parts[i].vertical) != 0) {
+			return false;
+		}
+	}
+	for (unsigned i = 0; i < U_FOVEATION_ANGULAR_COLUMNS; ++i) {
+		out->horizontal[i] = fmaxf(parts[0].horizontal[i], parts[1].horizontal[i]);
+	}
+	for (unsigned i = 0; i < U_FOVEATION_ANGULAR_ROWS; ++i) {
+		out->vertical[i] = fmaxf(parts[0].vertical[i], parts[1].vertical[i]);
+	}
+	return true;
 }
 static bool
 build_image_profile(const struct u_foveation_angular_config *c,
@@ -184,7 +225,7 @@ build_image_profile(const struct u_foveation_angular_config *c,
 		struct tf_view view = to_tf_view(v);
 		view.x = view.y = 0;
 		const struct tf_angular_request q = {sizeof(q),
-		                                     0,
+		                                     view_flipped(v) ? TF_ANGULAR_FLIP_Y : 0,
 		                                     (uint32_t)v->width,
 		                                     (uint32_t)v->height,
 		                                     1,

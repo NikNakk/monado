@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 #include "foveation/u_foveation_angular.h"
 #include "catch_amalgamated.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <utility>
 TEST_CASE("Angular gaze preserves quantization, hysteresis, hold and fallback", "[foveation][angular]")
 {
 	u_foveation_angular_config c = {.3f, 12.f, 27.f, 2.f, true, U_FOVEATION_ANGULAR_SMOOTHSTEP, 0};
@@ -125,5 +127,69 @@ TEST_CASE("Tracked alternatives preserve the broad legacy loss fallback", "[fove
 		u_foveation_angular_build_recipe(&c, &t, &h, &alternative);
 		REQUIRE(std::memcmp(&legacy, &alternative, sizeof(legacy)) != 0);
 		c.eye_tracked = true;
+	}
+}
+
+TEST_CASE("Swapped vertical angles mirror the map within each view", "[foveation][angular]")
+{
+	if (!u_foveation_angular_available())
+		return;
+	const u_foveation_angular_config c = {.3f, 12, 27, 2, true, U_FOVEATION_ANGULAR_SMOOTHSTEP, 0};
+	u_foveation_angular_history h = {};
+	u_foveation_angular_update(&c, true, 10.f, 14.f, &h);
+	// Rows are 16 pixels. The angles are asymmetric, so a mirrored gaze alone would not match.
+	const u_foveation_angular_view up = {0, 0, 512, 512, -.9f, .8f, .85f, -.7f};
+	u_foveation_angular_view down = up;
+	std::swap(down.up, down.down);
+	u_foveation_angular_recipe a = {}, b = {};
+
+	SECTION("gaze angles do not depend on how the image is stored")
+	{
+		float yaw[2], pitch[2];
+		u_foveation_angular_angles(&up, .2f, .4f, &yaw[0], &pitch[0]);
+		u_foveation_angular_angles(&down, .2f, .4f, &yaw[1], &pitch[1]);
+		CHECK(yaw[0] == yaw[1]);
+		CHECK(pitch[0] == pitch[1]);
+	}
+	SECTION("views filling the target")
+	{
+		const u_foveation_angular_target upright = {512, 512, {up, up}}, flipped = {512, 512, {down, down}};
+		REQUIRE(u_foveation_angular_target_valid(&flipped));
+		REQUIRE(u_foveation_angular_build_recipe(&c, &upright, &h, &a));
+		REQUIRE(u_foveation_angular_build_recipe(&c, &flipped, &h, &b));
+		CHECK(std::memcmp(a.horizontal, b.horizontal, sizeof(a.horizontal)) == 0);
+		CHECK(std::memcmp(a.vertical, b.vertical, sizeof(a.vertical)) != 0);
+		for (unsigned i = 0; i < 32; ++i)
+			CHECK(a.vertical[i] == b.vertical[31 - i]);
+	}
+	SECTION("a view covering part of the target stays in its rectangle")
+	{
+		u_foveation_angular_view part = up, part_down = down;
+		part.height = part_down.height = 256;
+		part.y = part_down.y = 64;
+		const u_foveation_angular_target upright = {512, 512, {part, part}};
+		const u_foveation_angular_target flipped = {512, 512, {part_down, part_down}};
+		REQUIRE(u_foveation_angular_build_recipe(&c, &upright, &h, &a));
+		REQUIRE(u_foveation_angular_build_recipe(&c, &flipped, &h, &b));
+		for (unsigned i = 0; i < 32; ++i) {
+			const bool inside = i >= 4 && i < 20;
+			CHECK(b.vertical[i] == (inside ? a.vertical[23 - i] : .3f));
+		}
+	}
+	SECTION("one view of each kind keeps the higher rate")
+	{
+		const u_foveation_angular_target upright = {512, 512, {up, up}}, mixed = {512, 512, {up, down}};
+		REQUIRE(u_foveation_angular_build_recipe(&c, &upright, &h, &a));
+		REQUIRE(u_foveation_angular_build_recipe(&c, &mixed, &h, &b));
+		CHECK(std::memcmp(a.horizontal, b.horizontal, sizeof(a.horizontal)) == 0);
+		for (unsigned i = 0; i < 32; ++i)
+			CHECK(b.vertical[i] == std::max(a.vertical[i], a.vertical[31 - i]));
+	}
+	SECTION("equal angles are still rejected")
+	{
+		u_foveation_angular_view flat = up;
+		flat.down = flat.up;
+		const u_foveation_angular_target t = {512, 512, {flat, flat}};
+		CHECK_FALSE(u_foveation_angular_target_valid(&t));
 	}
 }

@@ -22,6 +22,8 @@ struct u_foveation_angular_config
 	enum u_foveation_angular_shape shape;
 	float sigma_degrees;
 };
+/* up < down marks a vertically flipped image, as in OpenXR: its first row is the
+ * bottom of the view. */
 struct u_foveation_angular_view
 {
 	int32_t x, y, width, height;

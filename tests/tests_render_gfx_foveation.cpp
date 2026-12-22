@@ -28,6 +28,7 @@
 
 #include <cmath>
 #include <cstdlib>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -393,13 +394,21 @@ struct GfxFixture
 	enum class Draw
 	{
 		Mesh,
+		Timewarp,
 		Projection,
 	};
 
 	// Draws the source into the whole target and reads back R and G.
 	std::vector<float>
-	draw(Draw what, const xrt_foveation_map_data *map)
+	draw(Draw what, const xrt_foveation_map_data *map, bool swapped_angles = false)
 	{
+		// The layer's own field of view, with the vertical angles swapped if
+		// its image is stored bottom row first.
+		const xrt_fov view_fov = hmd.distortion.fov[0];
+		xrt_fov layer_fov = view_fov;
+		if (swapped_angles) {
+			std::swap(layer_fov.angle_up, layer_fov.angle_down);
+		}
 		render_gfx render{};
 		REQUIRE(render_gfx_init(&render, &r));
 		REQUIRE(render_gfx_begin(&render));
@@ -408,21 +417,26 @@ struct GfxFixture
 		const xrt_normalized_rect full = {0.f, 0.f, 1.f, 1.f};
 		VkDescriptorSet set = VK_NULL_HANDLE;
 
-		if (what == Draw::Mesh) {
+		if (what != Draw::Projection) {
 			render_gfx_mesh_ubo_data data{};
 			data.vertex_rot.v[0] = 1.f;
 			data.vertex_rot.v[3] = 1.f;
 			data.post_transform = full;
+			if (what == Draw::Timewarp) {
+				const xrt_pose pose = XRT_POSE_IDENTITY;
+				render_calc_uv_to_tangent_lengths_rect(&view_fov, &data.pre_transform);
+				render_calc_time_warp_matrix(&pose, &layer_fov, &pose, &data.transform_scanout_begin);
+				data.transform_scanout_end = data.transform_scanout_begin;
+			}
 			REQUIRE(render_gfx_mesh_alloc_and_write(&render, &data, map, sampler, src.view, VK_NULL_HANDLE,
 			                                        VK_NULL_HANDLE, &set) == VK_SUCCESS);
 		} else {
 			// As comp_render_gfx.c's do_projection_layer, with the layer
 			// at the view's own pose and fov so it fills the target.
-			const xrt_fov fov = hmd.distortion.fov[0];
 			render_gfx_layer_projection_data data{};
 			data.post_transform = full;
-			render_calc_uv_to_tangent_lengths_rect(&fov, &data.to_tangent);
-			math_matrix_4x4_projection_vulkan_infinite_reverse(&fov, 0.1f, &data.mvp);
+			render_calc_uv_to_tangent_lengths_rect(&layer_fov, &data.to_tangent);
+			math_matrix_4x4_projection_vulkan_infinite_reverse(&view_fov, 0.1f, &data.mvp);
 			data.color_scale = {1.f, 1.f, 1.f, 1.f};
 			data.color_bias = {0.f, 0.f, 0.f, 0.f};
 			REQUIRE(render_gfx_layer_projection_alloc_and_write(&render, &data, map, sampler, src.view,
@@ -433,8 +447,8 @@ struct GfxFixture
 		const render_viewport_data viewport = {0, 0, kDstSize, kDstSize};
 		render_gfx_begin_target(&render, &rtr, &clear);
 		render_gfx_begin_view(&render, 0, &viewport, &viewport);
-		if (what == Draw::Mesh) {
-			render_gfx_mesh_draw(&render, 0, set, false);
+		if (what != Draw::Projection) {
+			render_gfx_mesh_draw(&render, 0, set, what == Draw::Timewarp);
 		} else {
 			render_gfx_layer_projection(&render, true, set);
 		}
@@ -526,6 +540,30 @@ TEST_CASE("Graphics projection layer reconstructs foveated sources", "[aux_rende
 	GfxFixture f;
 	f.init();
 	check_foveated_draw(f, GfxFixture::Draw::Projection);
+}
+
+TEST_CASE("Swapped vertical angles draw a bottom-up source the right way up", "[aux_render][gpu]")
+{
+	GfxFixture f;
+	f.init();
+	for (auto what : {GfxFixture::Draw::Timewarp, GfxFixture::Draw::Projection}) {
+		// Colours are the source coordinates sampled, so a bottom-up source
+		// must give the same columns and mirrored rows.
+		const std::vector<float> top_down = f.draw(what, nullptr);
+		const std::vector<float> bottom_up = f.draw(what, nullptr, true);
+		float error = 0.f, range = 0.f;
+		for (uint32_t y = 2; y + 2 < kDstSize; ++y) {
+			for (uint32_t x = 2; x + 2 < kDstSize; ++x) {
+				const size_t i = (size_t(y) * kDstSize + x) * 2;
+				error = std::fmax(error, std::fabs(bottom_up[i] - top_down[i]));
+				error = std::fmax(error, std::fabs(bottom_up[i + 1] - (1.f - top_down[i + 1])));
+				range = std::fmax(range, std::fabs(top_down[i + 1] - .5f));
+			}
+		}
+		INFO("path " << int(what) << ", error " << error);
+		CHECK(error < 1.5f / kSrcSize);
+		CHECK(range > .4f); // the plain draw really covers the source
+	}
 }
 
 TEST_CASE("Graphics draws without a map are unchanged by a disabled map", "[aux_render][gpu][foveation]")
@@ -807,10 +845,15 @@ TEST_CASE("Graphics stereo ASW uses the layer clock and retires pass timestamps"
 	}
 	struct Reset
 	{
-		~Reset() { unsetenv("XRT_COMPOSITOR_ASW_MOTION"); }
+		~Reset()
+		{
+			unsetenv("XRT_COMPOSITOR_ASW_MOTION");
+		}
 	} reset;
 	setenv("XRT_COMPOSITOR_ASW_MOTION", "force", 1);
-	struct comp_swapchain sc{};
+	struct comp_swapchain sc
+	{
+	};
 	sc.images[0].views.no_alpha = &f.src.view;
 	sc.images[0].array_size = 1;
 	comp_render_dispatch_data d{};

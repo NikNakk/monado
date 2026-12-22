@@ -212,6 +212,10 @@ typedef struct XrFoveationMetalAngularShapeCreateInfoMNDX {
  XrFoveationMetalAngularShapeMNDX shape;
  float sigmaDegrees;
 } XrFoveationMetalAngularShapeCreateInfoMNDX;
+/* fov.angleUp < fov.angleDown declares a vertically flipped image, as in a
+ * projection layer: the first row of imageRect is the bottom of the view.
+ * Runtimes before this was accepted return XR_ERROR_VALIDATION_FAILURE.
+ */
 typedef struct XrFoveationMetalAngularViewMNDX {
  XrRect2Di imageRect;
  XrFovf fov;

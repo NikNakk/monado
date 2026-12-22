@@ -203,6 +203,50 @@ inset_ubo(Fixture &f, bool timewarp, bool inset, const xrt_fov &context, const x
 }
 } // namespace
 
+TEST_CASE("Swapped vertical angles mirror the source rows in the distortion pass", "[aux_render][gpu]")
+{
+	Fixture f;
+	f.init(96, 80);
+	const xrt_fov top_down = fov_degrees(-45, 40, 42, -48);
+	xrt_fov bottom_up = top_down;
+	std::swap(bottom_up.angle_up, bottom_up.angle_down);
+	auto p = f.pipeline(variants[0], 1, false, true);
+	auto data = inset_ubo(f, true, false, top_down, top_down);
+	REQUIRE(render_buffer_write(&f.vk(), &f.ubo, &data, sizeof(data)) == VK_SUCCESS);
+	f.run(p, variants[0], 1, true);
+	const auto reference = f.snapshot();
+	// Only the layer's angles change; the display keeps its own.
+	const xrt_pose pose = XRT_POSE_IDENTITY;
+	for (unsigned eye = 0; eye < 2; ++eye) {
+		xrt_pose begin = pose, end = pose;
+		begin.orientation = {0, std::sin(.004f), 0, std::cos(.004f)};
+		end.orientation = {0, std::sin(-.004f), 0, std::cos(-.004f)};
+		render_calc_time_warp_matrix(&pose, &bottom_up, &begin, &data.transform_timewarp_scanout_begin[eye]);
+		render_calc_time_warp_matrix(&pose, &bottom_up, &end, &data.transform_timewarp_scanout_end[eye]);
+	}
+	REQUIRE(render_buffer_write(&f.vk(), &f.ubo, &data, sizeof(data)) == VK_SUCCESS);
+	f.run(p, variants[0], 1, true);
+	const auto mirrored = f.snapshot();
+	auto linear = [](uint8_t c) {
+		const double v = c / 255.0;
+		return v <= .04045 ? v / 12.92 : std::pow((v + .055) / 1.055, 2.4);
+	};
+	double error = 0;
+	for (unsigned y = 2; y + 2 < f.height; ++y)
+		for (unsigned x = 2; x + 2 < 2 * f.width; ++x) {
+			if (x % f.width < 2 || x % f.width + 2 >= f.width)
+				continue;
+			// Red encodes the source column and green the source row.
+			const size_t i = (size_t(y) * 2 * f.width + x) * 4;
+			error = std::max(error, std::abs(linear(mirrored[i]) - linear(reference[i])));
+			error = std::max(error, std::abs(linear(mirrored[i + 1]) - (1 - linear(reference[i + 1]))));
+		}
+	CHECK(error < .02);
+	// The rows really run the other way.
+	CHECK(reference[(size_t(5) * 2 * f.width + 48) * 4 + 1] < 100);
+	CHECK(mirrored[(size_t(5) * 2 * f.width + 48) * 4 + 1] > 200);
+}
+
 TEST_CASE("Quad-view inset blends over its context in the distortion pass", "[aux_render][gpu]")
 {
 	Fixture f;

@@ -594,6 +594,11 @@ Wine integration results are tracked by threshold-runtime's foveation receipts.
 Hardware acceptance and representative performance validation remain required;
 feature gates, installed runtimes and defaults are unchanged.
 
+A view with `fov.angleUp < fov.angleDown` is vertically flipped, as in an OpenXR
+projection layer: the first row of its rectangle is the bottom of the view. The
+map, and the profile published beside it, are mirrored within that rectangle.
+Gaze is unaffected. Unity draws into textures this way round on Direct3D.
+
 ## Selectable angular shapes (experimental version 6)
 
 The optional `XrFoveationMetalAngularShapeCreateInfoMNDX` chained to the v5
