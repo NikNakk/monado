@@ -404,10 +404,30 @@ DataSerializer::read(t_camera_calibration &value)
 	value.distortion_model = static_cast<t_camera_distortion_model>(distortion_model);
 }
 
+// t_constellation_led_lensing
+
+void
+DataSerializer::write(const t_constellation_led_lensing &value)
+{
+	this->write(value.num_coefficients);
+	for (float x : value.coefficients) {
+		this->write(x);
+	}
+}
+
+void
+DataSerializer::read(t_constellation_led_lensing &value)
+{
+	this->read(value.num_coefficients);
+	for (float &x : value.coefficients) {
+		this->read(x);
+	}
+}
+
 // t_constellation_tracker_led
 
 void
-DataSerializer::write(t_constellation_tracker_led &value)
+DataSerializer::write(const t_constellation_tracker_led &value)
 {
 	this->write(value.position.x);
 	this->write(value.position.y);
@@ -421,6 +441,8 @@ DataSerializer::write(t_constellation_tracker_led &value)
 	this->write(value.visibility_angle);
 
 	this->write(static_cast<uint8_t>(value.id));
+
+	this->write(value.lensing);
 }
 
 void
@@ -440,6 +462,24 @@ DataSerializer::read(t_constellation_tracker_led &value)
 	uint8_t id;
 	this->read(id);
 	value.id = static_cast<t_constellation_led_id_it>(id);
+
+	this->read(value.lensing);
+}
+
+// t_constellation_tracker_led_model_match_parameters
+
+void
+DataSerializer::write(const t_constellation_tracker_led_model_match_parameters &value)
+{
+	this->write(value.min_leds_for_correspondence_search_without_prior);
+	this->write(value.min_leds_for_correspondence_search_with_prior);
+}
+
+void
+DataSerializer::read(t_constellation_tracker_led_model_match_parameters &value)
+{
+	this->read(value.min_leds_for_correspondence_search_without_prior);
+	this->read(value.min_leds_for_correspondence_search_with_prior);
 }
 
 // t_constellation_tracker_led_model
@@ -451,6 +491,8 @@ DataSerializer::write(const t_constellation_tracker_led_model &value)
 	for (size_t i = 0; i < value.led_count; i++) {
 		this->write(value.leds[i]);
 	}
+
+	this->write(value.match_parameters);
 }
 
 void
@@ -466,6 +508,8 @@ DataSerializer::read(std::vector<t_constellation_tracker_led> &led_storage, t_co
 	for (size_t i = 0; i < value.led_count; i++) {
 		this->read(value.leds[i]);
 	}
+
+	this->read(value.match_parameters);
 }
 
 // Flush

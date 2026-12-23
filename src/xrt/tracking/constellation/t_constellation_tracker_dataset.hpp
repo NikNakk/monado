@@ -82,9 +82,19 @@ public: // Methods
 	read(t_camera_calibration &value);
 
 	void
-	write(t_constellation_tracker_led &value);
+	write(const t_constellation_tracker_led &value);
 	void
 	read(t_constellation_tracker_led &value);
+
+	void
+	write(const t_constellation_led_lensing &value);
+	void
+	read(t_constellation_led_lensing &value);
+
+	void
+	write(const t_constellation_tracker_led_model_match_parameters &value);
+	void
+	read(t_constellation_tracker_led_model_match_parameters &value);
 
 	void
 	write(const t_constellation_tracker_led_model &value);
