@@ -1032,8 +1032,14 @@ TEST_CASE("u_pacing_app ASW half-rate lock and hysteresis")
 {
 	struct EnvGuard
 	{
-		EnvGuard(const char *val) { setenv("U_PACING_APP_ASW_MODE", val, 1); }
-		~EnvGuard() { unsetenv("U_PACING_APP_ASW_MODE"); }
+		EnvGuard(const char *val)
+		{
+			setenv("U_PACING_APP_ASW_MODE", val, 1);
+		}
+		~EnvGuard()
+		{
+			unsetenv("U_PACING_APP_ASW_MODE");
+		}
 	};
 
 	const int64_t display_period_ns = unanoseconds(11111111ns).count(); // 90 Hz
@@ -1058,58 +1064,170 @@ TEST_CASE("u_pacing_app ASW half-rate lock and hysteresis")
 		u_pa_destroy(&upa);
 		u_paf_destroy(&upaf);
 	}
+}
 
-	SECTION("auto mode enters after 3 heavy frames and exits after 25 light frames without oscillating")
+namespace {
+
+/*
+ * An application under automatic ASW, with the same overlap of CPU and GPU work
+ * as run_app_cadence. The callback gives the CPU and GPU time of each frame.
+ */
+class AswApp
+{
+public:
+	static constexpr int64_t period_ns = 11111111; // 90 Hz
+	static constexpr int64_t extra_ns = 1000000;
+
+	struct Work
 	{
-		EnvGuard guard("auto");
-		u_pacing_app_factory *upaf = nullptr;
+		double cpu_ms;
+		double gpu_ms;
+		//! CPU work between delivering the frame and asking for the next one.
+		double after_ms{0.0};
+	};
+
+	AswApp()
+	{
 		REQUIRE(XRT_SUCCESS == u_pa_factory_create(&upaf));
-		u_pacing_app *upa = nullptr;
 		u_paf_create(upaf, &upa);
 		REQUIRE(upa != nullptr);
+		u_pa_set_use_min_frame_period(upa, true);
+		u_pa_set_asw_mode(upa, 1);
+	}
 
-		int64_t now = unanoseconds(1s).count();
-		auto run_frame = [&](int64_t gpu_ms) {
-			u_pa_info(upa, now + display_period_ns, display_period_ns, extra_ns);
-			int64_t fid = 0, wake = 0, disp = 0, period = 0;
-			u_pa_predict(upa, now, &fid, &wake, &disp, &period);
-			int64_t t = std::max(now, wake);
-			u_pa_mark_point(upa, fid, U_TIMING_POINT_WAKE_UP, t);
-			t += unanoseconds(1ms).count();
-			u_pa_mark_point(upa, fid, U_TIMING_POINT_BEGIN, t);
-			t += unanoseconds(1ms).count();
-			u_pa_mark_delivered(upa, fid, t, disp);
-			t += gpu_ms * unanoseconds(1ms).count();
-			u_pa_mark_gpu_done(upa, fid, t);
-			now = disp;
-			return period;
-		};
-
-		// Light frames stay at 1x display period.
-		for (int i = 0; i < 4; ++i) {
-			CHECK(run_frame(2) == display_period_ns);
-		}
-		// 3 heavy frames trigger half-rate lock on the subsequent predict.
-		for (int i = 0; i < 3; ++i) {
-			run_frame(8);
-		}
-		CHECK(run_frame(8) == display_period_ns * 2);
-
-		// A brief burst of 5 light frames must NOT unlock early (hysteresis).
-		for (int i = 0; i < 5; ++i) {
-			CHECK(run_frame(2) == display_period_ns * 2);
-		}
-		// One heavy frame resets the unlock counter.
-		CHECK(run_frame(8) == display_period_ns * 2);
-
-		// 25 consecutive light frames unlock back to 1x display period.
-		int64_t last_period = 0;
-		for (int i = 0; i < 26; ++i) {
-			last_period = run_frame(2);
-		}
-		CHECK(last_period == display_period_ns);
-
+	~AswApp()
+	{
 		u_pa_destroy(&upa);
 		u_paf_destroy(&upaf);
+	}
+
+	//! Runs for a time and returns the share of that time spent at half rate.
+	template <typename F>
+	double
+	run(double seconds, F &&work)
+	{
+		const int64_t start_ns = now_ns;
+		const int64_t end_ns = now_ns + (int64_t)(seconds * 1e9);
+		int frames = 0;
+		int64_t half_ns = 0;
+		while (now_ns < end_ns) {
+			const int64_t frame_start_ns = now_ns;
+			feed();
+			int64_t id = 0, wake_ns = 0, display_ns = 0, app_period_ns = 0;
+			u_pa_predict(upa, now_ns, &id, &wake_ns, &display_ns, &app_period_ns);
+			bool is_half = app_period_ns == period_ns * 2;
+			frames++;
+			locks += (is_half && !was_half) ? 1 : 0;
+			was_half = is_half;
+
+			Work w = work(frames, is_half);
+			now_ns = std::max(now_ns, wake_ns);
+			feed();
+			u_pa_mark_point(upa, id, U_TIMING_POINT_WAKE_UP, now_ns);
+			u_pa_mark_point(upa, id, U_TIMING_POINT_BEGIN, now_ns);
+			now_ns += (int64_t)(w.cpu_ms * 1e6);
+			u_pa_mark_delivered(upa, id, now_ns, display_ns);
+			gpu_free_ns = std::max(gpu_free_ns, now_ns) + (int64_t)(w.gpu_ms * 1e6);
+			gpu_done.push({gpu_free_ns, id});
+			now_ns += (int64_t)(w.after_ms * 1e6);
+			// A swapchain only has so many images to be ahead with.
+			if (gpu_done.size() > 2) {
+				now_ns = std::max(now_ns, gpu_done.front().first);
+			}
+			half_ns += is_half ? now_ns - frame_start_ns : 0;
+		}
+		return (double)half_ns / (double)(now_ns - start_ns);
+	}
+
+	int locks{0};
+
+private:
+	void
+	feed()
+	{
+		while (!gpu_done.empty() && gpu_done.front().first <= now_ns) {
+			u_pa_mark_gpu_done(upa, gpu_done.front().second, gpu_done.front().first);
+			gpu_done.pop();
+		}
+		int64_t k = (now_ns + extra_ns) / period_ns;
+		u_pa_info(upa, k * period_ns, period_ns, extra_ns);
+	}
+
+	struct u_pacing_app_factory *upaf{nullptr};
+	struct u_pacing_app *upa{nullptr};
+	int64_t now_ns{1000000000};
+	int64_t gpu_free_ns{0};
+	bool was_half{false};
+	std::queue<std::pair<int64_t, int64_t>> gpu_done; // (when, frame id)
+};
+
+} // namespace
+
+TEST_CASE("u_pacing_app automatic ASW locks to half rate only when frames miss the display", "[pacing][asw]")
+{
+	AswApp app;
+	auto light = [](int, bool) { return AswApp::Work{2.0, 3.0}; };
+	auto heavy = [](int, bool) { return AswApp::Work{3.0, 14.0}; };
+
+	SECTION("uneven frames that reach the display keep the full rate")
+	{
+		// Half of the frames are slower than the running estimate, and many take most of a period.
+		CHECK(app.run(20, [](int i, bool) { return AswApp::Work{2.0, i % 7 < 3 ? 8.0 : 3.0}; }) == 0.0);
+	}
+
+	SECTION("CPU and GPU work that overlaps keeps the full rate")
+	{
+		// 14 ms from wake to GPU done, but neither takes more than a period.
+		CHECK(app.run(20, [](int, bool) { return AswApp::Work{6.0, 8.0}; }) < 0.05);
+	}
+
+	SECTION("slow frames while loading do not lock")
+	{
+		CHECK(app.run(10, [](int i, bool) { return AswApp::Work{i <= 10 ? 60.0 : 2.0, 3.0}; }) == 0.0);
+	}
+
+	SECTION("a short stutter in play does not lock")
+	{
+		// About as bad as one recorded in a game: 18 display periods skipped in 1.5 seconds.
+		app.run(10, light);
+		app.run(1.5, [](int i, bool) { return AswApp::Work{i % 6 == 0 ? 20.0 : 2.0, 3.0}; });
+		CHECK(app.run(10, light) == 0.0);
+		CHECK(app.locks == 0);
+	}
+
+	SECTION("an application that cannot keep up locks and stays locked")
+	{
+		app.run(4, heavy);
+		CHECK(app.run(30, heavy) == 1.0);
+		CHECK(app.locks == 1);
+	}
+
+	SECTION("work done after delivering the frame counts")
+	{
+		auto after = [](int, bool) { return AswApp::Work{2.0, 3.0, 13.0}; };
+		app.run(8, after);
+		CHECK(app.run(30, after) == 1.0);
+		CHECK(app.locks == 1);
+		app.run(5, light);
+		CHECK(app.run(20, light) == 0.0);
+	}
+
+	SECTION("the full rate returns when the load drops")
+	{
+		app.run(4, heavy);
+		app.run(5, light);
+		CHECK(app.run(20, light) == 0.0);
+		CHECK(app.locks == 1);
+	}
+
+	SECTION("a scene that only fits at half rate does not keep changing rate")
+	{
+		auto borderline = [](int, bool half) { return AswApp::Work{3.0, half ? 8.0 : 14.0}; };
+		// Each lock is held for twice as long, so it changes a few times at first and then rarely.
+		CHECK(app.run(60, borderline) > 0.65);
+		CHECK(app.locks >= 2);
+		CHECK(app.locks <= 6);
+		CHECK(app.run(180, borderline) > 0.9);
+		CHECK(app.locks <= 9);
 	}
 }

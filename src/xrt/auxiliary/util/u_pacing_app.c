@@ -97,6 +97,34 @@ DEBUG_GET_ONCE_BOOL_OPTION(align_predicted_display_time_to_app_period,
 #define ADAPTIVE_DEFAULT false
 #endif
 
+/*!
+ * Automatic ASW half-rate lock (U_PACING_APP_ASW_MODE=auto).
+ *
+ * Halving the rate only helps an application that cannot keep up, so the lock
+ * looks at what reached the display, not at how a frame compares with its own
+ * running estimate: about half of all frames are slower than that estimate, and
+ * CPU and GPU work overlap, so a frame can take longer than one period from wake
+ * to GPU done and still hold the full rate.
+ *
+ * A frame is missed when its GPU work finished too late for the compositor to
+ * show it at its predicted display time, or when display periods were skipped
+ * since the previous frame. The lock engages when a quarter of the last
+ * ASW_LOCK_WINDOW frames were missed, which is long enough to ignore a second or
+ * so of stutter from loading. It releases when the busier of the CPU and the GPU
+ * would have fitted in one period for most of the last ASW_UNLOCK_WINDOW frames.
+ *
+ * If the application starts missing again soon after a release, the next lock is
+ * held for twice as long, so that borderline scenes do not keep changing rate.
+ */
+#define ASW_LOCK_WINDOW (240)   // About 2.7 seconds at 90 Hz.
+#define ASW_UNLOCK_WINDOW (120) // The same time at half rate.
+#define ASW_LOCK_MISSED (ASW_LOCK_WINDOW / 4)
+#define ASW_UNLOCK_FITTING ((ASW_UNLOCK_WINDOW * 4) / 5)
+#define ASW_UNLOCK_PERIOD_PERCENT (90)
+#define ASW_MIN_HOLD_NS (2 * (int64_t)U_TIME_1S_IN_NS)
+#define ASW_MAX_HOLD_NS (64 * (int64_t)U_TIME_1S_IN_NS)
+#define ASW_RELOCK_SOON_NS (10 * (int64_t)U_TIME_1S_IN_NS)
+
 #ifdef XRT_OS_OSX
 static FILE *g_macos_app_pacing_trace = NULL;
 static bool g_macos_app_pacing_trace_failed = false;
@@ -339,13 +367,28 @@ struct pacing_app
 		uint32_t next;
 	} adaptive;
 
-	//! Opt-in ASW half-rate lock with hysteresis (U_PACING_APP_ASW_MODE=off|auto|force).
+	//! Opt-in ASW half-rate lock (U_PACING_APP_ASW_MODE=off|auto|force), see ASW_LOCK_WINDOW.
 	struct
 	{
 		int mode; // 0 = off, 1 = auto, 2 = force
 		bool locked;
-		uint32_t over_count;
-		uint32_t under_count;
+
+		//! Ring of recent frames since the last change of rate: missed when unlocked, fitting when locked.
+		bool window[ASW_LOCK_WINDOW];
+		uint32_t count;
+		uint32_t next;
+		uint32_t set_count;
+
+		//! Predicted display time of the previous completed frame, zero if none.
+		int64_t last_display_ns;
+		//! When the application last woke up, zero if it never has.
+		int64_t woke_ns;
+		//! From waking up to asking for the next frame, which includes work done after delivering the frame.
+		int64_t loop_ns;
+		//! When the rate last changed, zero if it never has.
+		int64_t changed_ns;
+		//! How long the current or next lock is held for at least.
+		int64_t hold_ns;
 	} asw;
 };
 
@@ -524,38 +567,83 @@ total_app_and_compositor_time_ns(const struct pacing_app *pa)
 }
 
 static void
-asw_hysteresis_update(struct pacing_app *pa, int64_t frame_total_ns, bool late)
+asw_reset_window(struct pacing_app *pa)
 {
-	if (pa->asw.mode != 1) {
-		return;
+	U_ZERO_ARRAY(pa->asw.window);
+	pa->asw.count = 0;
+	pa->asw.next = 0;
+	pa->asw.set_count = 0;
+}
+
+static void
+asw_push(struct pacing_app *pa, uint32_t window_size, bool value)
+{
+	assert(window_size <= ASW_LOCK_WINDOW);
+	bool *slot = &pa->asw.window[pa->asw.next];
+	pa->asw.set_count += (value ? 1 : 0) - (*slot ? 1 : 0);
+	*slot = value;
+	pa->asw.next = (pa->asw.next + 1) % window_size;
+	if (pa->asw.count < window_size) {
+		pa->asw.count++;
 	}
+}
+
+static void
+asw_set_locked(struct pacing_app *pa, bool locked, int64_t when_ns)
+{
+	U_LOG_I("App pacing: ASW half-rate %s (%u of %u frames %s)", locked ? "locked" : "unlocked", pa->asw.set_count,
+	        pa->asw.count, locked ? "missed" : "fit one period");
+	pa->asw.locked = locked;
+	pa->asw.changed_ns = when_ns;
+	asw_reset_window(pa);
+}
+
+//! Updates the automatic half-rate lock with a completed frame.
+static void
+asw_auto_update(struct pacing_app *pa, const struct u_pa_frame *f)
+{
 	int64_t period_ns = display_period(pa);
 	if (period_ns <= 0) {
 		return;
 	}
-	const int64_t enter_thresh_ns = (period_ns * 88) / 100;
-	const int64_t exit_thresh_ns = (period_ns * 72) / 100;
 
-	if (late || frame_total_ns > enter_thresh_ns) {
-		pa->asw.over_count++;
-		pa->asw.under_count = 0;
-		if (!pa->asw.locked && pa->asw.over_count >= 3) {
-			pa->asw.locked = true;
-			U_LOG_I("App pacing: ASW half-rate locked (frame %.2fms, period %.2fms)",
-			        time_ns_to_ms_f(frame_total_ns), time_ns_to_ms_f(period_ns));
+	int64_t when_ns = f->when.gpu_done_ns;
+	int64_t last_display_ns = pa->asw.last_display_ns;
+	pa->asw.last_display_ns = f->predicted_display_time_ns;
+
+	if (pa->asw.locked) {
+		// CPU and GPU work overlap, so the busier one limits the rate.
+		int64_t cpu_ns = f->when.delivered_ns - f->when.wait_woke_ns;
+		int64_t gpu_ns = f->when.gpu_done_ns - f->when.delivered_ns;
+		int64_t busiest_ns = cpu_ns > gpu_ns ? cpu_ns : gpu_ns;
+		busiest_ns = pa->asw.loop_ns > busiest_ns ? pa->asw.loop_ns : busiest_ns;
+		asw_push(pa, ASW_UNLOCK_WINDOW, busiest_ns < (period_ns * ASW_UNLOCK_PERIOD_PERCENT) / 100);
+
+		if (pa->asw.count == ASW_UNLOCK_WINDOW && pa->asw.set_count >= ASW_UNLOCK_FITTING &&
+		    when_ns - pa->asw.changed_ns >= pa->asw.hold_ns) {
+			asw_set_locked(pa, false, when_ns);
 		}
-	} else if (frame_total_ns < exit_thresh_ns) {
-		pa->asw.under_count++;
-		pa->asw.over_count = 0;
-		if (pa->asw.locked && pa->asw.under_count >= 25) {
-			pa->asw.locked = false;
-			U_LOG_I("App pacing: ASW half-rate unlocked (frame %.2fms, period %.2fms)",
-			        time_ns_to_ms_f(frame_total_ns), time_ns_to_ms_f(period_ns));
-		}
-	} else {
-		pa->asw.over_count = 0;
-		pa->asw.under_count = 0;
+		return;
 	}
+
+	if (last_display_ns == 0) {
+		return; // Nothing to compare the first frame with.
+	}
+
+	// Half a display period absorbs small shifts of the predicted times.
+	int64_t step_ns = f->predicted_display_time_ns - last_display_ns;
+	bool skipped = step_ns > f->predicted_display_period_ns + period_ns / 2;
+	bool late = when_ns > f->predicted_display_time_ns - pa->last_input.extra_ns;
+	asw_push(pa, ASW_LOCK_WINDOW, skipped || late);
+
+	if (pa->asw.count < ASW_LOCK_WINDOW || pa->asw.set_count < ASW_LOCK_MISSED) {
+		return;
+	}
+
+	bool soon = pa->asw.changed_ns != 0 && when_ns - pa->asw.changed_ns < ASW_RELOCK_SOON_NS;
+	int64_t hold_ns = soon ? pa->asw.hold_ns * 2 : ASW_MIN_HOLD_NS;
+	pa->asw.hold_ns = hold_ns < ASW_MAX_HOLD_NS ? hold_ns : ASW_MAX_HOLD_NS;
+	asw_set_locked(pa, true, when_ns);
 }
 
 static int64_t
@@ -763,6 +851,10 @@ pa_predict(struct u_pacing_app *upa,
 	int64_t frame_id = ++pa->frame_counter;
 	*out_frame_id = frame_id;
 
+	if (pa->asw.woke_ns != 0) {
+		pa->asw.loop_ns = now_ns - pa->asw.woke_ns;
+	}
+
 	DEBUG_PRINT_ID(frame_id);
 
 	// Error checking.
@@ -845,6 +937,7 @@ pa_mark_point(struct u_pacing_app *upa, int64_t frame_id, enum u_timing_point po
 		assert(f->state == U_RT_PREDICTED);
 
 		f->when.wait_woke_ns = when_ns;
+		pa->asw.woke_ns = when_ns;
 		f->state = U_RT_WAIT_LEFT;
 		break;
 	case U_TIMING_POINT_BEGIN:
@@ -964,9 +1057,7 @@ pa_mark_gpu_done(struct u_pacing_app *upa, int64_t frame_id, int64_t when_ns)
 	}
 
 	if (pa->asw.mode == 1) {
-		int64_t frame_total_ns =
-		    diff_cpu_ns + diff_draw_ns + diff_gpu_ns + min_margin_time(pa) + pa->last_input.extra_ns;
-		asw_hysteresis_update(pa, frame_total_ns, late);
+		asw_auto_update(pa, f);
 	}
 
 	macos_app_pacing_trace_event("gpu_done", pa->session_id, frame_id, when_ns, f->predicted_wake_up_time_ns,
@@ -1054,10 +1145,9 @@ static void
 pa_set_asw_mode(struct u_pacing_app *upa, int mode)
 {
 	struct pacing_app *pa = pacing_app(upa);
+	U_ZERO(&pa->asw);
 	pa->asw.mode = (mode >= 0 && mode <= 2) ? mode : 0;
 	pa->asw.locked = (pa->asw.mode == 2);
-	pa->asw.over_count = 0;
-	pa->asw.under_count = 0;
 }
 
 static void
