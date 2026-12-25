@@ -42,7 +42,12 @@ if(XRT_BUILD_DRIVER_PSVR2)
 			target_lists PRIVATE target_psvr2_sense_tracking.c
 					     target_psvr2_sense_tracking.h
 			)
-		target_link_libraries(target_lists PRIVATE constellation)
+		target_link_libraries(target_lists PRIVATE constellation ${CMAKE_DL_LIBS})
+		# The starting calibration psvr2_sense_tracking_find_calibration falls back to.
+		install(
+			FILES ${PROJECT_SOURCE_DIR}/src/xrt/drivers/psvr2/data/sense_nominal_calibration.json
+			DESTINATION ${CMAKE_INSTALL_DATADIR}/monado/psvr2
+			)
 	endif()
 endif()
 

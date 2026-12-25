@@ -12,6 +12,7 @@
 #include <thread>
 #include <chrono>
 
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -79,6 +80,45 @@ TEST_CASE("Sense calibration validates the four-camera experimental rig")
 	REQUIRE(load(calibration(false, false), params, pose, have));
 	REQUIRE_FALSE(have);
 	REQUIRE(pose.orientation.w == 1.0f);
+}
+
+TEST_CASE("The installed starting calibration is valid and is used without a file of the headset's own")
+{
+	namespace fs = std::filesystem;
+	t_constellation_tracker_params params{};
+	xrt_pose pose{};
+	bool have = false;
+	REQUIRE(psvr2_constellation_load_calibration(SENSE_STARTING_CALIBRATION, &params, &pose, &have));
+	REQUIRE(have);
+
+	// Lay the test out like an install: <prefix>/tests/<this program> and <prefix>/share/monado/psvr2.
+	const fs::path installed = SENSE_TEST_PREFIX "/share/monado/psvr2/sense_nominal_calibration.json";
+	const fs::path home = fs::temp_directory_path() / "monado-sense-calibration-home";
+	fs::remove_all(home);
+	fs::create_directories(home);
+	const char *old_home = getenv("HOME");
+	const std::string saved_home = old_home != nullptr ? old_home : "";
+	const char *old_config = getenv("XDG_CONFIG_HOME");
+	const std::string saved_config = old_config != nullptr ? old_config : "";
+	setenv("HOME", home.c_str(), 1);
+	unsetenv("XDG_CONFIG_HOME");
+
+	char path[4096] = {0};
+	fs::remove(installed);
+	const bool without = psvr2_sense_tracking_find_calibration(path, sizeof(path));
+	fs::create_directories(installed.parent_path());
+	fs::copy_file(SENSE_STARTING_CALIBRATION, installed);
+	const bool with = psvr2_sense_tracking_find_calibration(path, sizeof(path));
+	const bool same = with && fs::equivalent(path, installed);
+
+	setenv("HOME", saved_home.c_str(), 1);
+	if (old_config != nullptr) {
+		setenv("XDG_CONFIG_HOME", saved_config.c_str(), 1);
+	}
+	fs::remove(installed);
+	fs::remove_all(home);
+	REQUIRE_FALSE(without);
+	REQUIRE(same);
 }
 
 TEST_CASE("Sense camera origin composes the head pose and preserves validity")

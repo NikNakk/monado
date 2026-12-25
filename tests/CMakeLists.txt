@@ -718,6 +718,12 @@ if(XRT_BUILD_DRIVER_PSVR2 AND XRT_BUILD_DRIVER_PSSENSE)
 	target_include_directories(
 		tests_psvr2_sense_tracking SYSTEM PRIVATE ${LIBUSB1_INCLUDE_DIRS}
 		)
+	target_compile_definitions(
+		tests_psvr2_sense_tracking
+		PRIVATE
+			SENSE_STARTING_CALIBRATION="${PROJECT_SOURCE_DIR}/src/xrt/drivers/psvr2/data/sense_nominal_calibration.json"
+			SENSE_TEST_PREFIX="${CMAKE_BINARY_DIR}"
+		)
 	add_test(NAME tests_psvr2_sense_tracking COMMAND tests_psvr2_sense_tracking)
 endif()
 

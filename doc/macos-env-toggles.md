@@ -466,7 +466,7 @@ constructing devices; they also work in an in-process runtime:
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PSVR2_SENSE_6DOF` | off | Start four-camera Sense tracking with the joint solver + EKF. |
-| `PSVR2_SENSE_6DOF_CALIBRATION` | unset | Required absolute mode-4 calibration path; invalid/missing calibration leaves the existing fallback. |
+| `PSVR2_SENSE_6DOF_CALIBRATION` | unset | Absolute mode-4 calibration path. Unset uses `psvr2/calibration.json` in the config directory, else the installed starting calibration. An invalid or missing file leaves controllers orientation-only. |
 | `PSVR2_LED_DETECTOR_RECORD` | unset | Path: open the headset's LED detector stream (USB interface 8) on its own, without the other auxiliary streams or a camera-mode change, and record it compactly (header plus populated records). Read with `scripts/psvr2_led_detector_dump.py`. The session script sets it with `PSVR2_SENSE_RECORD_LED_DETECTOR=1`. |
 | `PSVR2_LED_DETECTOR_BLOBS` | off (on with `PSVR2_SENSE_6DOF`) | Track the Sense controllers from the headset's own LED detections (USB interface 8) instead of blob detection on the camera images. The solvers and LED scheduling are unchanged. Works with `PSVR2_CAMERA_STREAMS=0`: the driver then announces exposures from the detector stream. It also announces them in any camera mode other than 4 (for example `PSVR2_CAMERA_MODE=16` for full passthrough), where camera frames are not the detector's exposures. |
 | `PSVR2_LED_DETECTOR_VTS_OFFSET_US` | 0 | Detector device time minus camera VTS for the same exposure, used until camera frames supply it (measured 0 on 5 Oct). |

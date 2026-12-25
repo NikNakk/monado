@@ -100,9 +100,15 @@ Recent changes and their evidence:
 The concrete calibration exists at
 `~/Code/psvr2-datasets/calibration/20260926-charuco-mode4-combined-head.json`.
 It includes the fitted `head_from_camera0_xrt`. It remains an experimental
-`runtime_usable: false` artifact: deliberate 6DoF opt-in may use it with an
-explicit diagnostic warning, but normal runtime startup must not select it
-automatically or describe it as validated production calibration.
+`runtime_usable: false` artifact.
+
+A copy without its local provenance is installed as
+`share/monado/psvr2/sense_nominal_calibration.json`. Since 25 December 2026 the
+runtime uses it, with that warning, when `PSVR2_SENSE_6DOF_CALIBRATION` is unset
+and Monado's config directory has no calibration. It gives other headsets
+positional tracking to start from and is the nominal input for
+`monado-sense-calibrate`. It was measured on one headset and has not been tried
+on another, so do not describe it as a validated production calibration.
 
 ## Compatibility decisions
 
