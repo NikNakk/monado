@@ -92,7 +92,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: [{"platform": "macos-arm64", "extra_platform": "macos-x86_64", "os": "macos-15", "role": "service", "extra_role": "wine-client"}]
+        include: [{"platform": "macos-arm64", "extra_platform": "macos-x86_64", "os": "macos-26", "role": "service", "extra_role": "wine-client"}]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     env:
