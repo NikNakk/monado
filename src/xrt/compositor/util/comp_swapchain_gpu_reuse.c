@@ -902,9 +902,9 @@ comp_swapchain_gpu_reuse_enable(struct xrt_swapchain *xsc)
 	}
 
 	uint64_t bytes = 0;
-	for (uint32_t i = 0; i < sc->vkic.image_count; i++) {
+	for (uint32_t i = 0; i < sc->base.base.image_count; i++) {
 		VkMemoryRequirements requirements = {0};
-		sc->vk->vkGetImageMemoryRequirements(sc->vk->device, sc->vkic.images[i].handle, &requirements);
+		sc->vk->vkGetImageMemoryRequirements(sc->vk->device, sc->images[i].image, &requirements);
 		if (requirements.size > GPU_REUSE_MAX_BYTES - bytes) {
 			return XRT_ERROR_ALLOCATION;
 		}

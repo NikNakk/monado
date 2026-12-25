@@ -19,6 +19,8 @@
 #include "util/comp_swapchain_gpu_reuse.h"
 #endif
 #include "util/u_debug.h"
+#include "util/u_handles.h"
+#include "xrt/xrt_allocation_collection_native.h"
 #include "util/u_timing_trace.h"
 
 #include <assert.h>
@@ -75,6 +77,7 @@ struct client_metal_swapchain
 {
 	struct xrt_swapchain_metal base;
 	struct xrt_swapchain_native *xscn;
+	struct xrt_image_native native_images[XRT_MAX_SWAPCHAIN_IMAGES];
 	struct client_metal_compositor *c;
 	struct comp_metal_foveation_cache foveation;
 	uint64_t debug_release_count;
@@ -385,6 +388,7 @@ client_metal_swapchain_destroy(struct xrt_swapchain *xsc)
 
 	for (uint32_t i = 0; i < sc->base.base.image_count; i++) {
 		id<MTLTexture> texture = (__bridge id<MTLTexture>)sc->base.images[i];
+		u_graphics_buffer_unref(&sc->native_images[i].handle);
 		if (texture != nil) {
 			[texture release];
 			sc->base.images[i] = NULL;
@@ -551,7 +555,7 @@ client_metal_swapchain_log_iosurface_sample(struct client_metal_swapchain *sc, u
 		return;
 	}
 
-	IOSurfaceRef surface = sc->xscn->images[index].handle;
+	IOSurfaceRef surface = sc->native_images[index].handle;
 	if (!xrt_graphics_buffer_is_valid(surface)) {
 		return;
 	}
@@ -781,6 +785,15 @@ client_metal_compositor_create_swapchain(struct xrt_compositor *xc,
 			    (unsigned long)texture.usage);
 		}
 	} else {
+		if (xscn->xac == NULL || xscn->xac->image_count != xscn->base.image_count) {
+			client_metal_swapchain_destroy(&sc->base.base);
+			return XRT_ERROR_ALLOCATION;
+		}
+		xret = xrt_allocation_collection_get_native_images(xscn->xac, sc->native_images);
+		if (xret != XRT_SUCCESS) {
+			client_metal_swapchain_destroy(&sc->base.base);
+			return xret;
+		}
 		MTLTextureDescriptor *descriptor =
 		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)info->format
 		                                                       width:info->width
@@ -789,7 +802,7 @@ client_metal_compositor_create_swapchain(struct xrt_compositor *xc,
 		descriptor.usage = texture_usage;
 
 		for (uint32_t i = 0; i < xscn->base.image_count; i++) {
-			IOSurfaceRef surface = xscn->images[i].handle;
+			IOSurfaceRef surface = sc->native_images[i].handle;
 			if (!xrt_graphics_buffer_is_valid(surface)) {
 				U_LOG_E(
 				    "Metal swapchain native image %u has an invalid IOSurface handle (array_size=%u)",

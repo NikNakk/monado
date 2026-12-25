@@ -117,7 +117,6 @@ TEST_CASE("rejected producer dependency drops the frame and releases its claims"
 	Device other;
 	auto *sc = new NativeSwapchain{};
 	sc->vk = &device.vk;
-	sc->vkic.image_count = 1;
 	sc->base.base.image_count = 1;
 	sc->base.base.reference.count = 1;
 	sc->base.base.wait_image = [](xrt_swapchain *, int64_t, uint32_t) { return XRT_SUCCESS; };

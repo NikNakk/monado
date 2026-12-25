@@ -9,6 +9,8 @@
 #pragma once
 
 #include "xrt/xrt_io_cache.h"
+#include "util/u_pinned.hpp"
+
 #include "g_catch_guard.hpp"
 #include "g_traits.hpp"
 
@@ -23,7 +25,7 @@ namespace xrt::util {
  * limitations because of that. See @ref cpp-glue-wrappers for the guide and
  * conventions for these wrappers.
  */
-template <class T> class IoCacheBase
+template <class T> class IoCacheBase : public xrt::auxiliary::util::Pinned
 {
 public: // Methods
 	IoCacheBase() noexcept
@@ -35,6 +37,7 @@ public: // Methods
 
 		auto &xic = *getXIC();
 
+		xic.get_generation_id = getGenerationIdWrap;
 		xic.get_info = getInfoWrap;
 		xic.read = readWrap;
 		xic.create_space = createSpaceWrap;
@@ -94,6 +97,13 @@ private: // Members
 
 private: // Functions
 #define GET(xic) (fromXIC(xic)->derived())
+
+	static xrt_result_t
+	getGenerationIdWrap(struct xrt_io_cache *xic, uint64_t *out_generation_id) noexcept
+	try {
+		return GET(xic).getGenerationId(out_generation_id);
+	}
+	G_CATCH_GUARDS
 
 	static xrt_result_t
 	getInfoWrap(struct xrt_io_cache *xic, struct xrt_io_cache_info *out_info) noexcept

@@ -6,6 +6,7 @@
  */
 #include "catch_amalgamated.hpp"
 #include "b_io_cache.h"
+#include "xrt/xrt_tracking.h"
 #include "client/ipc_client.h"
 #include "client/ipc_client_io_cache.h"
 #include "ipc_client_generated.h"
@@ -81,8 +82,10 @@ struct TestDevice : xrt_device
 	    {XRT_OUTPUT_NAME_SIMPLE_VIBRATION, XRT_OUTPUT_NAME_PSSENSE_VIBRATION},
 	};
 	xrt_binding_profile fallback = {};
+	xrt_tracking_origin origin = {};
 	TestDevice() : xrt_device{}
 	{
+		tracking_origin = &origin;
 		id.val = 42;
 		name = XRT_DEVICE_PSSENSE;
 		inputs = input_storage;

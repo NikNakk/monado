@@ -13,6 +13,24 @@ cover reported moving-object gaps and late frames. The patch awaits headset vali
 cover KosmicKrisp and MoltenVK. Headset cadence and Wine depth delivery
 remain unverified.
 
+**17 December 2026 — upstream integration candidate.** The local branch
+`integration/upstream-20261217` merges upstream `f00d9558b` onto
+`eeacc34e7` with the [compute scanout correction](macos-psvr2-timing-diagnostics.md#compute-scanout-row--17-december-2026).
+Its service and clients must be built together. The IPC protocol now returns
+an allocation collection ID on swapchain creation. Clients request native
+images from that collection, using the existing XPC transport for IOSurfaces
+and shared Metal textures. Private scratch and direct Metal imports expose
+Vulkan images only. System contexts own teardown, including the optional
+hosted compositor. The fork's Constellation tracker and Sense fusion remain
+in place. The upstream optimiser changes and their quaternion test depend on
+a different tracker and were left out.
+
+Isolated arm64 builds (including the hosted compositor) and the x86_64
+OpenXR client built successfully. All 109 macOS tests passed. The expanded
+unified-handle test also passed with Homebrew MoltenVK and the refreshed
+MacLauncher KosmicKrisp build. Linux CI, live service/client interoperability
+and headset evaluation remain pending. No deployed runtime was changed.
+
 **3 December 2026: the foveation image-map work is merged** from
 `integration/foveation-image-maps`. It brings angular profiles through
 threshold-foveation, rate maps and profiles published on Metal swapchain

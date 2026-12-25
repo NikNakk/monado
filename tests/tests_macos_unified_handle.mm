@@ -11,6 +11,10 @@
 #include "util/u_extension_list.h"
 #include "util/u_handles.h"
 #include "vk/vk_image_allocator.h"
+#include "vk/vk_image_collection.h"
+#include "allocation/a_allocator.h"
+#include "xrt/xrt_allocation_collection_native.h"
+#include "xrt/xrt_allocation_collection_vk.h"
 #include "vk/vk_cmd_pool.h"
 
 #include <algorithm>
@@ -183,22 +187,40 @@ TEST_CASE("Unified macOS handles survive export, import and original-image destr
 		                               XRT_SWAPCHAIN_USAGE_SAMPLED | XRT_SWAPCHAIN_USAGE_TRANSFER_DST);
 		vk_image_collection images{};
 		REQUIRE(vk_ic_allocate(&producer.vk, &info, 1, &images) == VK_SUCCESS);
-		xrt_graphics_buffer_handle_t handle = XRT_GRAPHICS_BUFFER_HANDLE_INVALID;
-		REQUIRE(vk_ic_get_handles(&producer.vk, &images, 1, &handle) == VK_SUCCESS);
+		xrt_allocation_collection *source = nullptr;
+		REQUIRE(vk_xac_create(&producer.vk, &images, true, &source) == XRT_SUCCESS);
+		REQUIRE(images.image_count == 0);
+		xrt_allocation_collection *same = nullptr;
+		REQUIRE(a_allocator_ensure_vk_images(&producer.vk, source, &same) == XRT_SUCCESS);
+		REQUIRE(same == source);
+		xrt_allocation_collection_reference(&same, nullptr);
+
+		// A second device needs an import, even for a single-slice IOSurface.
+		VkImage other = VK_NULL_HANDLE;
+		REQUIRE(xrt_allocation_collection_get_vk_images(source, consumer.vk.device, &other) ==
+		        XRT_ERROR_INVALID_CONTEXT_FOR_TYPE);
+		xrt_allocation_collection *copy = nullptr;
+		REQUIRE(a_allocator_ensure_vk_images(&consumer.vk, source, &copy) == XRT_SUCCESS);
+		REQUIRE(copy != source);
+		REQUIRE(xrt_allocation_collection_get_vk_images(copy, consumer.vk.device, &other) == XRT_SUCCESS);
+		REQUIRE(other != VK_NULL_HANDLE);
+		xrt_allocation_collection_reference(&copy, nullptr);
+
+		xrt_image_native native{};
+		REQUIRE(xrt_allocation_collection_get_native_images(source, &native) == XRT_SUCCESS);
+		auto handle = native.handle;
 		REQUIRE(xrt_graphics_buffer_is_valid(handle));
 		REQUIRE(xrt_graphics_buffer_is_iosurface(handle) == expect_iosurface);
 		REQUIRE([(id)handle conformsToProtocol:@protocol(MTLTexture)] == !expect_iosurface);
 		// An independent reference of our own, taken the same way for both forms.
 		xrt_graphics_buffer_handle_t kept = u_graphics_buffer_ref(handle);
-		xrt_image_native native{};
-		native.handle = handle;
 		VkImage imported = VK_NULL_HANDLE;
 		VkDeviceMemory memory = VK_NULL_HANDLE;
 		REQUIRE(vk_create_image_from_native(&consumer.vk, &info, &native, &imported, &memory) == VK_SUCCESS);
 		CHECK_FALSE(xrt_graphics_buffer_is_valid(native.handle));
 		CHECK((memory == VK_NULL_HANDLE) == !expect_iosurface);
 		// The imported VkImage and the independent Metal reference own their backing.
-		vk_ic_destroy(&producer.vk, &images);
+		xrt_allocation_collection_reference(&source, nullptr);
 		VkCommandBuffer cmd;
 		REQUIRE(vk_cmd_pool_create_and_begin_cmd_buffer(&consumer.vk, &consumer.pool, 0, &cmd) == VK_SUCCESS);
 		VkImageSubresourceRange range = {format == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT

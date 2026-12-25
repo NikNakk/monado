@@ -5,6 +5,8 @@
  * @brief Minimal in-process runtime probe for the macOS bring-up branch.
  */
 
+#include "xrt/xrt_allocation_collection_native.h"
+#include "util/u_handles.h"
 #include "xrt/xrt_compositor.h"
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_instance.h"
@@ -37,6 +39,7 @@ main(int argc, char **argv)
 	}
 
 	struct xrt_instance *xinst = NULL;
+	struct xrt_image_native imported_images[XRT_MAX_SWAPCHAIN_IMAGES] = {0};
 	struct xrt_system *xsys = NULL;
 	struct xrt_system_devices *xsysd = NULL;
 	struct xrt_space_overseer *xso = NULL;
@@ -128,9 +131,14 @@ main(int argc, char **argv)
 	}
 
 	fprintf(stdout, "Created native swapchain with %u images.\n", xscn->base.image_count);
+	xret = xrt_allocation_collection_get_native_images(xscn->xac, imported_images);
+	if (xret != XRT_SUCCESS) {
+		ret = fail_xret("xrt_allocation_collection_get_native_images", xret);
+		goto out;
+	}
 	for (uint32_t i = 0; i < xscn->base.image_count; ++i) {
-		fprintf(stdout, "  native[%u]: handle=%p size=%llu dedicated=%d\n", i, (void *)xscn->images[i].handle,
-		        (unsigned long long)xscn->images[i].size, xscn->images[i].use_dedicated_allocation ? 1 : 0);
+		fprintf(stdout, "  native[%u]: handle=%p size=%llu dedicated=%d\n", i, (void *)imported_images[i].handle,
+		        (unsigned long long)imported_images[i].size, imported_images[i].use_dedicated_allocation ? 1 : 0);
 	}
 	fflush(stdout);
 
@@ -155,11 +163,6 @@ main(int argc, char **argv)
 
 	if (submit_frame) {
 		goto submit_frame;
-	}
-
-	struct xrt_image_native imported_images[XRT_MAX_SWAPCHAIN_IMAGES] = {0};
-	for (uint32_t i = 0; i < xscn->base.image_count; ++i) {
-		imported_images[i] = xscn->images[i];
 	}
 
 	fprintf(stdout, "Importing native swapchain back into the compositor.\n");
@@ -308,6 +311,9 @@ submit_frame:;
 	return 0;
 
 out:
+	for (uint32_t i = 0; i < XRT_MAX_SWAPCHAIN_IMAGES; ++i) {
+		u_graphics_buffer_unref(&imported_images[i].handle);
+	}
 	if (xcn != NULL) {
 		xrt_comp_end_session(&xcn->base);
 	}
@@ -315,9 +321,6 @@ out:
 	xrt_swapchain_native_reference(&xscn, NULL);
 	xrt_comp_native_destroy(&xcn);
 	xrt_session_destroy(&xs);
-	xrt_syscomp_destroy(&xsysc);
-	xrt_space_overseer_destroy(&xso);
-	xrt_system_devices_destroy(&xsysd);
 	xrt_system_destroy(&xsys);
 	xrt_instance_destroy(&xinst);
 	return ret;

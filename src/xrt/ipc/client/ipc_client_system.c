@@ -15,6 +15,7 @@
 
 #include "util/u_misc.h"
 #include "b_session.h"
+#include "b_system_context.h"
 
 #include "ipc_client_generated.h"
 
@@ -37,6 +38,8 @@
 struct ipc_client_system
 {
 	struct xrt_system base;
+
+	struct b_system_context ctx;
 
 	struct ipc_connection *ipc_c;
 
@@ -351,6 +354,8 @@ ipc_client_system_destroy(struct xrt_system *xsys)
 {
 	struct ipc_client_system *icsys = ipc_system(xsys);
 
+	b_system_context_fini(&icsys->ctx);
+
 	free(icsys);
 }
 
@@ -362,34 +367,44 @@ ipc_client_system_destroy(struct xrt_system *xsys)
  */
 
 struct xrt_system *
-ipc_client_system_create(struct ipc_connection *ipc_c, struct xrt_system_compositor *xsysc)
+ipc_client_system_create(struct ipc_connection *ipc_c, struct xrt_system_context **out_xsctx)
 {
 	struct ipc_client_system *icsys = U_TYPED_CALLOC(struct ipc_client_system);
 
-	xrt_result_t xret = ipc_call_system_get_properties(ipc_c, &icsys->base.properties);
-	IPC_CHK_ONLY_PRINT(ipc_c, xret, "ipc_call_system_get_properties");
-	if (xret != XRT_SUCCESS) {
-		free(icsys);
-		return NULL;
+	if (!b_system_context_init(&icsys->ctx)) {
+		goto err_free;
 	}
+
+	xrt_result_t xret = ipc_call_system_get_properties(ipc_c, &icsys->base.properties);
+	IPC_CHK_WITH_GOTO(ipc_c, xret, "ipc_call_system_get_properties", err_fini);
 
 	icsys->base.create_session = ipc_client_system_create_session;
 	icsys->base.destroy = ipc_client_system_destroy;
 	icsys->ipc_c = ipc_c;
-	icsys->xsysc = xsysc;
+
+	*out_xsctx = &icsys->ctx.base;
 
 	return &icsys->base;
+
+err_fini:
+	b_system_context_fini(&icsys->ctx);
+err_free:
+	free(icsys);
+
+	return NULL;
 }
 
-struct xrt_system *
-ipc_client_system_create_with_local_compositor(struct ipc_connection *ipc_c,
-                                               struct xrt_system_compositor *xsysc,
-                                               struct u_macos_hosted_client *client)
+void
+ipc_client_system_set_system_compositor(struct xrt_system *xsys, struct xrt_system_compositor *xsysc)
 {
-	struct xrt_system *xsys = ipc_client_system_create(ipc_c, xsysc);
-	if (xsys != NULL) {
-		ipc_system(xsys)->hosted_client = client;
-	}
+	struct ipc_client_system *icsys = ipc_system(xsys);
+	assert(icsys->xsysc == NULL);
 
-	return xsys;
+	icsys->xsysc = xsysc;
+}
+
+void
+ipc_client_system_set_hosted_client(struct xrt_system *xsys, struct u_macos_hosted_client *client)
+{
+	ipc_system(xsys)->hosted_client = client;
 }

@@ -92,17 +92,19 @@ main(int argc, char **argv)
 		return fail_xret("ipc_client_connection_init", xret);
 	}
 
-	xret = ipc_client_create_system_compositor(&ipc_c, NULL, NULL, &xsysc);
+	struct xrt_system_context *ctx = NULL;
+	xsys = ipc_client_system_create(&ipc_c, &ctx);
+	if (xsys == NULL) {
+		fprintf(stderr, "ipc_client_system_create failed\n");
+		goto out;
+	}
+	xret = ipc_client_create_system_compositor(&ipc_c, ctx, NULL, NULL, &xsysc);
 	if (xret != XRT_SUCCESS) {
 		ret = fail_xret("ipc_client_create_system_compositor", xret);
 		goto out;
 	}
 
-	xsys = ipc_client_system_create(&ipc_c, xsysc);
-	if (xsys == NULL) {
-		fprintf(stderr, "ipc_client_system_create failed\n");
-		goto out;
-	}
+	ipc_client_system_set_system_compositor(xsys, xsysc);
 
 	const struct xrt_session_info xsi = {0};
 	xret = xrt_system_create_session(xsys, &xsi, &xs, &xcn);
@@ -186,7 +188,6 @@ out:
 	xrt_comp_native_destroy(&xcn);
 	xrt_session_destroy(&xs);
 	xrt_system_destroy(&xsys);
-	xrt_syscomp_destroy(&xsysc);
 	ipc_client_connection_fini(&ipc_c);
 	return ret;
 }

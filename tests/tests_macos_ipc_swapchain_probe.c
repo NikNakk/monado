@@ -5,6 +5,8 @@
  * @brief Probe the macOS IPC swapchain path using a running monado-service.
  */
 
+#include "xrt/xrt_allocation_collection_native.h"
+#include "util/u_handles.h"
 #include "target_ipc_defaults.h"
 #include "client/ipc_client.h"
 #include "client/ipc_client_connection.h"
@@ -30,6 +32,7 @@ main(void)
 	struct ipc_connection ipc_c = {0};
 	const struct ipc_client_connection_info icci = {.socket_filename = XRT_IPC_MSG_SOCK_FILENAME};
 	struct xrt_system_compositor *xsysc = NULL;
+	struct xrt_image_native imported_images[XRT_MAX_SWAPCHAIN_IMAGES] = {0};
 	struct xrt_system *xsys = NULL;
 	struct xrt_session *xs = NULL;
 	struct xrt_compositor_native *xcn = NULL;
@@ -57,17 +60,19 @@ main(void)
 		goto out;
 	}
 
-	xret = ipc_client_create_system_compositor(&ipc_c, NULL, NULL, &xsysc);
+	struct xrt_system_context *ctx = NULL;
+	xsys = ipc_client_system_create(&ipc_c, &ctx);
+	if (xsys == NULL) {
+		fprintf(stderr, "ipc_client_system_create failed.\n");
+		goto out;
+	}
+	xret = ipc_client_create_system_compositor(&ipc_c, ctx, NULL, NULL, &xsysc);
 	if (xret != XRT_SUCCESS) {
 		ret = fail_xret("ipc_client_create_system_compositor", xret);
 		goto out;
 	}
 
-	xsys = ipc_client_system_create(&ipc_c, xsysc);
-	if (xsys == NULL) {
-		fprintf(stderr, "ipc_client_system_create failed.\n");
-		goto out;
-	}
+	ipc_client_system_set_system_compositor(xsys, xsysc);
 
 	const struct xrt_session_info xsi = {0};
 	xret = xrt_system_create_session(xsys, &xsi, &xs, &xcn);
@@ -111,14 +116,14 @@ main(void)
 	}
 
 	fprintf(stdout, "IPC native swapchain with %u images.\n", xscn->base.image_count);
-	for (uint32_t i = 0; i < xscn->base.image_count; ++i) {
-		fprintf(stdout, "  native[%u]: handle=%p size=%llu dedicated=%d\n", i, (void *)xscn->images[i].handle,
-		        (unsigned long long)xscn->images[i].size, xscn->images[i].use_dedicated_allocation ? 1 : 0);
+	xret = xrt_allocation_collection_get_native_images(xscn->xac, imported_images);
+	if (xret != XRT_SUCCESS) {
+		ret = fail_xret("xrt_allocation_collection_get_native_images", xret);
+		goto out;
 	}
-
-	struct xrt_image_native imported_images[XRT_MAX_SWAPCHAIN_IMAGES] = {0};
 	for (uint32_t i = 0; i < xscn->base.image_count; ++i) {
-		imported_images[i] = xscn->images[i];
+		fprintf(stdout, "  native[%u]: handle=%p size=%llu dedicated=%d\n", i, (void *)imported_images[i].handle,
+		        (unsigned long long)imported_images[i].size, imported_images[i].use_dedicated_allocation ? 1 : 0);
 	}
 
 	xret = xrt_comp_import_swapchain(&xcn->base, &xsci, imported_images, xscn->base.image_count, &imported_xsc);
@@ -150,6 +155,9 @@ main(void)
 	ret = 0;
 
 out:
+	for (uint32_t i = 0; i < XRT_MAX_SWAPCHAIN_IMAGES; ++i) {
+		u_graphics_buffer_unref(&imported_images[i].handle);
+	}
 	if (xcn != NULL) {
 		xrt_comp_end_session(&xcn->base);
 	}
@@ -158,7 +166,6 @@ out:
 	xrt_comp_native_destroy(&xcn);
 	xrt_session_destroy(&xs);
 	xrt_system_destroy(&xsys);
-	xrt_syscomp_destroy(&xsysc);
 	ipc_client_connection_fini(&ipc_c);
 	return ret;
 }

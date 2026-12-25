@@ -82,18 +82,18 @@ cmd_sample_projection_source_image(struct render_compute *render,
 	struct vk_bundle *vk = r->vk;
 	struct comp_swapchain *sc = (struct comp_swapchain *)comp_layer_get_swapchain(layer, swapchain_index);
 	// Debug copies require transfer-source usage and a known four-byte format.
-	if (!render_debug_sample_format_supported((VkFormat)sc->vkic.info.format) ||
-	    (sc->vkic.info.bits & XRT_SWAPCHAIN_USAGE_TRANSFER_SRC) == 0 || sc->vkic.info.sample_count != 1) {
+	if (!render_debug_sample_format_supported((VkFormat)sc->info.format) ||
+	    (sc->info.bits & XRT_SWAPCHAIN_USAGE_TRANSFER_SRC) == 0 || sc->info.sample_count != 1) {
 		return;
 	}
-	const uint32_t base_array_layer = array_index * sc->vkic.info.face_count;
-	const VkImage image = sc->vkic.images[image_index].handle;
+	const uint32_t base_array_layer = array_index * sc->info.face_count;
+	const VkImage image = sc->images[image_index].image;
 	const VkImageSubresourceRange subresource_range = {
-	    .aspectMask = vk_csci_get_barrier_aspect_mask(sc->vkic.info.format),
+	    .aspectMask = vk_csci_get_barrier_aspect_mask(sc->info.format),
 	    .baseMipLevel = 0,
 	    .levelCount = 1,
 	    .baseArrayLayer = base_array_layer,
-	    .layerCount = sc->vkic.info.face_count,
+	    .layerCount = sc->info.face_count,
 	};
 	const VkBufferMemoryBarrier buffer_barrier = {
 	    .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
@@ -105,8 +105,8 @@ cmd_sample_projection_source_image(struct render_compute *render,
 	    .offset = 0,
 	    .size = VK_WHOLE_SIZE,
 	};
-	const int32_t center_x = (int32_t)(sc->vkic.info.width / 2);
-	const int32_t center_y = (int32_t)(sc->vkic.info.height / 2);
+	const int32_t center_x = (int32_t)(sc->info.width / 2);
+	const int32_t center_y = (int32_t)(sc->info.height / 2);
 	const VkBufferImageCopy copies[2] = {
 	    {
 	        .bufferOffset = 0,
@@ -177,7 +177,7 @@ cmd_sample_projection_source_image(struct render_compute *render,
 	    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, //
 	    subresource_range);                       //
 
-	r->apple_source_debug.formats[swapchain_index] = (VkFormat)sc->vkic.info.format;
+	r->apple_source_debug.formats[swapchain_index] = (VkFormat)sc->info.format;
 	r->apple_source_debug.image_indices[swapchain_index] = image_index;
 	r->apple_source_debug.active_view_mask |= (1u << swapchain_index);
 	r->apple_source_debug.pending = true;

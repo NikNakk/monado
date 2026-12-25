@@ -24,6 +24,7 @@
 
 #ifdef XRT_BUILD_DRIVER_REMOTE
 #include "remote/r_interface.h"
+#include "b_system_context.h"
 #endif
 
 #ifdef XRT_BUILD_DRIVER_PSSENSE
@@ -72,8 +73,9 @@ DEBUG_GET_ONCE_NUM_OPTION(psvr2_replay_remote_port, "PSVR2_REPLAY_REMOTE_PORT", 
 static void
 psvr2_replay_teardown(void *data)
 {
-	struct xrt_system_devices *remote = data;
-	xrt_system_devices_destroy(&remote);
+	struct b_system_context *ctx = data;
+	b_system_context_fini(ctx);
+	free(ctx);
 }
 
 /*!
@@ -93,7 +95,14 @@ psvr2_replay_open(struct psvr2_builder *pb,
 	struct xrt_hmd_parts *parts = head_xdev->hmd;
 	uint32_t w = parts != NULL && parts->views[0].display.w_pixels > 0 ? parts->views[0].display.w_pixels : 2000;
 	uint32_t h = parts != NULL && parts->views[0].display.h_pixels > 0 ? parts->views[0].display.h_pixels : 2040;
-	if (r_create_devices(port, 2, w, h, 0.13f, 0.07f, &remote) != XRT_SUCCESS || remote == NULL) {
+	// Keep the replay hub alive until the headset releases its pose source.
+	struct b_system_context *ctx = U_TYPED_CALLOC(struct b_system_context);
+	if (ctx == NULL || !b_system_context_init(ctx)) {
+		free(ctx);
+		return false;
+	}
+	if (r_create_devices(&ctx->base, port, 2, w, h, 0.13f, 0.07f, &remote) != XRT_SUCCESS || remote == NULL) {
+		psvr2_replay_teardown(ctx);
 		PSVR2_ERROR(pb, "PSVR2_REPLAY_REMOTE_PORT: could not start the remote hub on port %u", port);
 		return false;
 	}
@@ -103,9 +112,9 @@ psvr2_replay_open(struct psvr2_builder *pb,
 	struct xrt_device *right = remote->static_roles.hand_tracking.conforming.right;
 	if (remote_head == NULL || left == NULL || right == NULL ||
 	    xsysd->static_xdev_count + 2 > ARRAY_SIZE(xsysd->static_xdevs) ||
-	    !psvr2_set_teardown_hook(head_xdev, psvr2_replay_teardown, remote)) {
+	    !psvr2_set_teardown_hook(head_xdev, psvr2_replay_teardown, ctx)) {
 		PSVR2_ERROR(pb, "PSVR2_REPLAY_REMOTE_PORT: could not attach the remote hub");
-		xrt_system_devices_destroy(&remote);
+		psvr2_replay_teardown(ctx);
 		return false;
 	}
 

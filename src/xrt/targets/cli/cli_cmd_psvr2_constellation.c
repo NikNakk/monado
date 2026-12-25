@@ -318,12 +318,8 @@ clamp_long(long value, long minimum, long maximum)
 
 static void
 destroy_system(struct xrt_instance **xi,
-               struct xrt_system **xsys,
-               struct xrt_system_devices **xsysd,
-               struct xrt_space_overseer **xso)
+               struct xrt_system **xsys)
 {
-	xrt_space_overseer_destroy(xso);
-	xrt_system_devices_destroy(xsysd);
 	xrt_system_destroy(xsys);
 	xrt_instance_destroy(xi);
 }
@@ -387,7 +383,7 @@ cli_cmd_psvr2_constellation(int argc, const char **argv)
 	xrt_result_t xret = xrt_instance_create(NULL, &xi);
 	if (xret != XRT_SUCCESS || (xret = xrt_instance_create_system(xi, &xsys, &xsysd, &xso, NULL)) != XRT_SUCCESS) {
 		fprintf(stderr, "Failed to create Monado system: %d\n", xret);
-		destroy_system(&xi, &xsys, &xsysd, &xso);
+		destroy_system(&xi, &xsys);
 		return EXIT_FAILURE;
 	}
 
@@ -410,7 +406,7 @@ cli_cmd_psvr2_constellation(int argc, const char **argv)
 	    (!detector_blobs && (!diag.enabled || diag.configured_mode != 4)) ||
 	    (controllers[0] == NULL && controllers[1] == NULL)) {
 		fprintf(stderr, "Need a PS VR2 in camera mode 4 and at least one connected Sense controller.\n");
-		destroy_system(&xi, &xsys, &xsysd, &xso);
+		destroy_system(&xi, &xsys);
 		return EXIT_FAILURE;
 	}
 
@@ -567,7 +563,7 @@ cli_cmd_psvr2_constellation(int argc, const char **argv)
 		constellation_capture_finish(capture_sinks);
 	}
 	(void)psvr2_get_camera_diagnostics(head, &diag);
-	destroy_system(&xi, &xsys, &xsysd, &xso);
+	destroy_system(&xi, &xsys);
 	bool pass = diag.frame_count > 0 || detector_blobs;
 	for (size_t i = 0; i < 2; i++) {
 		if (controllers[i] != NULL) {
@@ -602,7 +598,7 @@ fail:
 	if (capture_initialized) {
 		constellation_capture_finish(capture_sinks);
 	}
-	destroy_system(&xi, &xsys, &xsysd, &xso);
+	destroy_system(&xi, &xsys);
 	return EXIT_FAILURE;
 }
 

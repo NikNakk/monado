@@ -1,4 +1,5 @@
 // Copyright 2019-2023, Collabora, Ltd.
+// Copyright 2025-2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -10,7 +11,9 @@
 
 #pragma once
 
-#include "vk/vk_image_allocator.h"
+#include "xrt/xrt_allocation_collection.h"
+#include "xrt/xrt_vulkan_includes.h"
+
 #include "vk/vk_cmd_pool.h"
 
 #include "util/u_threading.h"
@@ -56,6 +59,9 @@ struct comp_swapchain_shared
  */
 struct comp_swapchain_image
 {
+	//! Vulkan image handle.
+	VkImage image;
+
 	//! Views used by the renderer and distortion code, for each array layer.
 	struct
 	{
@@ -95,11 +101,9 @@ struct comp_swapchain
 	struct vk_bundle *vk;
 	struct comp_swapchain_shared *cscs;
 
-	struct vk_image_collection vkic;
-#ifdef XRT_OS_OSX
+	struct xrt_swapchain_create_info info;
 	//! All tracked producer and consumer GPU obligations completed before GC.
 	bool gpu_reuse_safe_destroy;
-#endif
 	struct comp_swapchain_image images[XRT_MAX_SWAPCHAIN_IMAGES];
 
 	/*!
@@ -153,7 +157,7 @@ comp_swapchain_export_metal_texture(struct xrt_swapchain_native *xscn,
 	}
 
 	struct comp_swapchain *sc = (struct comp_swapchain *)xscn;
-	if (image_index >= sc->vkic.image_count) {
+	if (image_index >= sc->base.base.image_count) {
 		return VK_ERROR_INITIALIZATION_FAILED;
 	}
 
@@ -162,7 +166,7 @@ comp_swapchain_export_metal_texture(struct xrt_swapchain_native *xscn,
 		return VK_ERROR_EXTENSION_NOT_PRESENT;
 	}
 
-	VkImage image = sc->vkic.images[image_index].handle;
+	VkImage image = sc->images[image_index].image;
 	if (out_vk_image != NULL) {
 		*out_vk_image = image;
 	}

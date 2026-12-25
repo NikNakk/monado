@@ -17,6 +17,7 @@ configure_file(
 
 add_library(
 	aux_util STATIC
+	u_allocation_collection.h
 	u_autoexpgain.c
 	u_autoexpgain.h
 	u_bitwise.c
@@ -106,12 +107,15 @@ add_library(
 	u_misc.h
 	u_native_images.h
 	u_native_images_debug.h
+	u_native_images_xac.c
+	u_native_images_xac.h
 	u_pacing.h
 	u_pacing_app.c
 	u_pacing_compositor.c
 	u_pacing_compositor_fake.c
 	u_passthrough_calibration.c
 	u_passthrough_calibration.h
+	u_pinned.hpp
 	u_pretty_print.c
 	u_pretty_print.h
 	u_prober.c
@@ -248,9 +252,7 @@ if(XRT_FEATURE_DEBUG_GUI)
 	endif()
 
 	if(XRT_HAVE_SDL2)
-		target_link_libraries(
-			aux_util_debug_gui PRIVATE st_gui_base xrt-external-imgui-sdl2
-			)
+		target_link_libraries(aux_util_debug_gui PRIVATE st_gui_sdl2)
 
 		if(XRT_BUILD_DRIVER_QWERTY)
 			target_link_libraries(

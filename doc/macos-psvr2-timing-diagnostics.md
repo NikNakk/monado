@@ -299,6 +299,16 @@ No logged frame used conflicting maps. Both foveated modes improved
 distinct game throughput in this sample. One short run per mode cannot
 establish a winner between them or validate worn gaze quality.
 
+## Compute scanout row — 17 December 2026
+
+`b2b222522` adapts upstream `5c808a18f` to the local depth path. The
+rotational interpolation previously used each colour channel's distorted
+source row. The positional path also received the distorted green row,
+despite its parameter being called `output_uv`. Both now use the centre
+of the destination row before lens distortion. The compute shader compiled
+and the render tests passed. Graphics WSI and presentation pacing are
+unchanged. No wearer observation or judder improvement is claimed.
+
 ## Half-rate MoltenVK graphics WSI — 11 December 2026
 
 On the user's moving-head runs, the 26 November revision `f9920e9c6` used
