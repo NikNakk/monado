@@ -21,6 +21,9 @@ REPOSITORIES = {
 }
 TOKEN = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,159}\Z')
 PLATFORMS = {'macos-arm64', 'macos-x86_64', 'windows-x86_64'}
+# The oldest macOS the app supports. Nothing we ship may need a newer one, whichever runner
+# built it. KosmicKrisp loads on macOS 14 but needs Metal 4, so the app only uses it from 26.
+MINIMUM_MACOS = (14, 0)
 # Wine loads these unix libraries from its own installation, next to the libraries
 # that link them, so a release that installs into Wine keeps the references as-is.
 # DXMT's threshold-foveation ships beside winemetal.so and stays an @rpath reference:
@@ -143,6 +146,21 @@ def relocate(root, host_provided=frozenset(), platform=None):
         run('codesign', '--verify', str(binary))
 
 
+def check_minimum_macos(root):
+    problems = []
+    for path in sorted(p for p in root.rglob('*') if macho(p)):
+        lines = [line.split() for line in run('vtool', '-show-build', str(path)).splitlines()]
+        versions = [fields[1] for index, fields in enumerate(lines) if len(fields) == 2 and
+                    (fields[0] == 'minos' or fields[0] == 'version' and lines[index - 2][-1] == 'LC_VERSION_MIN_MACOSX')]
+        if not versions:
+            raise ValueError(f'No minimum macOS version in {path.relative_to(root)}')
+        newest = max(tuple(int(part) for part in version.split('.')) for version in versions)
+        if newest[:2] > MINIMUM_MACOS:
+            problems.append(f"{path.relative_to(root)} needs macOS {'.'.join(map(str, newest))}")
+    if problems:
+        raise ValueError(f"Needs a newer macOS than {'.'.join(map(str, MINIMUM_MACOS))}: " + '; '.join(problems))
+
+
 def relative_manifests(root):
     for path in root.rglob('*.json'):
         try:
@@ -212,6 +230,7 @@ def package(component, version, platform, role, prefix, output):
         raise ValueError('Empty artifact')
     if platform.startswith('macos-'):
         relocate(prefix, HOST_PROVIDED.get(component, frozenset()), platform)
+        check_minimum_macos(prefix)
     relative_manifests(prefix)
     public_distribution_check(prefix)
     validate_tree(prefix)

@@ -108,20 +108,94 @@ build_threshold_foveation() {
   cp "$work/threshold-foveation/LICENSE.MIT" "$work/threshold-foveation/COPYING.LIB" "$work/threshold-foveation/NOTICE" \
     "$target_prefix/licenses/threshold-foveation/"
 }
+# Libraries that ship inside a component are built here, not copied from Homebrew: its
+# bottles need the macOS version of whichever runner installed them. package.py checks.
+fetch_source() {
+  local url=$1 sha256=$2 destination=$3 target_prefix=${4:-$PREFIX}
+  local archive="$work/${url##*/}"
+  curl --fail --location --silent --show-error --retry 3 "$url" -o "$archive"
+  printf '%s  %s\n' "$sha256" "$archive" | shasum -a 256 -c -
+  rm -rf "$destination"
+  mkdir -p "$destination"
+  tar -xf "$archive" -C "$destination" --strip-components 1
+  printf '%s sha256:%s\n' "$url" "$sha256" >> "$target_prefix/build-inputs.txt"
+}
+# The Khronos loader, from the same SDK release as the installed headers. Installs into
+# $work/vulkan-loader-prefix-ARCH and stages the library and its licence.
+build_vulkan_loader() {
+  local target_prefix=$1 arch=$2
+  local build_dir="$work/vulkan-loader-build-$arch" install_dir="$work/vulkan-loader-prefix-$arch"
+  local version
+  version="$(brew list --versions vulkan-headers | awk '{print $2}')"
+  clone_input https://github.com/KhronosGroup/Vulkan-Loader.git "vulkan-sdk-$version" "$work/vulkan-loader" "$target_prefix"
+  cmake -S "$work/vulkan-loader" -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_OSX_ARCHITECTURES="$arch" -DVULKAN_HEADERS_INSTALL_DIR="$(brew --prefix vulkan-headers)" \
+    -DBUILD_TESTS=OFF -DCMAKE_INSTALL_PREFIX="$install_dir" -DCMAKE_INSTALL_NAME_DIR="$install_dir/lib"
+  cmake --build "$build_dir" --parallel 3
+  cmake --install "$build_dir"
+  mkdir -p "$target_prefix/licenses/vulkan-loader"
+  cp "$install_dir/lib/libvulkan.1.dylib" "$target_prefix/lib/"
+  cp "$work/vulkan-loader/LICENSE.txt" "$target_prefix/licenses/vulkan-loader/"
+}
+# The USB, controller and JPEG libraries the PS VR2 drivers link. Their install names are
+# absolute, so packaging finds and copies them.
+build_monado_libraries() {
+  local install_dir=$1
+  fetch_source https://github.com/libusb/libusb/releases/download/v1.0.30/libusb-1.0.30.tar.bz2 \
+    fea36f34f9156400209595e300840767ab1a385ede1dc7ee893015aea9c6dbaf "$work/libusb"
+  (cd "$work/libusb" && ./configure --prefix="$install_dir" --disable-static --disable-dependency-tracking \
+    && make -j3 && make install)
+  fetch_source https://github.com/libusb/hidapi/archive/refs/tags/hidapi-0.16.0.tar.gz \
+    bc599d295792fe515778f19ce86a49760b0ea5fc114e5258245d470609632bbf "$work/hidapi"
+  cmake -S "$work/hidapi" -B "$work/hidapi-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="$install_dir" -DCMAKE_INSTALL_NAME_DIR="$install_dir/lib" \
+    -DBUILD_SHARED_LIBS=ON -DHIDAPI_BUILD_HIDTEST=OFF
+  fetch_source https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.2/libjpeg-turbo-3.2.2.tar.gz \
+    6d47c2b56790451c118a7a5d6a905c7a0f0ca51ba7adeaf5321f576d95ed385a "$work/libjpeg-turbo"
+  # The libjpeg 8 interface is the one Homebrew's build has, which Monado is tested with.
+  cmake -S "$work/libjpeg-turbo" -B "$work/libjpeg-turbo-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="$install_dir" -DCMAKE_INSTALL_LIBDIR="$install_dir/lib" \
+    -DCMAKE_INSTALL_NAME_DIR="$install_dir/lib" -DENABLE_STATIC=OFF -DWITH_JPEG8=ON -DWITH_TURBOJPEG=OFF
+  for library in hidapi libjpeg-turbo; do
+    cmake --build "$work/$library-build" --parallel 3
+    cmake --install "$work/$library-build"
+  done
+  for library in libusb hidapi libjpeg-turbo; do
+    mkdir -p "$PREFIX/licenses/$library"
+    find "$work/$library" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'AUTHORS*' -o -name README.ijg \) \
+      -exec cp {} "$PREFIX/licenses/$library/" \;
+    test -n "$(ls "$PREFIX/licenses/$library")"
+  done
+}
+# The Vulkan driver the VR service uses where macOS is too old for KosmicKrisp: Khronos's own
+# build, unmodified. The app looks for this manifest beside the installed Monado.
+stage_moltenvk() {
+  fetch_source https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-macos.tar \
+    f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e "$work/moltenvk"
+  mkdir -p "$PREFIX/share/vulkan/icd.d" "$PREFIX/licenses/moltenvk"
+  lipo "$work/moltenvk/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib" -thin arm64 -output "$PREFIX/lib/libMoltenVK.dylib"
+  sed 's#"\./libMoltenVK.dylib"#"../../../lib/libMoltenVK.dylib"#' \
+    "$work/moltenvk/MoltenVK/dynamic/dylib/macOS/MoltenVK_icd.json" > "$PREFIX/share/vulkan/icd.d/MoltenVK_icd.json"
+  grep -q '"../../../lib/libMoltenVK.dylib"' "$PREFIX/share/vulkan/icd.d/MoltenVK_icd.json"
+  cp "$work/moltenvk/LICENSE" "$PREFIX/licenses/moltenvk/"
+}
 case "$COMPONENT" in
 threshold-runtime)
   brew install vulkan-headers
   bash release/build-native-hosts.sh
   ;;
 monado)
-  brew install eigen glslang jpeg-turbo libusb molten-vk vulkan-headers vulkan-loader
-  if [[ "$PLATFORM" == macos-arm64 ]]; then
-    brew install hidapi
-  fi
+  brew install eigen glslang vulkan-headers
   build_tag=$(git describe --tags --always --exclude 'threshold-*')
   build_threshold_foveation
+  native_arch=${PLATFORM#macos-}
+  build_vulkan_loader "$PREFIX" "$native_arch"
+  vulkan_library="$work/vulkan-loader-prefix-$native_arch/lib/libvulkan.1.dylib"
   cmake_prefix_path="$tf"
   if [[ "$PLATFORM" == macos-arm64 ]]; then
+    build_monado_libraries "$work/libraries"
+    stage_moltenvk
+    export PKG_CONFIG_PATH="$work/libraries/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
     # Build a minimal static OpenCV (no FFmpeg/Qt/VTK/image-codec dylibs) for live
     # room scanning, monado-sense-calibrate, and 4-DoF play-area relocalization.
     clone_input https://github.com/opencv/opencv.git 4.11.0 "$work/opencv"
@@ -132,6 +206,7 @@ monado)
       -DBUILD_opencv_apps=OFF -DBUILD_JAVA=OFF -DBUILD_opencv_python2=OFF -DBUILD_opencv_python3=OFF \
       -DWITH_FFMPEG=OFF -DWITH_GSTREAMER=OFF -DWITH_V4L=OFF -DWITH_AVFOUNDATION=OFF \
       -DWITH_JPEG=OFF -DWITH_PNG=OFF -DWITH_TIFF=OFF -DWITH_WEBP=OFF -DWITH_OPENJPEG=OFF -DWITH_JASPER=OFF -DBUILD_JASPER=OFF \
+      -DWITH_AVIF=OFF -DWITH_JPEGXL=OFF \
       -DWITH_OPENEXR=OFF -DWITH_IMGCODEC_HDR=OFF -DWITH_IMGCODEC_SUNRASTER=OFF \
       -DWITH_IMGCODEC_PXM=OFF -DWITH_IMGCODEC_PFM=OFF -DWITH_VTK=OFF -DWITH_EIGEN=OFF \
       -DWITH_PROTOBUF=OFF -DWITH_ADE=OFF -DWITH_QUIRC=OFF -DWITH_OPENCL=OFF \
@@ -143,10 +218,11 @@ monado)
     cmake --install "$work/opencv-build"
     mkdir -p "$PREFIX/licenses/opencv"
     cp "$work/opencv/LICENSE" "$PREFIX/licenses/opencv/"
-    cmake_prefix_path="$tf;$work/opencv-prefix"
+    cmake_prefix_path="$tf;$work/libraries;$work/opencv-prefix"
   fi
   opts=(-DCMAKE_PREFIX_PATH="$cmake_prefix_path" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_RPATH='@loader_path/../lib'
     -DBUILD_TESTING=OFF -DGIT_DESC="$build_tag" -DXRT_FEATURE_SERVICE=ON
+    -DVulkan_LIBRARY="$vulkan_library" -DVulkan_INCLUDE_DIR="$(brew --prefix vulkan-headers)/include"
     -DXRT_HAVE_OPENGLES=OFF -DXRT_HAVE_SDL2=OFF -DXRT_MODULE_MONADO_GUI=OFF
     -DXRT_HAVE_BIGCERES=OFF
     -DXRT_FEATURE_WINDOW_PEEK=OFF -DXRT_FEATURE_DEBUG_GUI=OFF -DXRT_FEATURE_CLIENT_DEBUG_GUI=OFF
@@ -203,21 +279,11 @@ monado)
     -DBUILD_WITH_SYSTEM_JSONCPP=OFF -DVulkan_INCLUDE_DIR="$(brew --prefix vulkan-headers)/include"
   cmake --build "$work/openxr-build" --target openxr_loader --parallel 3
   cp "$work/openxr-build/src/loader/libopenxr_loader.dylib" "$PREFIX/lib/"
-  cp "$(brew --prefix vulkan-loader)/lib/libvulkan.1.dylib" "$PREFIX/lib/"
 
   if [[ "${EXTRA_PLATFORM:-}" == macos-x86_64 ]]; then
     # Cross-build the x86_64 Wine IPC client on the arm64 runner to avoid a separate Intel job.
     build_threshold_foveation "$PREFIX_EXTRA" x86_64
-    loader_version="$(brew list --versions vulkan-headers | awk '{print $2}')"
-    clone_input https://github.com/KhronosGroup/Vulkan-Loader.git "vulkan-sdk-$loader_version" "$work/vulkan-loader" "$PREFIX_EXTRA"
-    cmake -S "$work/vulkan-loader" -B "$work/vulkan-loader-build-x86_64" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_OSX_ARCHITECTURES=x86_64 -DVULKAN_HEADERS_INSTALL_DIR="$(brew --prefix vulkan-headers)" \
-      -DBUILD_TESTS=OFF -DCMAKE_INSTALL_PREFIX="$work/vulkan-loader-prefix-x86_64"
-    cmake --build "$work/vulkan-loader-build-x86_64" --parallel 3
-    cmake --install "$work/vulkan-loader-build-x86_64"
-    cp "$work/vulkan-loader-prefix-x86_64/lib/libvulkan.1.dylib" "$PREFIX_EXTRA/lib/"
-    mkdir -p "$PREFIX_EXTRA/licenses/vulkan-loader"
-    cp "$work/vulkan-loader/LICENSE.txt" "$PREFIX_EXTRA/licenses/vulkan-loader/"
+    build_vulkan_loader "$PREFIX_EXTRA" x86_64
 
     opts_x64=(-DCMAKE_PREFIX_PATH="$tf" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=x86_64
       -DCMAKE_INSTALL_PREFIX="$PREFIX_EXTRA" -DCMAKE_INSTALL_RPATH='@loader_path/../lib'
@@ -330,22 +396,28 @@ kosmickrisp)
     grep -q -a wglExportMetalTextureMWXR "$PREFIX/opengl/libgallium_wgl.dll" \
       || { echo "libgallium_wgl.dll lacks wglExportMetalTextureMWXR" >&2; exit 1; }
   else
-  brew install meson bison flex molten-vk vulkan-headers vulkan-loader llvm spirv-llvm-translator spirv-tools
+  brew install meson bison flex vulkan-headers llvm spirv-llvm-translator spirv-tools
   python3 -m venv "$work/venv"
   "$work/venv/bin/pip" install mako pyyaml packaging
   export PKG_CONFIG_PATH="$(brew --prefix spirv-llvm-translator)/lib/pkgconfig:$(brew --prefix spirv-tools)/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
   export PATH="$(brew --prefix llvm)/bin:$work/venv/bin:$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH"
   kk_options=(--buildtype release -Dplatforms=macos -Dvulkan-drivers=kosmickrisp -Dgallium-drivers=
     -Dopengl=false -Dzstd=disabled)
+  # The compilers Mesa runs while building need Homebrew's LLVM and SPIRV-Tools. Building
+  # them apart keeps both out of the driver, where Mesa would only use SPIRV-Tools to
+  # print shaders while debugging.
+  build_mesa_host_tools() {
+    meson setup "$work/host-tools" "${kk_options[@]}" -Dmesa-clc=enabled -Dprecomp-compiler=enabled
+    meson compile -C "$work/host-tools" mesa_clc vtn_bindgen2 kk_clc
+    export PATH="$work/host-tools/src/compiler/clc:$work/host-tools/src/compiler/spirv:$work/host-tools/src/kosmickrisp/clc:$PATH"
+  }
+  kk_driver_options=("${kk_options[@]}" --prefer-static -Dllvm=disabled -Dspirv-tools=disabled
+    -Dmesa-clc=system -Dprecomp-compiler=system)
   build_kosmickrisp_x86_64() {
-    local target_prefix=$1 host_tools=$2
+    local target_prefix=$1
     local build_dir="$work/build-x86_64"
-    # Mesa's build-time compilers run natively; only the driver is built for x86_64, with
-    # Apple's clang so that it links the SDK's zlib rather than building its own.
-    test -x "$host_tools/src/compiler/clc/mesa_clc"
-    test -x "$host_tools/src/compiler/spirv/vtn_bindgen2"
-    test -x "$host_tools/src/kosmickrisp/clc/kk_clc"
-    export PATH="$host_tools/src/compiler/clc:$host_tools/src/compiler/spirv:$host_tools/src/kosmickrisp/clc:$PATH"
+    # Only the driver is built for x86_64, with Apple's clang so that it links the SDK's
+    # zlib rather than building its own.
     build_threshold_foveation "$target_prefix" x86_64
     cat > "$work/cross-x86_64.ini" <<'CROSS'
 [binaries]
@@ -369,33 +441,22 @@ cpu_family = 'x86_64'
 cpu = 'x86_64'
 endian = 'little'
 CROSS
-    meson setup "$build_dir" --cross-file "$work/cross-x86_64.ini" --prefix "$target_prefix" "${kk_options[@]}" \
-      --prefer-static -Dllvm=disabled -Dmesa-clc=system -Dprecomp-compiler=system -Dthreshold-foveation-root="$tf"
+    meson setup "$build_dir" --cross-file "$work/cross-x86_64.ini" --prefix "$target_prefix" "${kk_driver_options[@]}" \
+      -Dthreshold-foveation-root="$tf"
     meson compile -C "$build_dir"
     meson install -C "$build_dir"
     test -n "$(find "$target_prefix" -name '*kosmickrisp*.json' -print -quit)"
     # meson install drops the build rpath; packaging finds the library in the prefix.
     cp "$tf/lib/libthreshold_foveation.1.dylib" "$target_prefix/lib/"
-    # Homebrew's loader is arm64 only: build the same SDK release for Wine under Rosetta.
-    mkdir -p "$target_prefix/licenses/vulkan-loader"
-    loader_version="$(brew list --versions vulkan-headers | awk '{print $2}')"
-    clone_input https://github.com/KhronosGroup/Vulkan-Loader.git "vulkan-sdk-$loader_version" "$work/vulkan-loader" "$target_prefix"
-    cmake -S "$work/vulkan-loader" -B "$work/vulkan-loader-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_OSX_ARCHITECTURES=x86_64 -DVULKAN_HEADERS_INSTALL_DIR="$(brew --prefix vulkan-headers)" \
-      -DBUILD_TESTS=OFF -DCMAKE_INSTALL_PREFIX="$work/vulkan-loader-prefix"
-    cmake --build "$work/vulkan-loader-build" --parallel 3
-    cmake --install "$work/vulkan-loader-build"
-    cp "$work/vulkan-loader-prefix/lib/libvulkan.1.dylib" "$target_prefix/lib/"
-    cp "$work/vulkan-loader/LICENSE.txt" "$target_prefix/licenses/vulkan-loader/"
+    build_vulkan_loader "$target_prefix" x86_64
   }
+  build_mesa_host_tools
   if [[ "$PLATFORM" == macos-x86_64 ]]; then
-    meson setup "$work/host-tools" "${kk_options[@]}" -Dmesa-clc=enabled -Dprecomp-compiler=enabled
-    meson compile -C "$work/host-tools" mesa_clc vtn_bindgen2 kk_clc
-    build_kosmickrisp_x86_64 "$PREFIX" "$work/host-tools"
+    build_kosmickrisp_x86_64 "$PREFIX"
   else
     build_threshold_foveation "$PREFIX"
     # Upstream Mesa forbids LTO (meson.build), so apply -mcpu=apple-m1 only.
-    meson setup "$work/build" --prefix "$PREFIX" "${kk_options[@]}" --prefer-static \
+    meson setup "$work/build" --prefix "$PREFIX" "${kk_driver_options[@]}" \
       -Dthreshold-foveation-root="$tf" \
       -Dc_args=-mcpu=apple-m1 -Dcpp_args=-mcpu=apple-m1 \
       -Dobjc_args=-mcpu=apple-m1 -Dobjcpp_args=-mcpu=apple-m1
@@ -405,16 +466,14 @@ CROSS
     cp "$tf/lib/libthreshold_foveation.1.dylib" "$PREFIX/lib/"
     # The Khronos loader lets Wine load the driver without MoltenVK: NotProton's Vulkan
     # route for unmodified Wine puts it in a FEX runner's aarch64-unix.
-    mkdir -p "$PREFIX/licenses/vulkan-loader"
-    cp "$(brew --prefix vulkan-loader)/lib/libvulkan.1.dylib" "$PREFIX/lib/"
-    cp "$(brew --prefix vulkan-loader)/LICENSE.txt" "$PREFIX/licenses/vulkan-loader/"
-    printf 'vulkan-loader %s\n' "$(brew list --versions vulkan-loader)" >> "$PREFIX/build-inputs.txt"
+    build_vulkan_loader "$PREFIX" arm64
     # The release branch carries Zink's Metal interop and surfaceless fixes, so Zink
     # builds from the same source as the driver.
+    # Without zstd its shader cache uses the system's zlib.
     # Zink builds GL, whose GLSL preprocessor needs a newer bison than macOS ships.
     meson setup "$work/zink-build" "$root" --buildtype release \
       -Dplatforms=macos -Dgallium-drivers=zink -Dvulkan-drivers= -Degl=enabled \
-      -Dgles1=disabled -Dgles2=enabled -Dopengl=true -Dglx=disabled -Dgbm=disabled -Dllvm=disabled \
+      -Dgles1=disabled -Dgles2=enabled -Dopengl=true -Dglx=disabled -Dgbm=disabled -Dllvm=disabled -Dzstd=disabled -Dspirv-tools=disabled \
       -Dc_link_args="-Wl,-rpath,$(brew --prefix)/lib" -Dcpp_link_args="-Wl,-rpath,$(brew --prefix)/lib"
     meson compile -C "$work/zink-build"
     mkdir -p "$PREFIX/zink/src/egl" "$PREFIX/zink/src/mesa/glapi/es2api" "$PREFIX/zink/src/gallium/targets/dri"
@@ -422,7 +481,7 @@ CROSS
     cp "$work/zink-build/src/mesa/glapi/es2api/libGLESv2.dylib" "$PREFIX/zink/src/mesa/glapi/es2api/"
     cp "$work/zink-build/src/gallium/targets/dri/"libgallium*.dylib "$PREFIX/zink/src/gallium/targets/dri/"
     if [[ "${EXTRA_PLATFORM:-}" == macos-x86_64 ]]; then
-      build_kosmickrisp_x86_64 "$PREFIX_EXTRA" "$work/build"
+      build_kosmickrisp_x86_64 "$PREFIX_EXTRA"
     fi
   fi
   fi
