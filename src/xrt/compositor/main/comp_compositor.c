@@ -1049,8 +1049,9 @@ static const char *optional_device_extensions[] = {
 #ifdef VK_KHR_synchronization2
     VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
 #endif
-#ifdef VK_KHR_portability_subset
-    VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME,
+#ifdef XRT_OS_OSX
+    // Must be enabled whenever the driver advertises it. The name macro is only in the beta headers.
+    "VK_KHR_portability_subset",
 #endif
 #ifdef VK_KHR_shared_presentable_image
     VK_KHR_SHARED_PRESENTABLE_IMAGE_EXTENSION_NAME,

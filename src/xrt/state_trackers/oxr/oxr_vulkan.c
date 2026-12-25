@@ -162,6 +162,11 @@ static const char *required_vk_device_extensions[] = {
 };
 
 static const char *optional_device_extensions[] = {
+#if defined(XRT_OS_OSX)
+    // Must be enabled whenever the driver advertises it. The name macro is only in the beta headers.
+    "VK_KHR_portability_subset",
+#endif
+
 #if defined(XRT_GRAPHICS_SYNC_HANDLE_IS_FD)
     VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME, VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME,
 
@@ -286,9 +291,19 @@ oxr_vk_create_vulkan_instance(struct oxr_logger *log,
 		                                       createInfo->vulkanCreateInfo->ppEnabledExtensionNames[i]);
 	}
 
+	VkInstanceCreateInfo modified_info = *createInfo->vulkanCreateInfo;
+
+#if defined(XRT_OS_OSX) && defined(VK_KHR_portability_enumeration)
+	// MoltenVK is a portability driver, hidden by the loader unless explicitly enumerated.
+	if (vk_check_extension(props, prop_count, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)) {
+		u_extension_list_builder_append_unique(instance_ext_builder,
+		                                       VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+		modified_info.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+	}
+#endif
+
 	struct u_extension_list *instance_ext_list = u_extension_list_builder_build(&instance_ext_builder);
 
-	VkInstanceCreateInfo modified_info = *createInfo->vulkanCreateInfo;
 	modified_info.ppEnabledExtensionNames = u_extension_list_get_data(instance_ext_list);
 	modified_info.enabledExtensionCount = u_extension_list_get_size(instance_ext_list);
 
