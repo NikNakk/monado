@@ -7,6 +7,10 @@
  * @ingroup xrt_iface
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE // For dladdr.
+#endif
+
 #include "target_psvr2_sense_tracking.h"
 
 #include "xrt/xrt_config_drivers.h"
@@ -27,7 +31,10 @@
 #include "pssense/pssense_interface.h"
 #endif
 
+#include <dlfcn.h>
+#include <limits.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -187,6 +194,58 @@ psvr2_constellation_load_calibration(const char *path,
 	return true;
 }
 
+/*!
+ * The starting calibration installed with Monado, found next to the program or library this code is in
+ * (`bin/` or `lib/`), so that it follows a relocated install.
+ */
+static bool
+get_installed_calibration(char *out_path, size_t out_path_size)
+{
+	Dl_info info = {0};
+	char image[PATH_MAX] = {0};
+	if (dladdr((const void *)&psvr2_sense_tracking_find_calibration, &info) == 0 || info.dli_fname == NULL ||
+	    realpath(info.dli_fname, image) == NULL) {
+		return false;
+	}
+	for (int i = 0; i < 2; i++) { // Drop the file name, then bin/ or lib/.
+		char *slash = strrchr(image, '/');
+		if (slash == NULL) {
+			return false;
+		}
+		*slash = '\0';
+	}
+	int written =
+	    snprintf(out_path, out_path_size, "%s/share/monado/psvr2/sense_nominal_calibration.json", image);
+	return written > 0 && (size_t)written < out_path_size;
+}
+
+static bool
+can_read(const char *path)
+{
+	FILE *file = fopen(path, "rb");
+	if (file == NULL) {
+		return false;
+	}
+	fclose(file);
+	return true;
+}
+
+bool
+psvr2_sense_tracking_find_calibration(char *out_path, size_t out_path_size)
+{
+	// This headset's own calibration, or a starting one the user chose.
+	static const char *const candidates[] = {
+	    "psvr2/calibration.json",
+	    "psvr2/sense_nominal_calibration.json",
+	};
+	for (size_t i = 0; i < ARRAY_SIZE(candidates); i++) {
+		if (u_file_get_path_in_config_dir(candidates[i], out_path, out_path_size) > 0 && can_read(out_path)) {
+			return true;
+		}
+	}
+	return get_installed_calibration(out_path, out_path_size) && can_read(out_path);
+}
+
 
 /*
  *
@@ -297,25 +356,11 @@ bool
 psvr2_sense_tracking_start(struct xrt_device *head, struct xrt_device *left, struct xrt_device *right)
 {
 	const char *calibration = debug_get_option_psvr2_sense_6dof_calibration();
-	char default_calibration[1024] = {0};
-	if (calibration == NULL || calibration[0] == '\0') {
-		static const char *const candidates[] = {
-		    "psvr2/calibration.json",
-		    "psvr2/sense_nominal_calibration.json",
-		};
-		for (size_t i = 0; i < ARRAY_SIZE(candidates); i++) {
-			if (u_file_get_path_in_config_dir(candidates[i], default_calibration,
-			                                  sizeof(default_calibration)) > 0) {
-				FILE *probe = fopen(default_calibration, "rb");
-				if (probe != NULL) {
-					fclose(probe);
-					calibration = default_calibration;
-					U_LOG_I("PS Sense optical tracking using default calibration '%s'.",
-					        calibration);
-					break;
-				}
-			}
-		}
+	char default_calibration[PATH_MAX] = {0};
+	if ((calibration == NULL || calibration[0] == '\0') &&
+	    psvr2_sense_tracking_find_calibration(default_calibration, sizeof(default_calibration))) {
+		calibration = default_calibration;
+		U_LOG_I("PS Sense optical tracking using default calibration '%s'.", calibration);
 	}
 	if (calibration == NULL || calibration[0] == '\0') {
 		U_LOG_W(

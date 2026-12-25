@@ -49,6 +49,15 @@ psvr2_constellation_load_calibration(const char *path,
                                      bool *out_have_head_from_camera0);
 
 /*!
+ * Find the calibration to use when PSVR2_SENSE_6DOF_CALIBRATION is unset: `psvr2/calibration.json` or
+ * `psvr2/sense_nominal_calibration.json` in Monado's config directory, else the starting calibration installed in
+ * `share/monado/psvr2`. The starting one was measured on a single headset, so others track less precisely until
+ * they are calibrated with `monado-sense-calibrate`.
+ */
+bool
+psvr2_sense_tracking_find_calibration(char *out_path, size_t out_path_size);
+
+/*!
  * Whether the experimental runtime pipeline is requested (PSVR2_SENSE_6DOF=1). When it is, this also sets defaults
  * for the headset and controller options it needs (mode-4 camera streams, the joint tracker, the IMU + optical
  * filter, the LED phase bootstrap, the LED model correction). Variables already set are left alone. Call it before
@@ -59,7 +68,8 @@ psvr2_sense_tracking_requested(void);
 
 /*!
  * Start optical tracking of the Sense controllers with the headset's cameras, in the headset's tracking space. Needs
- * the headset in camera mode 4 and PSVR2_SENSE_6DOF_CALIBRATION naming a calibration file. Either controller may be
+ * a calibration (see psvr2_sense_tracking_find_calibration) and, without PSVR2_LED_DETECTOR_BLOBS, the headset in
+ * camera mode 4. Either controller may be
  * NULL. The pipeline stops itself first thing in the headset's destroy (psvr2_set_teardown_hook), while all the
  * devices still exist.
  *
