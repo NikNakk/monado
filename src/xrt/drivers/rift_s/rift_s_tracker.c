@@ -621,7 +621,7 @@ rift_s_tracker_get_tracked_pose_imu(struct xrt_device *xdev,
 	struct rift_s_tracker *tracker = (struct rift_s_tracker *)(xdev);
 	if (name != XRT_INPUT_GENERIC_TRACKER_POSE) {
 		U_LOG_XDEV_UNSUPPORTED_INPUT(&tracker->base, rift_s_log_level, name);
-		return XRT_ERROR_INPUT_UNSUPPORTED;
+		return XRT_ERROR_POSE_NOT_SUPPORTED;
 	}
 
 	rift_s_tracker_get_tracked_pose(tracker, RIFT_S_TRACKER_POSE_IMU, at_timestamp_ns, out_relation);

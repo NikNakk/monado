@@ -112,10 +112,10 @@ struct oxr_session_action_context
 	 */
 	struct oxr_binding_registry *binding_registry;
 
-	//! Cache of the last known system roles generation_id
-	uint64_t dynamic_roles_generation_id;
+	//! Whether action bindings have been resolved for the current @ref io_cache layout.
+	bool bindings_valid;
 
-	//! Protects access to dynamic_roles_generation_id during sync actions
+	//! Protects io_cache synchronization and binding updates during sync actions.
 	struct os_mutex sync_actions_mutex;
 
 	struct oxr_priority_group_cache priority_group_cache;

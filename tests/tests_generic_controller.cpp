@@ -42,6 +42,7 @@ struct GenericFixture
 		system.static_xdev_count = 1;
 		system.static_xdevs[0] = dev;
 		dev->tracking_origin = &origin;
+		dev->id = {1};
 		system.static_roles.head = dev;
 		system.static_roles.eyes = dev;
 		system.get_roles = [](struct xrt_system_devices *, struct xrt_system_roles *roles) {

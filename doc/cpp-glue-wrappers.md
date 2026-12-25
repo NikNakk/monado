@@ -29,7 +29,7 @@ This page covers how they work, how to use them, and their limitations.
 | `@ref ImuSinkBase` | `glue/g_imu_sink.hpp` | `@ref xrt_imu_sink` | `fromImuSink()` |
 
 All wrappers live in namespace `xrt::util`. The callback wrappers use
-`g_catch_guard.hpp` to log uncaught C++ exceptions and return
+`util/u_catch_guard.hpp` to log uncaught C++ exceptions and return
 `XRT_ERROR_UNCAUGHT_EXCEPTION`, or nothing for callbacks that return `void`.
 
 ## Basic usage pattern
@@ -190,7 +190,7 @@ manages its lifetime.
 ## Exception safety
 
 The static callback wrappers wrap their bodies in `try` / `catch` using
-`G_CATCH_GUARDS` and `G_CATCH_GUARDS_VOID` from `g_catch_guard.hpp`. An uncaught
+`U_CATCH_GUARDS` and `U_CATCH_GUARDS_VOID` from `util/u_catch_guard.hpp`. An uncaught
 C++ exception is logged and turned into `XRT_ERROR_UNCAUGHT_EXCEPTION`. For
 callbacks that return `void`, it is logged and swallowed. That covers destroy
 callbacks, `breakApart()`, and the sink push methods `pushBlobs()` and

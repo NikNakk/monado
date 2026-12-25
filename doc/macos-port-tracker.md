@@ -7,6 +7,12 @@ SPDX-License-Identifier: BSL-1.0
 
 # macOS Port Tracker
 
+**25 December 2026 — [upstream sync](macos-port.md#upstream-sync).**
+`integration/upstream-20261225` includes upstream `70160224c` and the
+17 December candidate. PS Sense tracking is unchanged. Keep the new service
+and its clients together. Headset evaluation is pending and the installed
+stack is unchanged.
+
 **20 December 2026** — Experimental stereo ASW remains opt-in.
 [Depth ASW coverage and yaw checks](macos-psvr2-timing-diagnostics.md#depth-asw-gaps-and-yaw--20-december-2026)
 cover reported moving-object gaps and late frames. The patch awaits headset validation.

@@ -6,6 +6,12 @@ SPDX-License-Identifier: BSL-1.0
 
 # macOS / PS VR2 Port Status
 
+**25 December 2026 — upstream sync.** `integration/upstream-20261225` merges
+upstream `70160224c`, including the 17 December candidate below. Its service
+and clients must be built together. See the [upstream sync record](#upstream-sync)
+for decisions, deferred tracker commits and test results. Headset evaluation
+is pending and no deployed runtime was changed.
+
 **20 December 2026** — Experimental stereo ASW remains opt-in.
 [Depth ASW coverage and yaw checks](macos-psvr2-timing-diagnostics.md#depth-asw-gaps-and-yaw--20-december-2026)
 cover reported moving-object gaps and late frames. The patch awaits headset validation.
@@ -991,6 +997,44 @@ The tracker in [macos-port-tracker.md](macos-port-tracker.md) is the shorter
 branch-oriented companion to this document.
 
 ## Upstream sync
+
+The 25 December 2026 sync, on `integration/upstream-20261225`, merges GitLab
+`main` through `70160224c` onto `macos-upstream-clean` at `5e3201335`. It
+builds on the 17 December candidate, so it covers
+all 173 commits since `ce2b721eb`: allocation collections and system contexts
+from that candidate, then the 61 commits after `f00d9558b`. Those add I/O cache
+profile overrides and generation checks in `xrSyncActions`, non-zero device ID
+checks, IMU sources, exception guards in the shared utilities, IPC space
+reference fixes, view-space projection timewarp and Tracy 0.15.0.
+
+Decisions in this merge:
+
+- Upstream now warps view-space projection layers against the eye pose instead
+  of the head's world pose. The fork's depth reprojection, ASW and quad-view
+  inset paths follow the same rule. A graphics test covers it with ASW off and
+  forced.
+- Compatibility binding tables stay in the I/O cache snapshot next to
+  upstream's new profile overrides. Per-application LOCAL recentering and the
+  managed-stage floor are kept.
+- The PS Sense tracker, EKF, LED model and opt-in policy are unchanged, as in
+  the [November ledger](macos-upstream-merge-review-2026-11.md#tracking-and-compatibility-decisions).
+  The upstream commits below are now ancestors but their tracker changes are
+  not in the tree.
+
+| Commits | Deferred change |
+| --- | --- |
+| `55a136fce`, `139b3dc21`, `5582dd7b0`, `d724cfe77`, `a4a0141ff`, `7a53ace26`, `9ea013343`, `cdfc87345`, `01b46365f`, `07c0fe1c9`, `89b021cdd`, `af1691c73`, `5a94cf174` | Solver precision, manifolds, keyframe seeding and grouping, rig calibration readiness and other fusion changes through `f00d9558b`. |
+| `f45527896`, `cb3ec097e` | Rift CV1 controller constellation tracking and the IMU extrinsics prior, which need the deferred tracker API. |
+| `7447516b1`, `ac407bb02`, `ef300b7dc`, `c82005bb9`, `5fbb774fc`, `a0a390eee` | Gravity match filtering, divergence reset, accelerometer bias limits, saved live IMU calibration, last-seen pose and calibration thread fixes. |
+| `a5bd91f98`, `324b492f1`, `0fc08373f` | Touch LED lensing, dataset LED model format and the rerun 0.45 update. |
+| `88dd39fc2` | Quaternion short path in the pose-prior check. The fork's `check_pose_prior` has the same omission, so this one is worth evaluating against the Sense recordings on its own. |
+
+Results: the full-feature arm64 build passes all 110 tests, and the
+default-options build, which keeps assertions on, also passes 110. Ubuntu 24.04
+ARM64 passes all 72 with no compiler warnings. The x86-64 OpenXR client and the
+opt-in hosted compositor build, and the latter's local session test passes. The
+IPC protocol changed, so deploy the service and clients together. Live
+service/client use, Windows and Android CI, and a headset run remain pending.
 
 The 26 November 2026 sync merges 50 commits from GitLab `main` through
 `ce2b721eb` into `macos-upstream-clean`. It adopts tracking-origin IDs and

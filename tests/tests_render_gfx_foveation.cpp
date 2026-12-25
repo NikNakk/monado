@@ -304,6 +304,37 @@ struct GfxFixture
 		REQUIRE(render_gfx_target_resources_init(&rtr, &r, &rgrp, dst.view, {kDstSize, kDstSize}));
 	}
 
+	void
+	submit_and_wait()
+	{
+		VkSubmitInfo submit{};
+		submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+		submit.commandBufferCount = 1;
+		submit.pCommandBuffers = &r.cmd;
+		REQUIRE(vk().vkQueueSubmit(vk().main_queue->queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS);
+		REQUIRE(vk().vkQueueWaitIdle(vk().main_queue->queue) == VK_SUCCESS);
+	}
+
+	// Reads back R, G and B of the target.
+	std::vector<float>
+	read_rgb()
+	{
+		VkCommandBuffer cmd = begin_cmd();
+		VkBufferImageCopy copy{};
+		copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+		copy.imageExtent = {kDstSize, kDstSize, 1};
+		vk().vkCmdCopyImageToBuffer(cmd, dst.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 1,
+		                            &copy);
+		finish_cmd(cmd);
+
+		const uint16_t *pixels = static_cast<const uint16_t *>(readback.mapped);
+		std::vector<float> rgb(size_t(kDstSize) * kDstSize * 3);
+		for (size_t i = 0; i < size_t(kDstSize) * kDstSize; ++i)
+			for (int c = 0; c < 3; ++c)
+				rgb[i * 3 + c] = pixels[i * 4 + c] / 65535.f;
+		return rgb;
+	}
+
 	// Mesh distortion of the source (or another image) with the quad-view
 	// inset (if inset_fov is set) blended in; reads back R, G and B.
 	std::vector<float>
@@ -857,5 +888,80 @@ TEST_CASE("Graphics stereo ASW uses the layer clock and retires pass timestamps"
 	draw(40000000, 50000000, 0.5f);
 	draw(40000000, 80000000, 1.25f);
 	draw(40000000, 200000000, 0);
+}
+
+TEST_CASE("View-space projection layers ignore head motion with and without ASW", "[gpu][asw_graphics]")
+{
+	const char *motion = GENERATE("off", "force");
+	CAPTURE(motion);
+	struct Reset
+	{
+		~Reset()
+		{
+			unsetenv("XRT_COMPOSITOR_ASW_MOTION");
+		}
+	} reset;
+	setenv("XRT_COMPOSITOR_ASW_MOTION", motion, 1);
+
+	// Two fresh frames and a repeat, each run with its own ASW history.
+	auto render_repeat = [](bool view_space, float head_yaw) {
+		GfxFixture f;
+		f.init();
+		struct comp_swapchain sc
+		{
+		};
+		sc.images[0].views.no_alpha = &f.src.view;
+		sc.images[0].array_size = 1;
+		comp_render_dispatch_data d{};
+		comp_render_initial_init(&d, true, true);
+		comp_render_gfx_add_target(&d, &f.rtr);
+		comp_layer layer{};
+		layer.data.type = XRT_LAYER_PROJECTION;
+		layer.data.view_count = 2;
+		if (view_space) {
+			layer.data.flags = XRT_LAYER_COMPOSITION_VIEW_SPACE_BIT;
+		}
+		const xrt_pose eye = XRT_POSE_IDENTITY;
+		xrt_pose head = XRT_POSE_IDENTITY;
+		head.orientation = {0.f, std::sin(head_yaw / 2.f), 0.f, std::cos(head_yaw / 2.f)};
+		for (uint32_t i = 0; i < 2; ++i) {
+			layer.sc_array[i] = &sc.base.base;
+			auto &v = layer.data.proj.v[i];
+			v.pose = eye;
+			v.fov = f.hmd.distortion.fov[i];
+			v.sub.norm_rect = {0, 0, 1, 1};
+			const render_viewport_data vp = {i * kDstSize / 2, 0, kDstSize / 2, kDstSize};
+			const xrt_matrix_2x2 rot = {{{1, 0, 0, 1}}};
+			xrt_normalized_rect pre_transform{};
+			render_calc_uv_to_tangent_lengths_rect(&v.fov, &pre_transform);
+			comp_render_gfx_add_squash_view(&d, &head, &head, &eye, &v.fov, VK_NULL_HANDLE, nullptr, &vp);
+			comp_render_gfx_add_target_view(&d, VK_NULL_HANDLE, &pre_transform, &rot, &vp, &vp);
+		}
+		const int64_t times[3][2] = {{20000000, 20000000}, {40000000, 40000000}, {40000000, 50000000}};
+		for (const auto &time : times) {
+			layer.data.timestamp = time[0];
+			d.target_display_ns = time[1];
+			render_gfx render{};
+			REQUIRE(render_gfx_init(&render, &f.r));
+			REQUIRE(render_gfx_begin(&render));
+			comp_render_gfx_dispatch(&render, &layer, 1, &d);
+			REQUIRE(render_gfx_end(&render));
+			f.submit_and_wait();
+			render_gfx_fini(&render);
+		}
+		return f.read_rgb();
+	};
+	auto max_difference = [](const std::vector<float> &a, const std::vector<float> &b) {
+		float result = 0.f;
+		for (size_t i = 0; i < a.size(); ++i) {
+			result = std::fmax(result, std::fabs(a[i] - b[i]));
+		}
+		return result;
+	};
+
+	const std::vector<float> still = render_repeat(false, 0.f);
+	CHECK(max_difference(still, render_repeat(true, 0.2f)) < 1.f / kSrcSize);
+	// The same head motion must move a world-space layer.
+	CHECK(max_difference(still, render_repeat(false, 0.2f)) > 0.05f);
 }
 #endif

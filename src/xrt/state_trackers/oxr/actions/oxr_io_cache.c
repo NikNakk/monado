@@ -86,6 +86,7 @@ error:
 	free(cache->outputs);
 	cache->inputs = NULL;
 	cache->outputs = NULL;
+	U_ZERO(&cache->info);
 	return ret;
 }
 
@@ -140,6 +141,25 @@ oxr_io_cache_sync(struct oxr_logger *log, struct oxr_io_cache *cache, bool *out_
 	if (xret != XRT_SUCCESS) {
 		return oxr_error(log, XR_ERROR_RUNTIME_FAILURE, "xrt_io_cache_read failed");
 	}
+
+	return XR_SUCCESS;
+}
+
+XrResult
+oxr_io_cache_is_stale(struct oxr_logger *log, const struct oxr_io_cache *cache, bool *out_stale)
+{
+	*out_stale = false;
+	if (cache->xic == NULL) {
+		return XR_SUCCESS;
+	}
+
+	uint64_t generation_id = 0;
+	xrt_result_t xret = xrt_io_cache_get_generation_id(cache->xic, &generation_id);
+	if (xret != XRT_SUCCESS) {
+		return oxr_error(log, XR_ERROR_RUNTIME_FAILURE, "xrt_io_cache_get_generation_id failed");
+	}
+
+	*out_stale = (generation_id != cache->info.generation_id);
 
 	return XR_SUCCESS;
 }

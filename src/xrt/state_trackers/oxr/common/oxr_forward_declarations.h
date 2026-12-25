@@ -41,7 +41,6 @@ struct oxr_path;
 struct oxr_path_store;
 struct oxr_system;
 struct oxr_session;
-struct oxr_roles;
 struct oxr_event;
 struct oxr_swapchain;
 struct oxr_space;

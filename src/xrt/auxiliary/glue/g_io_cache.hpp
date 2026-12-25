@@ -9,9 +9,9 @@
 #pragma once
 
 #include "xrt/xrt_io_cache.h"
+#include "util/u_catch_guard.hpp"
 #include "util/u_pinned.hpp"
 
-#include "g_catch_guard.hpp"
 #include "g_traits.hpp"
 
 #include <type_traits>
@@ -103,14 +103,14 @@ private: // Functions
 	try {
 		return GET(xic).getGenerationId(out_generation_id);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	getInfoWrap(struct xrt_io_cache *xic, struct xrt_io_cache_info *out_info) noexcept
 	try {
 		return GET(xic).getInfo(out_info);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	readWrap(struct xrt_io_cache *xic,
@@ -123,7 +123,7 @@ private: // Functions
 	try {
 		return GET(xic).read(generation_id, input_count, inputs, output_count, outputs, out_stale);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	createSpaceWrap(struct xrt_io_cache *xic,
@@ -133,7 +133,7 @@ private: // Functions
 	try {
 		return GET(xic).createSpace(id, name, out_space);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	setOutputWrap(struct xrt_io_cache *xic,
@@ -143,7 +143,7 @@ private: // Functions
 	try {
 		return GET(xic).setOutput(id, name, value);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	getOutputLimitsWrap(struct xrt_io_cache *xic,
@@ -152,14 +152,14 @@ private: // Functions
 	try {
 		return GET(xic).getOutputLimits(id, out_limits);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static void
 	destroyIoCacheWrap(struct xrt_io_cache *xic) noexcept
 	try {
 		T::destroyIoCache(xic);
 	}
-	G_CATCH_GUARDS_VOID
+	U_CATCH_GUARDS_VOID
 
 #undef GET
 };

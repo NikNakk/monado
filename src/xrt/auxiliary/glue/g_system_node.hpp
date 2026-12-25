@@ -11,9 +11,9 @@
 
 #include "xrt/xrt_system_context.h"
 
+#include "util/u_catch_guard.hpp"
 #include "util/u_pinned.hpp"
 
-#include "g_catch_guard.hpp"
 #include "g_traits.hpp"
 
 #include <type_traits>
@@ -105,14 +105,14 @@ private: // Functions
 	try {
 		GET(node).breakApart();
 	}
-	G_CATCH_GUARDS_VOID
+	U_CATCH_GUARDS_VOID
 
 	static void
 	destroySystemNodeWrap(struct xrt_system_node *node) noexcept
 	try {
 		T::destroySystemNode(node);
 	}
-	G_CATCH_GUARDS_VOID
+	U_CATCH_GUARDS_VOID
 
 #undef GET
 };

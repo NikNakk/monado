@@ -43,45 +43,45 @@ struct b_space_overseer;
 /*!
  * Keeps track of what kind of space it is.
  */
-enum u_space_type
+enum b_space_type
 {
-	U_SPACE_TYPE_NULL,
-	U_SPACE_TYPE_POSE,
-	U_SPACE_TYPE_OFFSET,
-	U_SPACE_TYPE_ROOT,
+	B_SPACE_TYPE_NULL,
+	B_SPACE_TYPE_POSE,
+	B_SPACE_TYPE_OFFSET,
+	B_SPACE_TYPE_ROOT,
 
 	/*!
 	 * Space designed to be attachable to others, most importantly it is
 	 * re-attachable, and in order to move all of the spaces that has this
 	 * space as it's parent/next we need a node that can be updated.
 	 */
-	U_SPACE_TYPE_ATTACHABLE,
+	B_SPACE_TYPE_ATTACHABLE,
 
 	/*!
 	 * A pose space whose device was removed, or the space of a tracking
 	 * origin that was removed. Resolving through this space yields an
 	 * invalid relation with no flags set.
 	 */
-	U_SPACE_TYPE_ZOMBIE,
+	B_SPACE_TYPE_ZOMBIE,
 };
 
 /*!
  * Representing a single space, can be several ones. There should only be one
  * root space per overseer.
  */
-struct u_space
+struct b_space
 {
 	struct xrt_space base;
 
 	/*!
 	 * The space this space is in.
 	 */
-	struct u_space *next;
+	struct b_space *next;
 
 	/*!
 	 * The type of the space.
 	 */
-	enum u_space_type type;
+	enum b_space_type type;
 
 	union {
 		struct
@@ -160,10 +160,10 @@ struct b_space_overseer
  *
  */
 
-static inline struct u_space *
-u_space(struct xrt_space *xs)
+static inline struct b_space *
+b_space(struct xrt_space *xs)
 {
-	return (struct u_space *)xs;
+	return (struct b_space *)xs;
 }
 
 static inline struct b_space_overseer *
@@ -186,28 +186,31 @@ type_to_small_string(enum xrt_reference_space_type type)
 	return "invalid";
 }
 
-static struct u_space *
+static struct b_space *
 get_semantic_space(struct b_space_overseer *uso, enum xrt_reference_space_type type)
 {
 	switch (type) {
-	case XRT_SPACE_REFERENCE_TYPE_VIEW: return u_space(uso->base.semantic.view);
-	case XRT_SPACE_REFERENCE_TYPE_LOCAL: return u_space(uso->base.semantic.local);
-	case XRT_SPACE_REFERENCE_TYPE_LOCAL_FLOOR: return u_space(uso->base.semantic.local_floor);
-	case XRT_SPACE_REFERENCE_TYPE_STAGE: return u_space(uso->base.semantic.stage);
-	case XRT_SPACE_REFERENCE_TYPE_UNBOUNDED: return u_space(uso->base.semantic.unbounded);
+	case XRT_SPACE_REFERENCE_TYPE_VIEW: return b_space(uso->base.semantic.view);
+	case XRT_SPACE_REFERENCE_TYPE_LOCAL: return b_space(uso->base.semantic.local);
+	case XRT_SPACE_REFERENCE_TYPE_LOCAL_FLOOR: return b_space(uso->base.semantic.local_floor);
+	case XRT_SPACE_REFERENCE_TYPE_STAGE: return b_space(uso->base.semantic.stage);
+	case XRT_SPACE_REFERENCE_TYPE_UNBOUNDED: return b_space(uso->base.semantic.unbounded);
 	}
 
 	return NULL;
 }
 
 /*!
- * A lot of code here uses u_space directly and need to change reference count
+ * A lot of code here uses b_space directly and need to change reference count
  * so this helper is here to make that easier.
+ *
+ * Dropping a reference must be done outside of uso->lock (destroying a pose
+ * space takes the write lock).
  */
 static inline void
-u_space_reference(struct u_space **dst, struct u_space *src)
+b_space_reference(struct b_space **dst, struct b_space *src)
 {
-	struct u_space *old_dst = *dst;
+	struct b_space *old_dst = *dst;
 
 	if (old_dst == src) {
 		return;
@@ -232,8 +235,9 @@ u_space_reference(struct u_space **dst, struct u_space *src)
 static void
 hashmap_unreference_space_items(void *item, void *priv)
 {
-	struct u_space *us = (struct u_space *)item;
-	u_space_reference(&us, NULL);
+	// Has to be called outside of lock.
+	struct b_space *us = (struct b_space *)item;
+	b_space_reference(&us, NULL);
 }
 
 static struct b_tracked_device *
@@ -246,7 +250,7 @@ find_xdev_tracked_device_read_locked(struct b_space_overseer *uso, struct xrt_de
 	return (struct b_tracked_device *)ptr;
 }
 
-static struct u_space *
+static struct b_space *
 find_xto_space_read_locked(struct b_space_overseer *uso, struct xrt_tracking_origin *xto)
 {
 	void *ptr = NULL;
@@ -257,28 +261,28 @@ find_xto_space_read_locked(struct b_space_overseer *uso, struct xrt_tracking_ori
 		U_LOG_D("Looking for space belonging to unknown xrt_tracking_origin! '%s'", xto->name);
 	}
 
-	return (struct u_space *)ptr;
+	return (struct b_space *)ptr;
 }
 
 static bool
-space_is_offset_compatible(struct u_space *us)
+space_is_offset_compatible(struct b_space *us)
 {
-	return us != NULL && (us->type == U_SPACE_TYPE_NULL || us->type == U_SPACE_TYPE_OFFSET);
+	return us != NULL && (us->type == B_SPACE_TYPE_NULL || us->type == B_SPACE_TYPE_OFFSET);
 }
 
 /*!
  * Updates the offset of a NULL or OFFSET space.
  */
 static void
-update_offset_write_locked(struct u_space *us, const struct xrt_pose *new_offset)
+update_offset_write_locked(struct b_space *us, const struct xrt_pose *new_offset)
 {
-	assert(us->type == U_SPACE_TYPE_NULL || us->type == U_SPACE_TYPE_OFFSET);
+	assert(us->type == B_SPACE_TYPE_NULL || us->type == B_SPACE_TYPE_OFFSET);
 
 	if (m_pose_is_identity(new_offset)) { // Small optimisation.
-		us->type = U_SPACE_TYPE_NULL;
+		us->type = B_SPACE_TYPE_NULL;
 		U_ZERO(&us->offset.pose);
 	} else {
-		us->type = U_SPACE_TYPE_OFFSET;
+		us->type = B_SPACE_TYPE_OFFSET;
 		us->offset.pose = *new_offset;
 	}
 }
@@ -288,9 +292,9 @@ update_offset_write_locked(struct u_space *us, const struct xrt_pose *new_offset
  * call on all spaces.
  */
 static void
-get_offset_or_ident_read_locked(const struct u_space *us, struct xrt_pose *offset)
+get_offset_or_ident_read_locked(const struct b_space *us, struct xrt_pose *offset)
 {
-	if (us->type == U_SPACE_TYPE_OFFSET) {
+	if (us->type == B_SPACE_TYPE_OFFSET) {
 		*offset = us->offset.pose;
 	} else {
 		*offset = (struct xrt_pose)XRT_POSE_IDENTITY;
@@ -310,13 +314,13 @@ notify_ref_space_usage_device(struct b_space_overseer *uso, enum xrt_reference_s
 	struct xrt_device *xdev = NULL;
 	enum xrt_input_name name = 0;
 
-	struct u_space *uspace = get_semantic_space(uso, type);
+	struct b_space *uspace = get_semantic_space(uso, type);
 	if (uspace == NULL) {
 		// This is weird, should always be a space.
 		return;
 	}
 
-	if (uspace->type == U_SPACE_TYPE_POSE) {
+	if (uspace->type == B_SPACE_TYPE_POSE) {
 		xdev = uspace->pose.xdev;
 		name = uspace->pose.xname;
 	} else {
@@ -338,12 +342,12 @@ notify_ref_space_usage_device(struct b_space_overseer *uso, enum xrt_reference_s
  */
 
 static void
-zombiefy_space_write_locked(struct u_space *us)
+zombiefy_space_write_locked(struct b_space *us)
 {
-	assert(us->type != U_SPACE_TYPE_ROOT);
-	assert(us->type != U_SPACE_TYPE_ZOMBIE);
+	assert(us->type != B_SPACE_TYPE_ROOT);
+	assert(us->type != B_SPACE_TYPE_ZOMBIE);
 
-	if (us->type == U_SPACE_TYPE_POSE) {
+	if (us->type == B_SPACE_TYPE_POSE) {
 		us->pose.xdev = NULL;
 		us->pose.xname = 0;
 		us->pose.overseer = NULL;
@@ -351,7 +355,7 @@ zombiefy_space_write_locked(struct u_space *us)
 		U_ZERO(&us->offset.pose);
 	}
 
-	us->type = U_SPACE_TYPE_ZOMBIE;
+	us->type = B_SPACE_TYPE_ZOMBIE;
 }
 
 static void
@@ -359,8 +363,8 @@ zombiefy_pose_space_cb_write_locked(struct xrt_space *xs, void *priv)
 {
 	(void)priv;
 
-	struct u_space *us = u_space(xs);
-	if (us->type != U_SPACE_TYPE_POSE) {
+	struct b_space *us = b_space(xs);
+	if (us->type != B_SPACE_TYPE_POSE) {
 		return;
 	}
 
@@ -398,14 +402,14 @@ hashmap_unreference_tracked_device_items(void *item, void *priv)
  * order.
  */
 static void
-push_then_traverse_read_locked(struct xrt_relation_chain *xrc, struct u_space *space, int64_t at_timestamp_ns)
+push_then_traverse_read_locked(struct xrt_relation_chain *xrc, struct b_space *space, int64_t at_timestamp_ns)
 {
 	switch (space->type) {
-	case U_SPACE_TYPE_ZOMBIE:
+	case B_SPACE_TYPE_ZOMBIE:
 		m_relation_chain_push_relation(xrc, &(struct xrt_space_relation)XRT_SPACE_RELATION_ZERO);
 		return;
-	case U_SPACE_TYPE_NULL: break; // No-op
-	case U_SPACE_TYPE_POSE: {
+	case B_SPACE_TYPE_NULL: break; // No-op
+	case B_SPACE_TYPE_POSE: {
 		assert(space->pose.xdev != NULL);
 		assert(space->pose.xname != 0);
 
@@ -413,9 +417,9 @@ push_then_traverse_read_locked(struct xrt_relation_chain *xrc, struct u_space *s
 		xrt_device_get_tracked_pose(space->pose.xdev, space->pose.xname, at_timestamp_ns, &xsr);
 		m_relation_chain_push_relation(xrc, &xsr);
 	} break;
-	case U_SPACE_TYPE_OFFSET: m_relation_chain_push_pose_if_not_identity(xrc, &space->offset.pose); break;
-	case U_SPACE_TYPE_ROOT: return;      // Stops the traversing.
-	case U_SPACE_TYPE_ATTACHABLE: break; // No-op
+	case B_SPACE_TYPE_OFFSET: m_relation_chain_push_pose_if_not_identity(xrc, &space->offset.pose); break;
+	case B_SPACE_TYPE_ROOT: return;      // Stops the traversing.
+	case B_SPACE_TYPE_ATTACHABLE: break; // No-op
 	}
 
 	// Please tail-call optimise this miss compiler.
@@ -430,18 +434,18 @@ push_then_traverse_read_locked(struct xrt_relation_chain *xrc, struct u_space *s
  * the reversed order.
  */
 static void
-traverse_then_push_inverse_read_locked(struct xrt_relation_chain *xrc, struct u_space *space, int64_t at_timestamp_ns)
+traverse_then_push_inverse_read_locked(struct xrt_relation_chain *xrc, struct b_space *space, int64_t at_timestamp_ns)
 {
 	// Done traversing.
 	switch (space->type) {
-	case U_SPACE_TYPE_ZOMBIE:
+	case B_SPACE_TYPE_ZOMBIE:
 		m_relation_chain_push_relation(xrc, &(struct xrt_space_relation)XRT_SPACE_RELATION_ZERO);
 		return;
-	case U_SPACE_TYPE_NULL: break;
-	case U_SPACE_TYPE_POSE: break;
-	case U_SPACE_TYPE_OFFSET: break;
-	case U_SPACE_TYPE_ROOT: return;      // Stops the traversing.
-	case U_SPACE_TYPE_ATTACHABLE: break; // No-op
+	case B_SPACE_TYPE_NULL: break;
+	case B_SPACE_TYPE_POSE: break;
+	case B_SPACE_TYPE_OFFSET: break;
+	case B_SPACE_TYPE_ROOT: return;      // Stops the traversing.
+	case B_SPACE_TYPE_ATTACHABLE: break; // No-op
 	}
 
 	// Can't tail-call optimise this one :(
@@ -449,8 +453,8 @@ traverse_then_push_inverse_read_locked(struct xrt_relation_chain *xrc, struct u_
 	traverse_then_push_inverse_read_locked(xrc, space->next, at_timestamp_ns);
 
 	switch (space->type) {
-	case U_SPACE_TYPE_NULL: break; // No-op
-	case U_SPACE_TYPE_POSE: {
+	case B_SPACE_TYPE_NULL: break; // No-op
+	case B_SPACE_TYPE_POSE: {
 		assert(space->pose.xdev != NULL);
 		assert(space->pose.xname != 0);
 
@@ -458,18 +462,18 @@ traverse_then_push_inverse_read_locked(struct xrt_relation_chain *xrc, struct u_
 		xrt_device_get_tracked_pose(space->pose.xdev, space->pose.xname, at_timestamp_ns, &xsr);
 		m_relation_chain_push_inverted_relation(xrc, &xsr);
 	} break;
-	case U_SPACE_TYPE_ZOMBIE: assert(false); break; // Handled above.
-	case U_SPACE_TYPE_OFFSET: m_relation_chain_push_inverted_pose_if_not_identity(xrc, &space->offset.pose); break;
-	case U_SPACE_TYPE_ROOT: assert(false); // Should not get here.
-	case U_SPACE_TYPE_ATTACHABLE: break;   // No-op
+	case B_SPACE_TYPE_ZOMBIE: assert(false); break; // Handled above.
+	case B_SPACE_TYPE_OFFSET: m_relation_chain_push_inverted_pose_if_not_identity(xrc, &space->offset.pose); break;
+	case B_SPACE_TYPE_ROOT: assert(false); // Should not get here.
+	case B_SPACE_TYPE_ATTACHABLE: break;   // No-op
 	}
 }
 
 static void
 build_relation_chain_read_locked(struct b_space_overseer *uso,
                                  struct xrt_relation_chain *xrc,
-                                 struct u_space *base,
-                                 struct u_space *target,
+                                 struct b_space *base,
+                                 struct b_space *target,
                                  int64_t at_timestamp_ns)
 {
 	assert(xrc != NULL);
@@ -483,8 +487,8 @@ build_relation_chain_read_locked(struct b_space_overseer *uso,
 static void
 build_relation_chain(struct b_space_overseer *uso,
                      struct xrt_relation_chain *xrc,
-                     struct u_space *base,
-                     struct u_space *target,
+                     struct b_space *base,
+                     struct b_space *target,
                      int64_t at_timestamp_ns)
 {
 	pthread_rwlock_rdlock(&uso->lock);
@@ -522,9 +526,9 @@ special_resolve(struct xrt_relation_chain *xrc, struct xrt_space_relation *out_r
 static void
 space_destroy(struct xrt_space *xs)
 {
-	struct u_space *us = u_space(xs);
+	struct b_space *us = b_space(xs);
 
-	if (us->type == U_SPACE_TYPE_POSE && us->pose.xdev != NULL) {
+	if (us->type == B_SPACE_TYPE_POSE && us->pose.xdev != NULL) {
 		struct b_space_overseer *uso = us->pose.overseer;
 		assert(uso != NULL);
 
@@ -536,9 +540,10 @@ space_destroy(struct xrt_space *xs)
 		pthread_rwlock_unlock(&uso->lock);
 	}
 
-	assert(us->next != NULL || us->type == U_SPACE_TYPE_ROOT);
+	assert(us->next != NULL || us->type == B_SPACE_TYPE_ROOT);
 
-	u_space_reference(&us->next, NULL);
+	// Has to be done outside of lock.
+	b_space_reference(&us->next, NULL);
 
 	free(us);
 }
@@ -548,17 +553,17 @@ space_destroy(struct xrt_space *xs)
  * held as this function is not modifying any of the currently existing spaces
  * only creating a new one that is not pointed to by any other spaces.
  */
-static struct u_space *
-create_space(enum u_space_type type, struct u_space *parent)
+static struct b_space *
+create_space(enum b_space_type type, struct b_space *parent)
 {
-	assert(parent != NULL || type == U_SPACE_TYPE_ROOT);
+	assert(parent != NULL || type == B_SPACE_TYPE_ROOT);
 
-	struct u_space *us = U_TYPED_CALLOC(struct u_space);
+	struct b_space *us = U_TYPED_CALLOC(struct b_space);
 	us->base.reference.count = 1;
 	us->base.destroy = space_destroy;
 	us->type = type;
 
-	u_space_reference(&us->next, parent);
+	b_space_reference(&us->next, parent);
 
 	return us;
 }
@@ -568,7 +573,7 @@ create_and_set_root_space(struct b_space_overseer *uso)
 {
 	assert(uso->base.semantic.root == NULL);
 
-	struct u_space *us = create_space(U_SPACE_TYPE_ROOT, NULL);
+	struct b_space *us = create_space(B_SPACE_TYPE_ROOT, NULL);
 
 	// Created with one reference.
 	uso->base.semantic.root = &us->base;
@@ -607,7 +612,7 @@ print_devices_cb_read_locked(uint64_t key, const void *value, void *priv_ctx)
  * origin, one per line prefixed with a tab. Returns the number of devices.
  */
 static uint32_t
-print_tracking_origin_devices_read_locked(struct b_space_overseer *uso, struct u_space *us, u_pp_delegate_t dg)
+print_tracking_origin_devices_read_locked(struct b_space_overseer *uso, struct b_space *us, u_pp_delegate_t dg)
 {
 	struct print_devices_ctx ctx = {
 	    .xs = &us->base,
@@ -661,7 +666,7 @@ create_xto_space_write_locked(struct b_space_overseer *uso, struct xrt_tracking_
 		 * this calls the right function, can't call interface function
 		 * as the lock is held here.
 		 */
-		xs = (struct xrt_space *)create_space(U_SPACE_TYPE_ATTACHABLE, u_space(root));
+		xs = (struct xrt_space *)create_space(B_SPACE_TYPE_ATTACHABLE, b_space(root));
 		u_hashmap_int_insert(uso->xto_map, key, xs);
 	} else {
 		/*
@@ -669,9 +674,9 @@ create_xto_space_write_locked(struct b_space_overseer *uso, struct xrt_tracking_
 		 * this calls the right function, can't call interface function
 		 * as the lock is held here.
 		 */
-		xs = (struct xrt_space *)create_space(U_SPACE_TYPE_OFFSET, u_space(root));
+		xs = (struct xrt_space *)create_space(B_SPACE_TYPE_OFFSET, b_space(root));
 
-		update_offset_write_locked(u_space(xs), &xto->initial_offset);
+		update_offset_write_locked(b_space(xs), &xto->initial_offset);
 
 		u_hashmap_int_insert(uso->xto_map, key, xs);
 	}
@@ -732,7 +737,7 @@ add_device_helper(struct b_space_overseer *uso, struct xrt_device *xdev)
 	// Held across the lookup and linking so the tracking origin can't be removed in between.
 	pthread_rwlock_wrlock(&uso->lock);
 
-	struct u_space *us = find_xto_space_read_locked(uso, xto);
+	struct b_space *us = find_xto_space_read_locked(uso, xto);
 	if (us != NULL) {
 		link_space_to_device_write_locked(uso, &us->base, xdev, &old_btd);
 	}
@@ -744,7 +749,7 @@ add_device_helper(struct b_space_overseer *uso, struct xrt_device *xdev)
 		return XRT_ERROR_TRACKING_ORIGIN_NOT_ADDED;
 	}
 
-	// Dereference old tracked device outside of lock.
+	// Has to be done outside of lock.
 	b_tracked_device_reference(&old_btd, NULL);
 
 	return XRT_SUCCESS;
@@ -766,13 +771,13 @@ create_offset_space(struct xrt_space_overseer *xso,
 	assert(out_space != NULL);
 	assert(*out_space == NULL);
 
-	struct u_space *uparent = u_space(parent);
-	struct u_space *us = NULL;
+	struct b_space *uparent = b_space(parent);
+	struct b_space *us = NULL;
 
 	if (m_pose_is_identity(offset)) { // Small optimisation.
-		us = create_space(U_SPACE_TYPE_NULL, uparent);
+		us = create_space(B_SPACE_TYPE_NULL, uparent);
 	} else {
-		us = create_space(U_SPACE_TYPE_OFFSET, uparent);
+		us = create_space(B_SPACE_TYPE_OFFSET, uparent);
 		us->offset.pose = *offset;
 	}
 
@@ -810,8 +815,8 @@ create_pose_space(struct xrt_space_overseer *xso,
 		return XRT_ERROR_DEVICE_CREATION_FAILED;
 	}
 
-	struct u_space *uparent = u_space(b_tracked_device_get_space(btd));
-	struct u_space *us = create_space(U_SPACE_TYPE_POSE, uparent);
+	struct b_space *uparent = b_space(b_tracked_device_get_space(btd));
+	struct b_space *us = create_space(B_SPACE_TYPE_POSE, uparent);
 
 	us->pose.xdev = xdev;
 	us->pose.xname = name;
@@ -838,8 +843,8 @@ locate_space(struct xrt_space_overseer *xso,
 {
 	struct b_space_overseer *uso = b_space_overseer(xso);
 
-	struct u_space *ubase_space = u_space(base_space);
-	struct u_space *uspace = u_space(space);
+	struct b_space *ubase_space = b_space(base_space);
+	struct b_space *uspace = b_space(space);
 
 	struct xrt_relation_chain xrc = {0};
 
@@ -905,7 +910,7 @@ locate_spaces(struct xrt_space_overseer *xso,
 {
 	struct b_space_overseer *uso = b_space_overseer(xso);
 
-	struct u_space *ubase_space = u_space(base_space);
+	struct b_space *ubase_space = b_space(base_space);
 
 	/*
 	 * Hold the read lock for the whole loop so space graph reads (and the
@@ -932,7 +937,7 @@ locate_spaces(struct xrt_space_overseer *xso,
 			}
 		}
 
-		struct u_space *uspace = u_space(spaces[i]);
+		struct b_space *uspace = b_space(spaces[i]);
 
 		struct xrt_relation_chain xrc = {0};
 
@@ -971,7 +976,7 @@ locate_device(struct xrt_space_overseer *xso,
 {
 	struct b_space_overseer *uso = b_space_overseer(xso);
 
-	struct u_space *ubase_space = u_space(base_space);
+	struct b_space *ubase_space = b_space(base_space);
 
 	struct xrt_relation_chain xrc = {0};
 
@@ -985,7 +990,7 @@ locate_device(struct xrt_space_overseer *xso,
 		return XRT_SUCCESS;
 	}
 
-	struct u_space *uspace = u_space(b_tracked_device_get_space(btd));
+	struct b_space *uspace = b_space(b_tracked_device_get_space(btd));
 	build_relation_chain_read_locked(uso, &xrc, ubase_space, uspace, at_timestamp_ns);
 
 	/*
@@ -1062,7 +1067,7 @@ ref_space_dec(struct xrt_space_overseer *xso, enum xrt_reference_space_type type
  * the shared spaces and per-application ones parented elsewhere.
  */
 static bool
-recenter_local_space_locked(struct b_space_overseer *uso, struct u_space *us, struct u_space *uview, int64_t ns)
+recenter_local_space_locked(struct b_space_overseer *uso, struct b_space *us, struct b_space *uview, int64_t ns)
 {
 	if (us == NULL || us == uview || !space_is_offset_compatible(us) || us->next == NULL) {
 		return false;
@@ -1110,7 +1115,7 @@ recenter_local_spaces(struct xrt_space_overseer *xso)
 
 
 	uint64_t new_ns = os_monotonic_get_ns();
-	struct u_space *uview = u_space(xso->semantic.view);
+	struct b_space *uview = b_space(xso->semantic.view);
 	if (uview == NULL) {
 		goto err_unlock;
 	}
@@ -1119,8 +1124,8 @@ recenter_local_spaces(struct xrt_space_overseer *xso)
 	 * The shared spaces first: refuse the whole recenter if the head can't
 	 * be located, rather than moving some spaces and not others.
 	 */
-	if (!recenter_local_space_locked(uso, u_space(xso->semantic.local), uview, new_ns) ||
-	    !recenter_local_space_locked(uso, u_space(xso->semantic.local_floor), uview, new_ns)) {
+	if (!recenter_local_space_locked(uso, b_space(xso->semantic.local), uview, new_ns) ||
+	    !recenter_local_space_locked(uso, b_space(xso->semantic.local_floor), uview, new_ns)) {
 		goto err_unlock;
 	}
 
@@ -1131,8 +1136,8 @@ recenter_local_spaces(struct xrt_space_overseer *xso)
 	 * recenter, though it receives the change event below.
 	 */
 	for (int id = 0; id < XRT_MAX_CLIENT_SPACES; id++) {
-		recenter_local_space_locked(uso, u_space(xso->localspace[id]), uview, new_ns);
-		recenter_local_space_locked(uso, u_space(xso->localfloorspace[id]), uview, new_ns);
+		recenter_local_space_locked(uso, b_space(xso->localspace[id]), uview, new_ns);
+		recenter_local_space_locked(uso, b_space(xso->localfloorspace[id]), uview, new_ns);
 	}
 
 	// Push the events.
@@ -1211,11 +1216,11 @@ create_local_space(struct xrt_space_overseer *xso,
 	}
 
 	if (out_local_floor_space != NULL) {
-		struct u_space *ustage = u_space(xso->semantic.stage);
+		struct b_space *ustage = b_space(xso->semantic.stage);
 		struct xrt_space *parent = xso->semantic.root;
 
 		pthread_rwlock_rdlock(&uso->lock);
-		if (space_is_offset_compatible(ustage) && ustage->next == u_space(xso->semantic.root)) {
+		if (space_is_offset_compatible(ustage) && ustage->next == b_space(xso->semantic.root)) {
 			/*
 			 * Managed stage: parent LOCAL_FLOOR to the stage, at its
 			 * floor, so a later stage offset change (such as a floor
@@ -1253,7 +1258,7 @@ get_tracking_origin_offset(struct xrt_space_overseer *xso, struct xrt_tracking_o
 
 	pthread_rwlock_rdlock(&uso->lock);
 
-	struct u_space *us = find_xto_space_read_locked(uso, xto);
+	struct b_space *us = find_xto_space_read_locked(uso, xto);
 	if (!space_is_offset_compatible(us)) {
 		xret = XRT_ERROR_UNSUPPORTED_SPACE_TYPE;
 		goto unlock;
@@ -1276,7 +1281,7 @@ set_tracking_origin_offset(struct xrt_space_overseer *xso,
 
 	pthread_rwlock_wrlock(&uso->lock);
 
-	struct u_space *us = find_xto_space_read_locked(uso, xto);
+	struct b_space *us = find_xto_space_read_locked(uso, xto);
 	if (!space_is_offset_compatible(us)) {
 		xret = XRT_ERROR_UNSUPPORTED_SPACE_TYPE;
 		goto unlock;
@@ -1299,7 +1304,7 @@ get_reference_space_offset(struct xrt_space_overseer *xso,
 
 	pthread_rwlock_rdlock(&uso->lock);
 
-	struct u_space *us = get_semantic_space(uso, type);
+	struct b_space *us = get_semantic_space(uso, type);
 	if (!space_is_offset_compatible(us)) {
 		xret = XRT_ERROR_UNSUPPORTED_SPACE_TYPE;
 		goto unlock;
@@ -1353,14 +1358,14 @@ set_reference_space_offset(struct xrt_space_overseer *xso,
 
 	pthread_rwlock_wrlock(&uso->lock);
 
-	struct u_space *us = get_semantic_space(uso, type);
+	struct b_space *us = get_semantic_space(uso, type);
 	if (!space_is_offset_compatible(us)) {
 		xret = XRT_ERROR_UNSUPPORTED_SPACE_TYPE;
 		goto unlock;
 	}
 
 	// can_do_local_spaces_recenter ensures that local_floor can be offset
-	struct u_space *ufloor = u_space(xso->semantic.local_floor);
+	struct b_space *ufloor = b_space(xso->semantic.local_floor);
 	struct xrt_pose floor;
 	get_offset_or_ident_read_locked(ufloor, &floor);
 
@@ -1441,7 +1446,7 @@ remove_tracking_origin(struct xrt_space_overseer *xso, struct xrt_tracking_origi
 	if (ptr != NULL) {
 		u_hashmap_int_erase(uso->xto_map, key);
 
-		struct u_space *us = (struct u_space *)ptr;
+		struct b_space *us = (struct b_space *)ptr;
 
 		u_pp(dg, "Removing tracking origin '%s' that is still used by devices, they can no longer be located:",
 		     xto->name);
@@ -1461,9 +1466,9 @@ remove_tracking_origin(struct xrt_space_overseer *xso, struct xrt_tracking_origi
 		U_LOG_E("%s", sink.buffer);
 	}
 
-	// Drop the reference the map held outside of the lock.
-	struct u_space *us = (struct u_space *)ptr;
-	u_space_reference(&us, NULL);
+	// Has to be done outside of lock.
+	struct b_space *us = (struct b_space *)ptr;
+	b_space_reference(&us, NULL);
 
 	return XRT_SUCCESS;
 }
@@ -1495,9 +1500,9 @@ remove_device(struct xrt_space_overseer *xso, struct xrt_device *xdev)
 	pthread_rwlock_unlock(&uso->lock);
 
 	/*
-	 * Drop the reference the device held on its tracked device outside of the
-	 * lock. The per-tracking-origin space in xto_map is shared between devices
-	 * so it is intentionally left in place, see remove_tracking_origin.
+	 * Has to be done outside of lock. The per-tracking-origin space in
+	 * xto_map is shared between devices so it is intentionally left in
+	 * place, see remove_tracking_origin.
 	 */
 	b_tracked_device_reference(&btd, NULL);
 
@@ -1521,6 +1526,7 @@ attach_device(struct xrt_space_overseer *xso, struct xrt_device *xdev, struct xr
 		target_space = uso->base.semantic.root;
 	}
 
+	struct b_space *old_next = NULL;
 	xrt_result_t xret = XRT_SUCCESS;
 	pthread_rwlock_wrlock(&uso->lock);
 
@@ -1537,18 +1543,23 @@ attach_device(struct xrt_space_overseer *xso, struct xrt_device *xdev, struct xr
 		goto err_unlock;
 	}
 
-	struct u_space *us = u_space(b_tracked_device_get_space(btd));
-	if (us->type != U_SPACE_TYPE_ATTACHABLE) {
+	struct b_space *us = b_space(b_tracked_device_get_space(btd));
+	if (us->type != B_SPACE_TYPE_ATTACHABLE) {
 		U_LOG_E("Device '%s' doesn't have an attachable space!", xdev->str);
 		xret = XRT_ERROR_DEVICE_NOT_ATTACHABLE;
 		goto err_unlock;
 	}
 
-	// Update the link.
-	u_space_reference(&us->next, u_space(target_space));
+	// Swap the link under lock; drop old_next after unlocking.
+	old_next = us->next;
+	us->next = NULL;
+	b_space_reference(&us->next, b_space(target_space));
 
 err_unlock:
 	pthread_rwlock_unlock(&uso->lock);
+
+	// Has to be done outside of lock.
+	b_space_reference(&old_next, NULL);
 
 	return xret;
 }
@@ -1571,6 +1582,7 @@ node_destroy(struct xrt_system_node *node)
 	struct b_space_overseer *uso = container_of(node, struct b_space_overseer, node);
 	struct xrt_space_overseer *xso = &uso->base;
 
+	// Unrefs below have to be done outside of lock (and before destroying it).
 	xrt_space_reference(&uso->base.semantic.unbounded, NULL);
 	xrt_space_reference(&uso->base.semantic.stage, NULL);
 	xrt_space_reference(&uso->base.semantic.local, NULL);
@@ -1694,6 +1706,7 @@ b_space_overseer_legacy_setup(struct b_space_overseer *uso,
 	assert(uso->base.semantic.stage == NULL);
 	assert(uso->base.semantic.local == NULL);
 	assert(uso->base.semantic.unbounded == NULL);
+	// Has to be done outside of lock.
 	xrt_space_reference(&uso->base.semantic.view, NULL);
 	xrt_space_reference(&uso->base.semantic.stage, NULL);
 	xrt_space_reference(&uso->base.semantic.local, NULL);
@@ -1740,8 +1753,8 @@ b_space_overseer_create_null_space(struct b_space_overseer *uso, struct xrt_spac
 	assert(out_space != NULL);
 	assert(*out_space == NULL);
 
-	struct u_space *uparent = u_space(parent);
-	struct u_space *us = create_space(U_SPACE_TYPE_NULL, uparent);
+	struct b_space *uparent = b_space(parent);
+	struct b_space *us = create_space(B_SPACE_TYPE_NULL, uparent);
 
 	// Created with one references.
 	*out_space = &us->base;
@@ -1756,6 +1769,6 @@ b_space_overseer_link_space_to_device(struct b_space_overseer *uso, struct xrt_s
 	link_space_to_device_write_locked(uso, xs, xdev, &old_btd);
 	pthread_rwlock_unlock(&uso->lock);
 
-	// Dereference old tracked device outside of lock.
+	// Has to be done outside of lock.
 	b_tracked_device_reference(&old_btd, NULL);
 }

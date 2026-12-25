@@ -189,6 +189,39 @@ TEST_CASE("add_tracking_origin")
 		CHECK(xrt_space_overseer_attach_device(f.xso, &xdev, f.xso->semantic.root) ==
 		      XRT_ERROR_DEVICE_NOT_ATTACHABLE);
 	}
+
+	SECTION("re-attaching drops old pose space outside of lock")
+	{
+		xrt_tracking_origin parent_xto;
+		init_origin(parent_xto, XRT_TRACKING_TYPE_EXTERNAL_SLAM, make_pose(0.0f, 0.0f, 0.0f));
+		REQUIRE(xrt_space_overseer_add_tracking_origin(f.xso, &parent_xto) == XRT_SUCCESS);
+
+		xrt_device parent_dev;
+		init_device(parent_dev, &parent_xto);
+		REQUIRE(xrt_space_overseer_add_device(f.xso, &parent_dev) == XRT_SUCCESS);
+
+		xrt_space *pose_xs = nullptr;
+		REQUIRE(xrt_space_overseer_create_pose_space(f.xso, &parent_dev, XRT_INPUT_GENERIC_TRACKER_POSE,
+		                                             &pose_xs) == XRT_SUCCESS);
+
+		xrt_tracking_origin attachable;
+		init_origin(attachable, XRT_TRACKING_TYPE_ATTACHABLE, make_pose(0.0f, 0.0f, 0.0f));
+		REQUIRE(xrt_space_overseer_add_tracking_origin(f.xso, &attachable) == XRT_SUCCESS);
+
+		xrt_device child_dev;
+		init_device(child_dev, &attachable);
+		REQUIRE(xrt_space_overseer_add_device(f.xso, &child_dev) == XRT_SUCCESS);
+
+		// Attach to pose_xs and drop our ref so the link owns the last ref.
+		REQUIRE(xrt_space_overseer_attach_device(f.xso, &child_dev, pose_xs) == XRT_SUCCESS);
+		xrt_space_reference(&pose_xs, nullptr);
+
+		// Re-attaching destroys pose_xs; must not self-deadlock on uso->lock.
+		CHECK(xrt_space_overseer_attach_device(f.xso, &child_dev, f.xso->semantic.root) == XRT_SUCCESS);
+
+		CHECK(xrt_space_overseer_remove_device(f.xso, &child_dev) == XRT_SUCCESS);
+		CHECK(xrt_space_overseer_remove_device(f.xso, &parent_dev) == XRT_SUCCESS);
+	}
 }
 
 TEST_CASE("devices_use_added_tracking_origin")

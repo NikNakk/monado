@@ -104,13 +104,15 @@ struct xrt_io_cache_tracking_origin
  *
  * The @ref head, @ref eyes, @ref left, @ref right and @ref gamepad fields
  * describe the current role assignment as indices into @ref devices (mirroring
- * how @ref xrt_system_roles indexes into @ref xrt_system_devices::static_xdevs).
+ * how @ref xrt_system_roles indexes into @ref xrt_system_devices::static_xdevs),
+ * and @ref left_profile, @ref right_profile and @ref gamepad_profile carry the
+ * optional per-role interaction profile overrides from @ref xrt_system_roles.
  * They let a consumer resolve interaction profiles for the top-level user paths
  * without touching any @ref xrt_device. The controller roles (left, right,
- * gamepad) are dynamic; the head and eyes roles are static but duplicated here
- * for convenience so that a consumer can resolve every top-level path purely
- * from the cache. A change to a dynamic role assignment also bumps
- * @ref generation_id.
+ * gamepad) and their profile overrides are dynamic; the head and eyes roles are
+ * static but duplicated here for convenience so that a consumer can resolve
+ * every top-level path purely from the cache. A change to a dynamic role
+ * assignment or profile override also bumps @ref generation_id.
  *
  * @ingroup xrt_iface
  */
@@ -118,7 +120,8 @@ struct xrt_io_cache_info
 {
 	/*!
 	 * Monotonically increasing layout generation; changes when devices,
-	 * their input/output counts, or the role assignment below change.
+	 * their input/output counts, or the role assignment and profile
+	 * overrides below change.
 	 */
 	uint64_t generation_id;
 
@@ -154,6 +157,16 @@ struct xrt_io_cache_info
 
 	//! Index into @ref devices for the user's gamepad, or -1 if none.
 	int32_t gamepad;
+
+	//! Profile override for the user's left controller, or @ref XRT_DEVICE_INVALID if none.
+	enum xrt_device_name left_profile;
+
+	//! Profile override for the user's right controller, or @ref XRT_DEVICE_INVALID if none.
+	enum xrt_device_name right_profile;
+
+	//! Profile override for the user's gamepad, or @ref XRT_DEVICE_INVALID if none.
+	enum xrt_device_name gamepad_profile;
+
 	/*!
 	 * Compatibility bindings not yet represented by generated rebindings.
 	 * Names, types, values, poses and outputs in the live arrays stay native:
@@ -220,7 +233,7 @@ struct xrt_io_cache
 	 * Create a space for an input on a specific device.
 	 *
 	 * @param xic       Pointer to self.
-	 * @param id        Device to create the space on.
+	 * @param id        Device to create the space on (must be non-zero).
 	 * @param name      Input name to bind the space to.
 	 * @param out_space Created space.
 	 */
@@ -233,7 +246,7 @@ struct xrt_io_cache
 	 * Set an output value on a specific device.
 	 *
 	 * @param xic   Pointer to self.
-	 * @param id    Device to set the output on.
+	 * @param id    Device to set the output on (must be non-zero).
 	 * @param name  Output name.
 	 * @param value Value to write.
 	 */
@@ -246,7 +259,7 @@ struct xrt_io_cache
 	 * Query the (device-wide) output limits for a device.
 	 *
 	 * @param xic        Pointer to self.
-	 * @param id         Device to query.
+	 * @param id         Device to query (must be non-zero).
 	 * @param out_limits Resulting limits.
 	 */
 	xrt_result_t (*get_output_limits)(struct xrt_io_cache *xic,

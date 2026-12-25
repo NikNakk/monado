@@ -135,7 +135,7 @@ fake_get_tracked_pose(struct xrt_device *xdev, enum xrt_input_name name, int64_t
 	auto *head = reinterpret_cast<FakeHead *>(xdev);
 	*out = XRT_SPACE_RELATION_ZERO;
 	if (name != XRT_INPUT_GENERIC_HEAD_POSE) {
-		return XRT_ERROR_INPUT_UNSUPPORTED;
+		return XRT_ERROR_POSE_NOT_SUPPORTED;
 	}
 	out->pose = head->pose;
 	if (!head->tracked) {

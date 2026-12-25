@@ -456,6 +456,9 @@ struct xrt_device
 	 *                            wants the pose to be from.
 	 * @param[out] out_relation The relation read from the device.
 	 *
+	 * @return @ref XRT_SUCCESS on success, or @ref XRT_ERROR_POSE_NOT_SUPPORTED
+	 *         if @p name is not a pose input of @p xdev.
+	 *
 	 * @see xrt_input_name
 	 */
 	xrt_result_t (*get_tracked_pose)(struct xrt_device *xdev,

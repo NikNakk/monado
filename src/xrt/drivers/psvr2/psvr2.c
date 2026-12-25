@@ -993,12 +993,12 @@ psvr2_hmd_get_tracked_pose(struct xrt_device *xdev,
 	case XRT_INPUT_GENERIC_HEAD_POSE: break;
 	case XRT_INPUT_GENERIC_EYE_GAZE_POSE:
 		if (!hmd->gaze_streams_enabled) {
-			return XRT_ERROR_INPUT_UNSUPPORTED;
+			return XRT_ERROR_POSE_NOT_SUPPORTED;
 		}
 		break;
 	case XRT_INPUT_GENERIC_STAGE_SPACE_POSE:
 		if (!hmd->stage_space_enabled) {
-			return XRT_ERROR_INPUT_UNSUPPORTED;
+			return XRT_ERROR_POSE_NOT_SUPPORTED;
 		}
 		*out_relation = (struct xrt_space_relation){
 		    .pose = XRT_POSE_IDENTITY,
@@ -1007,7 +1007,7 @@ psvr2_hmd_get_tracked_pose(struct xrt_device *xdev,
 		        XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT),
 		};
 		return XRT_SUCCESS;
-	default: PSVR2_ERROR(hmd, "unknown input name"); return XRT_ERROR_INPUT_UNSUPPORTED;
+	default: PSVR2_ERROR(hmd, "unknown input name"); return XRT_ERROR_POSE_NOT_SUPPORTED;
 	}
 
 	if (hmd->replay_head != NULL) {

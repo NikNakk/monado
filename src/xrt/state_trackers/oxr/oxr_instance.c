@@ -12,6 +12,7 @@
 #include "xrt/xrt_config_os.h"
 #include "xrt/xrt_config_build.h"
 #include "xrt/xrt_instance.h"
+#include "xrt/xrt_io_cache.h"
 
 #include "math/m_mathinclude.h"
 
@@ -158,22 +159,32 @@ starts_with(const char *with, const char *string)
 static void
 debug_print_devices(struct oxr_logger *log, struct oxr_system *sys)
 {
-#define P(XDEV) (XDEV != NULL ? XDEV->str : "<none>")
+#define P(DEV) (DEV != NULL ? DEV->str : "<none>")
+#define CACHE_DEV(INFO, ROLE)                                                                                          \
+	((INFO).ROLE >= 0 && (INFO).ROLE < (int32_t)(INFO).device_count ? &(INFO).devices[(INFO).ROLE] : NULL)
 
-	// Get all roles using oxr_roles struct.
-	struct oxr_roles roles = XRT_STRUCT_INIT;
-	XrResult result = oxr_roles_init_on_stack(log, &roles, sys);
-	if (result != XR_SUCCESS) {
-		// Just log and continue, this is debug output
-		oxr_warn(log, "Failed to get device roles for debug printing");
+	struct xrt_io_cache *xic = NULL;
+	xrt_result_t xret = xrt_system_devices_create_io_cache(sys->xsysd, sys->xso, &xic);
+	if (xret != XRT_SUCCESS) {
+		// Just log and continue, this is debug output.
+		oxr_warn(log, "Failed to create io cache for debug printing");
 		return;
 	}
 
-	struct xrt_device *h = GET_STATIC_XDEV_BY_ROLE(sys, head);
-	struct xrt_device *e = GET_STATIC_XDEV_BY_ROLE(sys, eyes);
-	struct xrt_device *l = GET_XDEV_BY_ROLE(&roles, left);
-	struct xrt_device *r = GET_XDEV_BY_ROLE(&roles, right);
-	struct xrt_device *gp = GET_XDEV_BY_ROLE(&roles, gamepad);
+	struct xrt_io_cache_info info = XRT_STRUCT_INIT;
+	xret = xrt_io_cache_get_info(xic, &info);
+	xrt_io_cache_destroy(&xic);
+	if (xret != XRT_SUCCESS) {
+		// Just log and continue, this is debug output.
+		oxr_warn(log, "Failed to get io cache info for debug printing");
+		return;
+	}
+
+	const struct xrt_io_cache_device *h = CACHE_DEV(info, head);
+	const struct xrt_io_cache_device *e = CACHE_DEV(info, eyes);
+	const struct xrt_io_cache_device *l = CACHE_DEV(info, left);
+	const struct xrt_io_cache_device *r = CACHE_DEV(info, right);
+	const struct xrt_io_cache_device *gp = CACHE_DEV(info, gamepad);
 	struct xrt_device *uhl = GET_STATIC_XDEV_BY_ROLE(sys, hand_tracking_unobstructed_left);
 	struct xrt_device *uhr = GET_STATIC_XDEV_BY_ROLE(sys, hand_tracking_unobstructed_right);
 	struct xrt_device *chl = GET_STATIC_XDEV_BY_ROLE(sys, hand_tracking_conforming_left);
@@ -192,6 +203,7 @@ debug_print_devices(struct oxr_logger *log, struct oxr_system *sys)
 	        "\n\tHand-Tracking Right (conforming): '%s'",
 	        P(h), P(e), P(l), P(r), P(gp), P(uhl), P(uhr), P(chl), P(chr));
 
+#undef CACHE_DEV
 #undef P
 }
 

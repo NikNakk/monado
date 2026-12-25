@@ -329,4 +329,9 @@ typedef enum xrt_result
 	 * operation.
 	 */
 	XRT_ERROR_SYSTEM_CONTEXT_LIMIT_REACHED = -54,
+
+	/*!
+	 * The requested pose input is not supported by the device.
+	 */
+	XRT_ERROR_POSE_NOT_SUPPORTED = -55,
 } xrt_result_t;

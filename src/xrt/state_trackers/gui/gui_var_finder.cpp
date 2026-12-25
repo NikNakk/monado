@@ -7,16 +7,14 @@
  * @ingroup gui
  */
 
+#include "util/u_catch_guard.hpp"
+#include "util/u_string_view_hash.hpp"
 #include "util/u_var.h"
-
-#include "glue/g_catch_guard.hpp"
 
 #include "gui_var_finder.h"
 
 #include <cassert>
-#include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 
@@ -26,21 +24,9 @@
  *
  */
 
+using xrt::auxiliary::util::StringMap;
+
 namespace {
-
-//! Allows looking up with a std::string_view without creating a std::string.
-struct string_view_hash
-{
-	using is_transparent = void;
-
-	size_t
-	operator()(std::string_view str) const noexcept
-	{
-		return std::hash<std::string_view>{}(str);
-	}
-};
-
-template <typename T> using string_map = std::unordered_map<std::string, T, string_view_hash, std::equal_to<>>;
 
 struct binding
 {
@@ -55,14 +41,14 @@ struct binding
 	uint32_t found;
 };
 
-using elem_map = string_map<std::vector<binding>>;
+using elem_map = StringMap<std::vector<binding>>;
 
 } // namespace
 
 struct gui_var_finder
 {
 	//! Root raw name to element name to bindings.
-	string_map<elem_map> roots;
+	StringMap<elem_map> roots;
 
 	//! Elements of the root being visited, null if no bindings for it.
 	elem_map *current = nullptr;
@@ -113,7 +99,7 @@ try {
 
 	return XRT_SUCCESS;
 }
-G_CATCH_GUARDS
+U_CATCH_GUARDS
 
 extern "C" void
 gui_var_finder_destroy(struct gui_var_finder **f_ptr)
@@ -126,7 +112,7 @@ try {
 	delete f;
 	*f_ptr = nullptr;
 }
-G_CATCH_GUARDS_VOID
+U_CATCH_GUARDS_VOID
 
 extern "C" void
 gui_var_finder_add(struct gui_var_finder *f, const char *root, const char *name, struct u_var_info **slot)
@@ -134,7 +120,7 @@ try {
 	assert(slot != nullptr);
 	add_binding(f, root, name, binding{slot, nullptr, nullptr, 0});
 }
-G_CATCH_GUARDS_VOID
+U_CATCH_GUARDS_VOID
 
 extern "C" void
 gui_var_finder_add_cb(struct gui_var_finder *f, const char *root, const char *name, gui_var_finder_cb cb, void *priv)
@@ -142,7 +128,7 @@ try {
 	assert(cb != nullptr);
 	add_binding(f, root, name, binding{nullptr, cb, priv, 0});
 }
-G_CATCH_GUARDS_VOID
+U_CATCH_GUARDS_VOID
 
 extern "C" void
 gui_var_finder_begin(struct gui_var_finder *f)
@@ -160,7 +146,7 @@ try {
 
 	f->current = nullptr;
 }
-G_CATCH_GUARDS_VOID
+U_CATCH_GUARDS_VOID
 
 extern "C" void
 gui_var_finder_on_root_enter(struct gui_var_finder *f, struct u_var_root_info *info)
@@ -168,7 +154,7 @@ try {
 	auto it = f->roots.find(std::string_view(info->raw_name));
 	f->current = it != f->roots.end() ? &it->second : nullptr;
 }
-G_CATCH_GUARDS_VOID
+U_CATCH_GUARDS_VOID
 
 extern "C" void
 gui_var_finder_on_elem(struct gui_var_finder *f, struct u_var_info *info)
@@ -191,14 +177,14 @@ try {
 		b.found++;
 	}
 }
-G_CATCH_GUARDS_VOID
+U_CATCH_GUARDS_VOID
 
 extern "C" void
 gui_var_finder_on_root_exit(struct gui_var_finder *f, struct u_var_root_info *info)
 try {
 	f->current = nullptr;
 }
-G_CATCH_GUARDS_VOID
+U_CATCH_GUARDS_VOID
 
 extern "C" void
 gui_var_finder_visit(struct gui_var_finder *f)
@@ -206,4 +192,4 @@ try {
 	gui_var_finder_begin(f);
 	u_var_visit(visit_on_root_enter, visit_on_root_exit, visit_on_elem, f);
 }
-G_CATCH_GUARDS_VOID
+U_CATCH_GUARDS_VOID

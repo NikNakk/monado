@@ -14,6 +14,7 @@ set(tests
     tests_deque
     tests_dead_reckoning
     tests_desktop_pose
+    tests_device_id
     tests_floor_calibration
     tests_generic_callbacks
     tests_foveation
@@ -160,6 +161,7 @@ endif()
 # For tests that require more than just aux_util, link those other libs down here.
 
 target_link_libraries(tests_cxx_wrappers PRIVATE xrt-interfaces)
+target_link_libraries(tests_device_id PRIVATE xrt-interfaces)
 target_link_libraries(tests_glue_device PRIVATE xrt-interfaces aux_glue)
 target_link_libraries(tests_foveation PRIVATE aux_foveation)
 target_link_libraries(tests_glue_blob_sink PRIVATE xrt-interfaces aux_glue)
