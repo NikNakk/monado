@@ -57,9 +57,9 @@ comp_macos_frontend_name(struct comp_macos_frontend *frontend);
 //! Capture the handoff now; promotion runs off the presented-handler thread.
 void
 comp_macos_frontend_note_present(struct comp_macos_frontend *frontend, id<MTLDrawable> drawable);
-//! A PS VR2 display, or SIMULATED_DESKTOP=1 (a window on the built-in display).
+//! A display for the head device (PS VR2 or PSVR), or SIMULATED_DESKTOP=1 (a window on the built-in display).
 bool
-comp_macos_frontend_detect(void);
+comp_macos_frontend_detect(struct comp_compositor *c);
 //! The simulated-HMD desktop window rather than a headset display.
 bool
 comp_macos_frontend_is_desktop(struct comp_macos_frontend *frontend);

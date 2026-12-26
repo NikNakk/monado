@@ -1129,7 +1129,7 @@ detect(const struct comp_target_factory *factory, struct comp_compositor *c)
 {
 	(void)factory;
 	(void)c;
-	return comp_macos_presenter_is_wsi() && comp_macos_frontend_detect();
+	return comp_macos_presenter_is_wsi() && comp_macos_frontend_detect(c);
 }
 
 bool

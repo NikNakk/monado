@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: BSL-1.0
 #include "main/comp_macos_frontend.h"
 #include "main/comp_compositor.h"
+#include "main/comp_macos_headset_display.h"
 #include "main/comp_macos_remote_layer.h"
+#include "os/os_time.h"
 #include "xrt/xrt_device.h"
 #include "util/u_desktop_input.h"
 #include "util/u_desktop_pose.h"
@@ -11,6 +13,7 @@
 #include "util/u_misc.h"
 #include "util/u_play_area.h"
 #include "util/u_room_scan_live.h"
+#include "util/u_time.h"
 #include "math/m_api.h"
 
 #import <QuartzCore/QuartzCore.h>
@@ -70,25 +73,58 @@ comp_macos_frontend_display_id(NSScreen *screen)
 }
 
 static NSScreen *
-find_psvr2_screen(struct comp_compositor *c)
+find_headset_screen(struct comp_compositor *c, enum comp_macos_headset headset, bool log)
 {
-	NSScreen *width_fallback = nil;
+	NSScreen *best = nil;
+	int best_rank = 0;
 	for (NSScreen *screen in [NSScreen screens]) {
 		CGDirectDisplayID display_id = comp_macos_frontend_display_id(screen);
-		size_t width = display_id != kCGNullDirectDisplay ? CGDisplayPixelsWide(display_id) : 0;
-		size_t height = display_id != kCGNullDirectDisplay ? CGDisplayPixelsHigh(display_id) : 0;
-		NSString *name = [screen localizedName];
-		if (c != NULL) {
-			COMP_INFO(c, "macOS display: '%s' %zux%zu", [name UTF8String], width, height);
+		if (display_id == kCGNullDirectDisplay) {
+			continue;
 		}
-		if ([name caseInsensitiveCompare:@"PS VR2"] == NSOrderedSame) {
-			return screen;
+		const struct comp_macos_display_id display = {
+		    .name = [[screen localizedName] UTF8String],
+		    .vendor = CGDisplayVendorNumber(display_id),
+		    .product = CGDisplayModelNumber(display_id),
+		    .width = CGDisplayPixelsWide(display_id),
+		};
+		if (log) {
+			COMP_INFO(c, "macOS display: '%s' (%04x:%04x) %zux%zu", display.name, display.vendor,
+			          display.product, display.width, CGDisplayPixelsHigh(display_id));
 		}
-		if (width_fallback == nil && width == 4000) {
-			width_fallback = screen;
+		int rank = comp_macos_headset_display_rank(headset, &display);
+		if (rank > best_rank) {
+			best = screen;
+			best_rank = rank;
 		}
 	}
-	return width_fallback;
+	return best;
+}
+
+/*!
+ * The PSVR's processor unit swaps its TV pass-through display for the headset's
+ * when the driver turns on VR mode, just before the compositor starts. Wait for
+ * that through CoreGraphics: NSScreen only learns of new displays from the run
+ * loop, so it must not be asked for its list until the display is there.
+ */
+static void
+wait_for_psvr_display(struct comp_compositor *c)
+{
+	const int64_t deadline = os_monotonic_get_ns() + 5 * (int64_t)U_TIME_1S_IN_NS;
+	do {
+		CGDirectDisplayID displays[16];
+		uint32_t count = 0;
+		if (CGGetActiveDisplayList(ARRAY_SIZE(displays), displays, &count) == kCGErrorSuccess) {
+			for (uint32_t i = 0; i < count; i++) {
+				if (comp_macos_display_is_psvr(CGDisplayVendorNumber(displays[i]),
+				                               CGDisplayModelNumber(displays[i]))) {
+					return;
+				}
+			}
+		}
+		os_nanosleep(50 * U_TIME_1MS_IN_NS);
+	} while (os_monotonic_get_ns() < deadline);
+	COMP_WARN(c, "The PSVR's display did not appear within 5 s of VR mode; is its HDMI cable connected?");
 }
 
 //! The built-in panel, else the main screen.
@@ -494,9 +530,13 @@ macos_frontend_select_display(struct comp_macos_frontend *cwm)
 		          [[screen localizedName] UTF8String]);
 		return screen;
 	}
-	NSScreen *screen = find_psvr2_screen(c);
+	enum comp_macos_headset headset = comp_macos_headset_from_xdev(c->xdev);
+	NSScreen *screen = find_headset_screen(c, headset, true);
 	if (screen == nil) {
-		COMP_ERROR(c, "Could not find a display named 'PS VR2' or a 4000-pixel-wide fallback");
+		COMP_ERROR(c, "Could not find a display for %s",
+		           headset == COMP_MACOS_HEADSET_PSVR    ? "the PSVR"
+		           : headset == COMP_MACOS_HEADSET_PSVR2 ? "the PS VR2"
+		                                                 : "a PS VR2 or PSVR");
 		return nil;
 	}
 	CGDirectDisplayID display_id = comp_macos_frontend_display_id(screen);
@@ -1392,10 +1432,17 @@ comp_macos_frontend_note_present(struct comp_macos_frontend *frontend, id<MTLDra
 }
 
 bool
-comp_macos_frontend_detect(void)
+comp_macos_frontend_detect(struct comp_compositor *c)
 {
 	@autoreleasepool {
-		return u_desktop_pose_enabled() || find_psvr2_screen(NULL) != nil;
+		if (u_desktop_pose_enabled()) {
+			return true;
+		}
+		enum comp_macos_headset headset = comp_macos_headset_from_xdev(c->xdev);
+		if (headset == COMP_MACOS_HEADSET_PSVR) {
+			wait_for_psvr_display(c);
+		}
+		return find_headset_screen(c, headset, false) != nil;
 	}
 }
 

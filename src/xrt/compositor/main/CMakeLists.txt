@@ -76,6 +76,7 @@ if(APPLE)
 			comp_sim_room_passthrough.h
 			comp_macos_frontend.m
 			comp_macos_frontend.h
+			comp_macos_headset_display.h
 			comp_window_macos_hosted.h
 			comp_window_macos_trace_buffer.h
 		)

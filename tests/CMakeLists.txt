@@ -113,7 +113,7 @@ endforeach()
 # Covers macOS-only code: presenter, room scan, play area and Sense calibration.
 if(APPLE)
 	add_executable(
-		tests_macos_presenter tests_macos_presenter.cpp
+		tests_macos_presenter tests_macos_presenter.cpp tests_macos_headset_display.cpp
 				      ../src/xrt/compositor/main/comp_macos_presenter.c
 		)
 	target_link_libraries(
