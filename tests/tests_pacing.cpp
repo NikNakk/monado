@@ -1220,6 +1220,21 @@ TEST_CASE("u_pacing_app automatic ASW locks to half rate only when frames miss t
 		CHECK(app.locks == 1);
 	}
 
+	SECTION("the full rate returns when the work only just fits")
+	{
+		// Like Half-Life: Alyx after loading a level: holds 90 Hz, yet a third of the frames take over a period.
+		auto tight = [](int i, bool) {
+			const double gpu_ms[] = {8.6, 9.4, 11.8, 9.0, 9.7, 11.4};
+			return AswApp::Work{1.0, gpu_ms[i % 6]};
+		};
+		CHECK(app.run(20, tight) == 0.0);
+		app.run(4, heavy);
+		CHECK(app.locks == 1);
+		app.run(6, tight);
+		CHECK(app.run(30, tight) == 0.0);
+		CHECK(app.locks == 1);
+	}
+
 	SECTION("a scene that only fits at half rate does not keep changing rate")
 	{
 		auto borderline = [](int, bool half) { return AswApp::Work{3.0, half ? 8.0 : 14.0}; };

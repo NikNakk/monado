@@ -111,16 +111,19 @@ DEBUG_GET_ONCE_BOOL_OPTION(align_predicted_display_time_to_app_period,
  * since the previous frame. The lock engages when a quarter of the last
  * ASW_LOCK_WINDOW frames were missed, which is long enough to ignore a second or
  * so of stutter from loading. It releases when the busier of the CPU and the GPU
- * would have fitted in one period for most of the last ASW_UNLOCK_WINDOW frames.
+ * would have fitted in one period for at least half of the last ASW_UNLOCK_WINDOW
+ * frames. Asking for more would trap an application that uses most of each period:
+ * one that holds the full rate can still have a third of its frames take longer,
+ * because the frames after them catch up.
  *
- * If the application starts missing again soon after a release, the next lock is
- * held for twice as long, so that borderline scenes do not keep changing rate.
+ * The release is therefore a trial. If the application starts missing again soon
+ * after it, the next lock is held for twice as long, so that borderline scenes do
+ * not keep changing rate.
  */
 #define ASW_LOCK_WINDOW (240)   // About 2.7 seconds at 90 Hz.
 #define ASW_UNLOCK_WINDOW (120) // The same time at half rate.
 #define ASW_LOCK_MISSED (ASW_LOCK_WINDOW / 4)
-#define ASW_UNLOCK_FITTING ((ASW_UNLOCK_WINDOW * 4) / 5)
-#define ASW_UNLOCK_PERIOD_PERCENT (90)
+#define ASW_UNLOCK_FITTING (ASW_UNLOCK_WINDOW / 2)
 #define ASW_MIN_HOLD_NS (2 * (int64_t)U_TIME_1S_IN_NS)
 #define ASW_MAX_HOLD_NS (64 * (int64_t)U_TIME_1S_IN_NS)
 #define ASW_RELOCK_SOON_NS (10 * (int64_t)U_TIME_1S_IN_NS)
@@ -617,7 +620,7 @@ asw_auto_update(struct pacing_app *pa, const struct u_pa_frame *f)
 		int64_t gpu_ns = f->when.gpu_done_ns - f->when.delivered_ns;
 		int64_t busiest_ns = cpu_ns > gpu_ns ? cpu_ns : gpu_ns;
 		busiest_ns = pa->asw.loop_ns > busiest_ns ? pa->asw.loop_ns : busiest_ns;
-		asw_push(pa, ASW_UNLOCK_WINDOW, busiest_ns < (period_ns * ASW_UNLOCK_PERIOD_PERCENT) / 100);
+		asw_push(pa, ASW_UNLOCK_WINDOW, busiest_ns < period_ns);
 
 		if (pa->asw.count == ASW_UNLOCK_WINDOW && pa->asw.set_count >= ASW_UNLOCK_FITTING &&
 		    when_ns - pa->asw.changed_ns >= pa->asw.hold_ns) {
