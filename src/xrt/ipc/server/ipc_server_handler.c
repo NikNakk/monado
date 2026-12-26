@@ -769,7 +769,7 @@ ipc_handle_space_create_semantic_ids(volatile struct ipc_client_state *ics,
 			break;                                                                                         \
 		}                                                                                                      \
 		uint32_t id = 0;                                                                                       \
-		xrt_result_t xret = ipc_server_objects_get_xspc_id_or_add(ics, xso->semantic.NAME, &id);               \
+		xrt_result_t xret = ipc_server_objects_add_xspc(ics, xso->semantic.NAME, &id);                         \
 		if (xret != XRT_SUCCESS) {                                                                             \
 			break;                                                                                         \
 		}                                                                                                      \
@@ -805,19 +805,10 @@ ipc_handle_space_create_offset(volatile struct ipc_client_state *ics,
 		return xret;
 	}
 
-	uint32_t space_id = UINT32_MAX;
-	xret = ipc_server_objects_get_xspc_id_or_add(ics, xs, &space_id);
-
-	// Track space grabs a reference, or it errors and we don't want to keep it around.
+	xret = ipc_server_objects_add_xspc(ics, xs, out_space_id);
 	xrt_space_reference(&xs, NULL);
 
-	if (xret != XRT_SUCCESS) {
-		return xret;
-	}
-
-	*out_space_id = space_id;
-
-	return XRT_SUCCESS;
+	return xret;
 }
 
 xrt_result_t
@@ -839,17 +830,8 @@ ipc_handle_space_create_pose(volatile struct ipc_client_state *ics,
 		return xret;
 	}
 
-	uint32_t space_id = UINT32_MAX;
-	xret = ipc_server_objects_get_xspc_id_or_add(ics, xs, &space_id);
-
-	// Track space grabs a reference, or it errors and we don't want to keep it around.
+	xret = ipc_server_objects_add_xspc(ics, xs, out_space_id);
 	xrt_space_reference(&xs, NULL);
-
-	if (xret != XRT_SUCCESS) {
-		return xret;
-	}
-
-	*out_space_id = space_id;
 
 	return xret;
 }

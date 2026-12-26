@@ -139,7 +139,7 @@ blubur_s1_hmd_get_tracked_pose(struct xrt_device *xdev,
 	struct blubur_s1_hmd *hmd = blubur_s1_hmd(xdev);
 
 	if (name != XRT_INPUT_GENERIC_HEAD_POSE) {
-		return XRT_ERROR_INPUT_UNSUPPORTED;
+		return XRT_ERROR_POSE_NOT_SUPPORTED;
 	}
 
 	m_relation_history_get(hmd->relation_history, at_timestamp_ns, out_relation);

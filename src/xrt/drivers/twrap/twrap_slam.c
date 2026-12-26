@@ -94,7 +94,7 @@ twrap_slam_get_tracked_pose(struct xrt_device *xdev,
 
 	if (name != XRT_INPUT_GENERIC_TRACKER_POSE) {
 		U_LOG_XDEV_UNSUPPORTED_INPUT(&dx->base, dx->log_level, name);
-		return XRT_ERROR_INPUT_UNSUPPORTED;
+		return XRT_ERROR_POSE_NOT_SUPPORTED;
 	}
 #ifdef XRT_FEATURE_SLAM
 	if (!dx->use_3dof) {

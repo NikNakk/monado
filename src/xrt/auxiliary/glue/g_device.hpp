@@ -11,9 +11,11 @@
 #pragma once
 
 #include "xrt/xrt_device.h"
+#include "util/u_catch_guard.hpp"
 #include "util/u_device.h"
 #include "util/u_device_id.h"
-#include "g_catch_guard.hpp"
+#include "util/u_pinned.hpp"
+
 #include "g_traits.hpp"
 
 #include <type_traits>
@@ -110,7 +112,7 @@ struct DeviceFunctions
  * are installed, so `T` only has to implement C++ methods for the features it
  * turns on.
  */
-template <class T, DeviceFunctions functions> class DeviceBase
+template <class T, DeviceFunctions functions> class DeviceBase : public xrt::auxiliary::util::Pinned
 {
 public: // Members
 	/*!
@@ -273,7 +275,7 @@ private: // Functions
 	try {
 		return GET(xdev).updateInputs();
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	getTrackedPoseWrap(struct xrt_device *xdev,
@@ -283,7 +285,7 @@ private: // Functions
 	try {
 		return GET(xdev).getTrackedPose(name, at_timestamp_ns, out_relation);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	getHandTrackingWrap(struct xrt_device *xdev,
@@ -294,7 +296,7 @@ private: // Functions
 	try {
 		return GET(xdev).getHandTracking(name, desired_timestamp_ns, out_value, out_timestamp_ns);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	getFaceTrackingWrap(struct xrt_device *xdev,
@@ -304,14 +306,14 @@ private: // Functions
 	try {
 		return GET(xdev).getFaceTracking(facial_expression_type, at_timestamp_ns, out_value);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	getFaceCalibrationStateAndroidWrap(struct xrt_device *xdev, bool *out_face_is_calibrated) noexcept
 	try {
 		return GET(xdev).getFaceCalibrationStateAndroid(out_face_is_calibrated);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	getBodySkeletonWrap(struct xrt_device *xdev,
@@ -320,7 +322,7 @@ private: // Functions
 	try {
 		return GET(xdev).getBodySkeleton(body_tracking_type, out_value);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	getBodyJointsWrap(struct xrt_device *xdev,
@@ -330,35 +332,35 @@ private: // Functions
 	try {
 		return GET(xdev).getBodyJoints(body_tracking_type, desired_timestamp_ns, out_value);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	resetBodyTrackingCalibrationMetaWrap(struct xrt_device *xdev) noexcept
 	try {
 		return GET(xdev).resetBodyTrackingCalibrationMeta();
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	setBodyTrackingCalibrationOverrideMetaWrap(struct xrt_device *xdev, float new_body_height) noexcept
 	try {
 		return GET(xdev).setBodyTrackingCalibrationOverrideMeta(new_body_height);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	setOutputWrap(struct xrt_device *xdev, enum xrt_output_name name, const struct xrt_output_value *value) noexcept
 	try {
 		return GET(xdev).setOutput(name, value);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	getOutputLimitsWrap(struct xrt_device *xdev, struct xrt_output_limits *limits) noexcept
 	try {
 		return GET(xdev).getOutputLimits(limits);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	beginPlaneDetectionExtWrap(struct xrt_device *xdev,
@@ -368,14 +370,14 @@ private: // Functions
 	try {
 		return GET(xdev).beginPlaneDetectionExt(begin_info, plane_detection_id, out_plane_detection_id);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	destroyPlaneDetectionExtWrap(struct xrt_device *xdev, uint64_t plane_detection_id) noexcept
 	try {
 		return GET(xdev).destroyPlaneDetectionExt(plane_detection_id);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	getPlaneDetectionStateExtWrap(struct xrt_device *xdev,
@@ -384,7 +386,7 @@ private: // Functions
 	try {
 		return GET(xdev).getPlaneDetectionStateExt(plane_detection_id, out_state);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	getPlaneDetectionsExtWrap(struct xrt_device *xdev,
@@ -393,7 +395,7 @@ private: // Functions
 	try {
 		return GET(xdev).getPlaneDetectionsExt(plane_detection_id, out_detections);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	getViewPosesWrap(struct xrt_device *xdev,
@@ -408,7 +410,7 @@ private: // Functions
 		return GET(xdev).getViewPoses(default_eye_relation, at_timestamp_ns, view_type, view_count,
 		                              out_head_relation, out_fovs, out_poses);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	computeDistortionWrap(
@@ -416,7 +418,7 @@ private: // Functions
 	try {
 		return GET(xdev).computeDistortion(view, u, v, out_result);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	getVisibilityMaskWrap(struct xrt_device *xdev,
@@ -426,7 +428,7 @@ private: // Functions
 	try {
 		return GET(xdev).getVisibilityMask(type, view_index, out_mask);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	refSpaceUsageWrap(struct xrt_device *xdev,
@@ -436,7 +438,7 @@ private: // Functions
 	try {
 		return GET(xdev).refSpaceUsage(type, name, used);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	isFormFactorAvailableWrap(struct xrt_device *xdev,
@@ -445,28 +447,28 @@ private: // Functions
 	try {
 		return GET(xdev).isFormFactorAvailable(form_factor, out_available);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	getBatteryStatusWrap(struct xrt_device *xdev, bool *out_present, bool *out_charging, float *out_charge) noexcept
 	try {
 		return GET(xdev).getBatteryStatus(out_present, out_charging, out_charge);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	getBrightnessWrap(struct xrt_device *xdev, float *out_brightness) noexcept
 	try {
 		return GET(xdev).getBrightness(out_brightness);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	setBrightnessWrap(struct xrt_device *xdev, float brightness, bool relative) noexcept
 	try {
 		return GET(xdev).setBrightness(brightness, relative);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	getCompositorInfoWrap(struct xrt_device *xdev,
@@ -475,35 +477,35 @@ private: // Functions
 	try {
 		return GET(xdev).getCompositorInfo(mode, out_info);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	beginFeatureWrap(struct xrt_device *xdev, enum xrt_device_feature_type type) noexcept
 	try {
 		return GET(xdev).beginFeature(type);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	endFeatureWrap(struct xrt_device *xdev, enum xrt_device_feature_type type) noexcept
 	try {
 		return GET(xdev).endFeature(type);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	notifyChiralityWrap(struct xrt_device *xdev, bool has_chirality, enum xrt_hand chirality) noexcept
 	try {
 		return GET(xdev).notifyChirality(has_chirality, chirality);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static void
 	destroyDeviceWrap(struct xrt_device *xdev) noexcept
 	try {
 		T::destroyDevice(xdev);
 	}
-	G_CATCH_GUARDS_VOID
+	U_CATCH_GUARDS_VOID
 
 
 #undef GET

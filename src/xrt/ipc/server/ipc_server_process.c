@@ -191,10 +191,9 @@ teardown_all(struct ipc_server *s)
 	ipc_server_passthrough_share_fini(s);
 #endif
 
-	xrt_syscomp_destroy(&s->xsysc);
-
-	xrt_space_overseer_destroy(&s->xso);
-	xrt_system_devices_destroy(&s->xsysd);
+	s->xsysc = NULL;
+	s->xso = NULL;
+	s->xsysd = NULL;
 	xrt_system_destroy(&s->xsys);
 
 	xrt_instance_destroy(&s->xinst);

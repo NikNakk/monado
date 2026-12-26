@@ -14,6 +14,7 @@
 #include "util/u_floor_calibration.h"
 #include "util/u_tracking_origin.h"
 #include "b_space_overseer.h"
+#include "b_system_context.h"
 
 #include "catch_amalgamated.hpp"
 
@@ -134,7 +135,7 @@ fake_get_tracked_pose(struct xrt_device *xdev, enum xrt_input_name name, int64_t
 	auto *head = reinterpret_cast<FakeHead *>(xdev);
 	*out = XRT_SPACE_RELATION_ZERO;
 	if (name != XRT_INPUT_GENERIC_HEAD_POSE) {
-		return XRT_ERROR_INPUT_UNSUPPORTED;
+		return XRT_ERROR_POSE_NOT_SUPPORTED;
 	}
 	out->pose = head->pose;
 	if (!head->tracked) {
@@ -194,7 +195,10 @@ TEST_CASE("Floor calibration sets the managed STAGE from the head")
 	struct xrt_device *xdevs[] = {&head.base};
 
 	struct xrt_session_event_sink sink = {null_push};
-	struct b_space_overseer *uso = b_space_overseer_create(&sink);
+	b_system_context bsctx = {};
+	REQUIRE(b_system_context_init(&bsctx));
+	b_space_overseer *uso = nullptr;
+	REQUIRE(b_space_overseer_create(&bsctx.base, &sink, &uso) == XRT_SUCCESS);
 	struct xrt_pose local_offset = XRT_POSE_IDENTITY;
 	b_space_overseer_legacy_setup(uso, xdevs, 1, &head.base, &local_offset, false, true);
 	auto *xso = reinterpret_cast<struct xrt_space_overseer *>(uso);
@@ -268,7 +272,7 @@ TEST_CASE("Floor calibration sets the managed STAGE from the head")
 		CHECK(stage.position.y == Catch::Approx(-1.1f));
 	}
 
-	xrt_space_overseer_destroy(&xso);
+	b_system_context_fini(&bsctx);
 }
 
 
@@ -278,7 +282,10 @@ TEST_CASE("Stage recenter preserves the floor and updates running spaces")
 	init_fake_head(head);
 	struct xrt_device *devices[] = {&head.base};
 	struct xrt_session_event_sink sink = {null_push};
-	struct b_space_overseer *uso = b_space_overseer_create(&sink);
+	b_system_context bsctx = {};
+	REQUIRE(b_system_context_init(&bsctx));
+	b_space_overseer *uso = nullptr;
+	REQUIRE(b_space_overseer_create(&bsctx.base, &sink, &uso) == XRT_SUCCESS);
 	struct xrt_pose identity = XRT_POSE_IDENTITY;
 	b_space_overseer_legacy_setup(uso, devices, 1, &head.base, &identity, false, true);
 	auto *xso = reinterpret_cast<struct xrt_space_overseer *>(uso);
@@ -322,7 +329,7 @@ TEST_CASE("Stage recenter preserves the floor and updates running spaces")
 	CHECK(u_stage_recenter(xso, &head.base, 4, 0.0f) == XRT_ERROR_POSE_NOT_ACTIVE);
 	xrt_space_reference(&local, nullptr);
 	xrt_space_reference(&floor, nullptr);
-	xrt_space_overseer_destroy(&xso);
+	b_system_context_fini(&bsctx);
 }
 
 TEST_CASE("Stage recenter with an eye height re-measures the floor")
@@ -331,7 +338,10 @@ TEST_CASE("Stage recenter with an eye height re-measures the floor")
 	init_fake_head(head);
 	struct xrt_device *devices[] = {&head.base};
 	struct xrt_session_event_sink sink = {null_push};
-	struct b_space_overseer *uso = b_space_overseer_create(&sink);
+	b_system_context bsctx = {};
+	REQUIRE(b_system_context_init(&bsctx));
+	b_space_overseer *uso = nullptr;
+	REQUIRE(b_space_overseer_create(&bsctx.base, &sink, &uso) == XRT_SUCCESS);
 	struct xrt_pose identity = XRT_POSE_IDENTITY;
 	b_space_overseer_legacy_setup(uso, devices, 1, &head.base, &identity, false, true);
 	auto *xso = reinterpret_cast<struct xrt_space_overseer *>(uso);
@@ -359,7 +369,7 @@ TEST_CASE("Stage recenter with an eye height re-measures the floor")
 	CHECK(floor_in_root.pose.position.y == Catch::Approx(0.5f - 1.72f));
 	xrt_space_reference(&local, nullptr);
 	xrt_space_reference(&floor, nullptr);
-	xrt_space_overseer_destroy(&xso);
+	b_system_context_fini(&bsctx);
 }
 
 TEST_CASE("Stage recenter long press fires once and resets on release or disconnection")
@@ -405,7 +415,10 @@ TEST_CASE("Floor calibration holds the input lock only around head input updates
 	};
 	struct xrt_device *xdevs[] = {&head.base};
 	struct xrt_session_event_sink sink = {null_push};
-	struct b_space_overseer *uso = b_space_overseer_create(&sink);
+	b_system_context bsctx = {};
+	REQUIRE(b_system_context_init(&bsctx));
+	b_space_overseer *uso = nullptr;
+	REQUIRE(b_space_overseer_create(&bsctx.base, &sink, &uso) == XRT_SUCCESS);
 	struct xrt_pose identity = XRT_POSE_IDENTITY;
 	b_space_overseer_legacy_setup(uso, xdevs, 1, &head.base, &identity, false, true);
 	auto *xso = reinterpret_cast<struct xrt_space_overseer *>(uso);
@@ -427,7 +440,7 @@ TEST_CASE("Floor calibration holds the input lock only around head input updates
 
 	os_mutex_destroy(&lock);
 	g_probe_lock = nullptr;
-	xrt_space_overseer_destroy(&xso);
+	b_system_context_fini(&bsctx);
 }
 
 TEST_CASE("LOCAL recenter moves shared and per-application local spaces")
@@ -436,7 +449,10 @@ TEST_CASE("LOCAL recenter moves shared and per-application local spaces")
 	init_fake_head(head);
 	struct xrt_device *devices[] = {&head.base};
 	struct xrt_session_event_sink sink = {null_push};
-	struct b_space_overseer *uso = b_space_overseer_create(&sink);
+	b_system_context bsctx = {};
+	REQUIRE(b_system_context_init(&bsctx));
+	b_space_overseer *uso = nullptr;
+	REQUIRE(b_space_overseer_create(&bsctx.base, &sink, &uso) == XRT_SUCCESS);
 	struct xrt_pose identity = XRT_POSE_IDENTITY;
 	b_space_overseer_legacy_setup(uso, devices, 1, &head.base, &identity, false, true);
 	auto *xso = reinterpret_cast<struct xrt_space_overseer *>(uso);
@@ -478,5 +494,5 @@ TEST_CASE("LOCAL recenter moves shared and per-application local spaces")
 	CHECK(floor_in_root.pose.position.y == Catch::Approx(-1.35f).margin(1e-5));
 	CHECK(floor_in_root.pose.position.z == Catch::Approx(-3.0f).margin(1e-5));
 
-	xrt_space_overseer_destroy(&xso);
+	b_system_context_fini(&bsctx);
 }

@@ -1,5 +1,5 @@
 // Copyright 2023-2024, Collabora, Ltd.
-// Copyright 2025, NVIDIA CORPORATION.
+// Copyright 2025-2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -97,6 +97,8 @@ struct gfx_mesh_view_data
 {
 	struct xrt_pose src_pose;
 	struct xrt_fov src_fov;
+	struct xrt_pose new_pose_scanout_begin;
+	struct xrt_pose new_pose_scanout_end;
 	struct xrt_normalized_rect src_norm_rect;
 	VkSampler src_sampler;
 	VkImageView src_image_view;
@@ -157,6 +159,8 @@ gfx_mesh_add_view(struct gfx_mesh_data *md,
                   uint32_t view_index,
                   const struct xrt_pose *src_pose,
                   const struct xrt_fov *src_fov,
+                  const struct xrt_pose *new_pose_scanout_begin,
+                  const struct xrt_pose *new_pose_scanout_end,
                   const struct xrt_normalized_rect *src_norm_rect,
                   VkSampler src_sampler,
                   VkImageView src_image_view,
@@ -164,6 +168,8 @@ gfx_mesh_add_view(struct gfx_mesh_data *md,
 {
 	md->views[view_index].src_pose = *src_pose;
 	md->views[view_index].src_fov = *src_fov;
+	md->views[view_index].new_pose_scanout_begin = *new_pose_scanout_begin;
+	md->views[view_index].new_pose_scanout_end = *new_pose_scanout_end;
 	md->views[view_index].src_norm_rect = *src_norm_rect;
 	md->views[view_index].src_sampler = src_sampler;
 	md->views[view_index].src_image_view = src_image_view;
@@ -624,17 +630,17 @@ crg_distortion_common(struct render_gfx *render,
 		if (do_timewarp) {
 			data.pre_transform = d->views[i].pre_transform;
 
-			render_calc_time_warp_matrix(              //
-			    &md->views[i].src_pose,                //
-			    &md->views[i].src_fov,                 //
-			    &d->views[i].world_pose_scanout_begin, //
-			    &data.transform_scanout_begin);        //
+			render_calc_time_warp_matrix(             //
+			    &md->views[i].src_pose,               //
+			    &md->views[i].src_fov,                //
+			    &md->views[i].new_pose_scanout_begin, //
+			    &data.transform_scanout_begin);       //
 
-			render_calc_time_warp_matrix(            //
-			    &md->views[i].src_pose,              //
-			    &md->views[i].src_fov,               //
-			    &d->views[i].world_pose_scanout_end, //
-			    &data.transform_scanout_end);        //
+			render_calc_time_warp_matrix(           //
+			    &md->views[i].src_pose,             //
+			    &md->views[i].src_fov,              //
+			    &md->views[i].new_pose_scanout_end, //
+			    &data.transform_scanout_end);       //
 		}
 
 		if (md->views[i].inset_image_view != VK_NULL_HANDLE) {
@@ -657,7 +663,7 @@ crg_distortion_common(struct render_gfx *render,
 			data.projection_depth.near_z = dd->near_z;
 			data.projection_depth.far_z = dd->far_z;
 			data.new_origin.val =
-			    new_origin_in_source_view(&md->views[i].src_pose, &d->views[i].world_pose_scanout_begin);
+			    new_origin_in_source_view(&md->views[i].src_pose, &md->views[i].new_pose_scanout_begin);
 			second_sampler = md->views[i].depth_sampler;
 			second_image_view = md->views[i].depth_image_view;
 		}
@@ -729,15 +735,17 @@ crg_distortion_after_squash(struct render_gfx *render, const struct comp_render_
 		VkImageView src_image_view = d->views[i].squash_as_src.sample_view;
 		struct xrt_normalized_rect src_norm_rect = d->views[i].squash_as_src.norm_rect;
 
-		gfx_mesh_add_view(         //
-		    &md,                   //
-		    i,                     // view_index
-		    &src_pose,             //
-		    &src_fov,              //
-		    &src_norm_rect,        //
-		    clamp_to_border_black, // src_sampler
-		    src_image_view,        //
-		    NULL);                 // src_foveation, the squashed image is not foveated
+		gfx_mesh_add_view(                         //
+		    &md,                                   //
+		    i,                                     // view_index
+		    &src_pose,                             //
+		    &src_fov,                              //
+		    &d->views[i].world_pose_scanout_begin, // new_pose_scanout_begin
+		    &d->views[i].world_pose_scanout_end,   // new_pose_scanout_end
+		    &src_norm_rect,                        //
+		    clamp_to_border_black,                 // src_sampler
+		    src_image_view,                        //
+		    NULL);                                 // src_foveation, the squashed image is not foveated
 	}
 
 	crg_distortion_common( //
@@ -774,15 +782,17 @@ crg_distortion_quad_fast_path(struct render_gfx *render,
 			i_rect.h = -i_rect.h;
 		}
 
-		gfx_mesh_add_view(                                                     //
-		    &md,                                                               //
-		    i,                                                                 //
-		    &cv->pose,                                                         //
-		    &cv->fov,                                                          //
-		    &c_rect,                                                           //
-		    clamp_to_border_black,                                             //
-		    get_image_view(c_image, context->data.flags, cv->sub.array_index), //
-		    NULL);                                                             // no foveation
+		gfx_mesh_add_view(                                                                                    //
+		    &md,                                                                                              //
+		    i,                                                                                                //
+		    &cv->pose,                                                                                        //
+		    &cv->fov,                                                                                         //
+		    get_layer_new_pose(&context->data, &d->views[i].eye_pose, &d->views[i].world_pose_scanout_begin), //
+		    get_layer_new_pose(&context->data, &d->views[i].eye_pose, &d->views[i].world_pose_scanout_end),   //
+		    &c_rect,                                                                                          //
+		    clamp_to_border_black,                                                                            //
+		    get_image_view(c_image, context->data.flags, cv->sub.array_index),                                //
+		    NULL); // no foveation
 		md.views[i].inset_fov = iv->fov;
 		md.views[i].inset_norm_rect = i_rect;
 		md.views[i].inset_sampler = clamp_to_border_black;
@@ -822,6 +832,11 @@ crg_distortion_fast_path(struct render_gfx *render,
 		src_norm_rect = vds[i]->sub.norm_rect;
 		VkImageView src_image_view = get_image_view(image, data->flags, array_index);
 
+		const struct xrt_pose *new_pose_scanout_begin =
+		    get_layer_new_pose(data, &d->views[i].eye_pose, &d->views[i].world_pose_scanout_begin);
+		const struct xrt_pose *new_pose_scanout_end =
+		    get_layer_new_pose(data, &d->views[i].eye_pose, &d->views[i].world_pose_scanout_end);
+
 		if (data->flip_y) {
 			src_norm_rect.y += src_norm_rect.h;
 			src_norm_rect.h = -src_norm_rect.h;
@@ -832,6 +847,8 @@ crg_distortion_fast_path(struct render_gfx *render,
 		    i,                           // view_index
 		    &src_pose,                   // src_pose
 		    &src_fov,                    // src_fov
+		    new_pose_scanout_begin,      // new_pose_scanout_begin
+		    new_pose_scanout_end,        // new_pose_scanout_end
 		    &src_norm_rect,              // src_norm_rect
 		    clamp_to_border_black,       // src_sampler
 		    src_image_view,              // src_image_view
@@ -885,7 +902,7 @@ crg_distortion_fast_path(struct render_gfx *render,
 			e->color_norm_rect = md.views[i].src_norm_rect;
 			e->src_pose = md.views[i].src_pose;
 			e->src_fov = md.views[i].src_fov;
-			e->target_pose = d->views[i].world_pose_scanout_begin;
+			e->target_pose = md.views[i].new_pose_scanout_begin;
 			e->target_fov = md.views[i].src_fov;
 			e->target_extent.width = d->views[i].target.viewport_data.w;
 			e->target_extent.height = d->views[i].target.viewport_data.h;
@@ -895,7 +912,7 @@ crg_distortion_fast_path(struct render_gfx *render,
 			struct xrt_normalized_rect full_rect = {0.0f, 0.0f, 1.0f, 1.0f};
 			for (uint32_t i = 0; i < 2; ++i) {
 				md.views[i].src_image_view = warped_views[i];
-				md.views[i].src_pose = d->views[i].world_pose_scanout_begin;
+				md.views[i].src_pose = md.views[i].new_pose_scanout_begin;
 				md.views[i].src_norm_rect = full_rect;
 			}
 		}
@@ -935,7 +952,7 @@ crg_distortion_fast_path(struct render_gfx *render,
 			e->depth_extent.height = (uint32_t)dvd->sub.rect.extent.h;
 			e->src_pose = md.views[i].src_pose;
 			e->src_fov = md.views[i].src_fov;
-			e->target_pose = d->views[i].world_pose_scanout_begin;
+			e->target_pose = md.views[i].new_pose_scanout_begin;
 			e->target_fov = md.views[i].src_fov;
 			e->target_extent.width = d->views[i].target.viewport_data.w;
 			e->target_extent.height = d->views[i].target.viewport_data.h;
@@ -945,7 +962,7 @@ crg_distortion_fast_path(struct render_gfx *render,
 			struct xrt_normalized_rect full_rect = {0.0f, 0.0f, 1.0f, 1.0f};
 			for (uint32_t i = 0; i < 2; ++i) {
 				md.views[i].src_image_view = warped_views[i];
-				md.views[i].src_pose = d->views[i].world_pose_scanout_begin;
+				md.views[i].src_pose = md.views[i].new_pose_scanout_begin;
 				md.views[i].src_norm_rect = full_rect;
 				md.views[i].depth_image_view = VK_NULL_HANDLE;
 				md.views[i].depth_sampler = VK_NULL_HANDLE;

@@ -1,4 +1,5 @@
 // Copyright 2026, Beyley Cardellio
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -11,7 +12,9 @@
 
 #include "tracking/t_constellation.h"
 
-#include "g_catch_guard.hpp"
+#include "util/u_catch_guard.hpp"
+#include "util/u_pinned.hpp"
+
 #include "g_traits.hpp"
 
 #include <type_traits>
@@ -34,7 +37,7 @@ namespace xrt::util {
  *
  * Exceptions thrown from `pushBlobs` are caught and logged.
  */
-template <class T> class BlobSinkBase
+template <class T> class BlobSinkBase : public xrt::auxiliary::util::Pinned
 {
 public: // Methods
 	BlobSinkBase() noexcept
@@ -106,14 +109,14 @@ private: // Functions
 	try {
 		GET(sink).pushBlobs(*observation);
 	}
-	G_CATCH_GUARDS_VOID
+	U_CATCH_GUARDS_VOID
 
 	static void
 	destroyBlobSinkWrap(struct t_blob_sink *sink) noexcept
 	try {
 		T::destroyBlobSink(sink);
 	}
-	G_CATCH_GUARDS_VOID
+	U_CATCH_GUARDS_VOID
 
 #undef GET
 };

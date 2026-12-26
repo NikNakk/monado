@@ -17,6 +17,7 @@
 
 #include "os/os_time.h"
 #include "b_space_overseer.h"
+#include "b_system_context.h"
 
 #include "catch_amalgamated.hpp"
 
@@ -28,16 +29,21 @@ namespace {
 
 struct Fixture
 {
+	b_system_context bsctx = {};
 	xrt_space_overseer *xso = nullptr;
 
 	Fixture()
 	{
-		xso = (xrt_space_overseer *)b_space_overseer_create(nullptr);
+		REQUIRE(b_system_context_init(&bsctx));
+		b_space_overseer *uso = nullptr;
+		REQUIRE(b_space_overseer_create(&bsctx.base, nullptr, &uso) == XRT_SUCCESS);
+		xso = (xrt_space_overseer *)uso;
 	}
 
 	~Fixture()
 	{
-		xrt_space_overseer_destroy(&xso);
+		xso = nullptr;
+		b_system_context_fini(&bsctx);
 	}
 };
 
@@ -182,6 +188,39 @@ TEST_CASE("add_tracking_origin")
 		init_device(xdev, &attachable);
 		CHECK(xrt_space_overseer_attach_device(f.xso, &xdev, f.xso->semantic.root) ==
 		      XRT_ERROR_DEVICE_NOT_ATTACHABLE);
+	}
+
+	SECTION("re-attaching drops old pose space outside of lock")
+	{
+		xrt_tracking_origin parent_xto;
+		init_origin(parent_xto, XRT_TRACKING_TYPE_EXTERNAL_SLAM, make_pose(0.0f, 0.0f, 0.0f));
+		REQUIRE(xrt_space_overseer_add_tracking_origin(f.xso, &parent_xto) == XRT_SUCCESS);
+
+		xrt_device parent_dev;
+		init_device(parent_dev, &parent_xto);
+		REQUIRE(xrt_space_overseer_add_device(f.xso, &parent_dev) == XRT_SUCCESS);
+
+		xrt_space *pose_xs = nullptr;
+		REQUIRE(xrt_space_overseer_create_pose_space(f.xso, &parent_dev, XRT_INPUT_GENERIC_TRACKER_POSE,
+		                                             &pose_xs) == XRT_SUCCESS);
+
+		xrt_tracking_origin attachable;
+		init_origin(attachable, XRT_TRACKING_TYPE_ATTACHABLE, make_pose(0.0f, 0.0f, 0.0f));
+		REQUIRE(xrt_space_overseer_add_tracking_origin(f.xso, &attachable) == XRT_SUCCESS);
+
+		xrt_device child_dev;
+		init_device(child_dev, &attachable);
+		REQUIRE(xrt_space_overseer_add_device(f.xso, &child_dev) == XRT_SUCCESS);
+
+		// Attach to pose_xs and drop our ref so the link owns the last ref.
+		REQUIRE(xrt_space_overseer_attach_device(f.xso, &child_dev, pose_xs) == XRT_SUCCESS);
+		xrt_space_reference(&pose_xs, nullptr);
+
+		// Re-attaching destroys pose_xs; must not self-deadlock on uso->lock.
+		CHECK(xrt_space_overseer_attach_device(f.xso, &child_dev, f.xso->semantic.root) == XRT_SUCCESS);
+
+		CHECK(xrt_space_overseer_remove_device(f.xso, &child_dev) == XRT_SUCCESS);
+		CHECK(xrt_space_overseer_remove_device(f.xso, &parent_dev) == XRT_SUCCESS);
 	}
 }
 
@@ -421,10 +460,11 @@ height_in_root(struct xrt_space_overseer *xso, struct xrt_space *space)
 }
 
 struct xrt_space_overseer *
-create_overseer(CountingSink &sink, bool per_app_local_spaces)
+create_overseer(b_system_context &bsctx, CountingSink &sink, bool per_app_local_spaces)
 {
 	sink.base.push_event = push_event;
-	struct b_space_overseer *uso = b_space_overseer_create(&sink.base);
+	b_space_overseer *uso = nullptr;
+	REQUIRE(b_space_overseer_create(&bsctx.base, &sink.base, &uso) == XRT_SUCCESS);
 	struct xrt_pose local_offset = XRT_POSE_IDENTITY;
 	local_offset.position.y = 1.6f;
 	// No devices or head: the stage is managed by the overseer.
@@ -440,7 +480,9 @@ TEST_CASE("Floor calibration of a managed stage moves LOCAL_FLOOR")
 		DYNAMIC_SECTION("per-app local spaces: " << per_app)
 		{
 			CountingSink sink;
-			struct xrt_space_overseer *xso = create_overseer(sink, per_app);
+			b_system_context bsctx = {};
+			REQUIRE(b_system_context_init(&bsctx));
+			struct xrt_space_overseer *xso = create_overseer(bsctx, sink, per_app);
 
 			// An application created before the calibration.
 			struct xrt_space *local = nullptr;
@@ -471,7 +513,7 @@ TEST_CASE("Floor calibration of a managed stage moves LOCAL_FLOOR")
 			xrt_space_reference(&later_local, nullptr);
 			xrt_space_reference(&local_floor, nullptr);
 			xrt_space_reference(&local, nullptr);
-			xrt_space_overseer_destroy(&xso);
+			b_system_context_fini(&bsctx);
 		}
 	}
 }

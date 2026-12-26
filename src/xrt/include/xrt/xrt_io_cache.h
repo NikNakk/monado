@@ -13,6 +13,7 @@
 #include "xrt/xrt_results.h"
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_limits.h"
+#include "xrt/xrt_tracking.h"
 
 
 #ifdef __cplusplus
@@ -50,8 +51,14 @@ struct xrt_io_cache_device
 	//! Human-readable device name string.
 	XRT_ALIGNAS(8) char str[XRT_DEVICE_NAME_LEN];
 
+	//! Human-readable device serial string.
+	XRT_ALIGNAS(8) char serial[XRT_DEVICE_NAME_LEN];
+
 	//! Device name enum.
 	enum xrt_device_name name;
+
+	//! Device type enum.
+	enum xrt_device_type type;
 
 	//! Index of this device's first input in the flattened input array.
 	uint32_t first_input;
@@ -67,6 +74,24 @@ struct xrt_io_cache_device
 	//! Ordered service-selected fallback profiles in xrt_io_cache_info::binding_profiles.
 	uint32_t first_binding_profile;
 	uint32_t binding_profile_count;
+
+	//! Index into the tracking origin list that this device's tracking origin lies at.
+	uint32_t tracking_origin;
+};
+
+/*!
+ * Per-tracking-origin entry describing details on a device's tracking origin.
+ */
+struct xrt_io_cache_tracking_origin
+{
+	//! Unique identifier for this tracking origin.
+	struct xrt_tracking_origin_id id;
+
+	//! Human-readable tracking origin name.
+	XRT_ALIGNAS(8) char name[XRT_TRACKING_NAME_LEN];
+
+	//! The type of the tracking origin.
+	enum xrt_tracking_type type;
 };
 
 /*!
@@ -79,13 +104,15 @@ struct xrt_io_cache_device
  *
  * The @ref head, @ref eyes, @ref left, @ref right and @ref gamepad fields
  * describe the current role assignment as indices into @ref devices (mirroring
- * how @ref xrt_system_roles indexes into @ref xrt_system_devices::static_xdevs).
+ * how @ref xrt_system_roles indexes into @ref xrt_system_devices::static_xdevs),
+ * and @ref left_profile, @ref right_profile and @ref gamepad_profile carry the
+ * optional per-role interaction profile overrides from @ref xrt_system_roles.
  * They let a consumer resolve interaction profiles for the top-level user paths
  * without touching any @ref xrt_device. The controller roles (left, right,
- * gamepad) are dynamic; the head and eyes roles are static but duplicated here
- * for convenience so that a consumer can resolve every top-level path purely
- * from the cache. A change to a dynamic role assignment also bumps
- * @ref generation_id.
+ * gamepad) and their profile overrides are dynamic; the head and eyes roles are
+ * static but duplicated here for convenience so that a consumer can resolve
+ * every top-level path purely from the cache. A change to a dynamic role
+ * assignment or profile override also bumps @ref generation_id.
  *
  * @ingroup xrt_iface
  */
@@ -93,7 +120,8 @@ struct xrt_io_cache_info
 {
 	/*!
 	 * Monotonically increasing layout generation; changes when devices,
-	 * their input/output counts, or the role assignment below change.
+	 * their input/output counts, or the role assignment and profile
+	 * overrides below change.
 	 */
 	uint64_t generation_id;
 
@@ -102,6 +130,12 @@ struct xrt_io_cache_info
 
 	//! Number of entries in @ref devices that are valid.
 	XRT_ALIGNAS(8) uint32_t device_count;
+
+	//! Per-tracking origin layout entries.
+	struct xrt_io_cache_tracking_origin tracking_origins[XRT_SYSTEM_MAX_DEVICES];
+
+	//! Number of entries in @ref tracking_origins that are valid.
+	XRT_ALIGNAS(8) uint32_t tracking_origin_count;
 
 	//! Total number of inputs across all devices.
 	uint32_t input_count;
@@ -123,6 +157,16 @@ struct xrt_io_cache_info
 
 	//! Index into @ref devices for the user's gamepad, or -1 if none.
 	int32_t gamepad;
+
+	//! Profile override for the user's left controller, or @ref XRT_DEVICE_INVALID if none.
+	enum xrt_device_name left_profile;
+
+	//! Profile override for the user's right controller, or @ref XRT_DEVICE_INVALID if none.
+	enum xrt_device_name right_profile;
+
+	//! Profile override for the user's gamepad, or @ref XRT_DEVICE_INVALID if none.
+	enum xrt_device_name gamepad_profile;
+
 	/*!
 	 * Compatibility bindings not yet represented by generated rebindings.
 	 * Names, types, values, poses and outputs in the live arrays stay native:
@@ -146,6 +190,14 @@ struct xrt_io_cache_info
  */
 struct xrt_io_cache
 {
+	/*!
+	 * Query the current layout generation, cheaper than @ref get_info.
+	 *
+	 * @param xic            Pointer to self.
+	 * @param out_generation_id Resulting @ref xrt_io_cache_info::generation_id.
+	 */
+	xrt_result_t (*get_generation_id)(struct xrt_io_cache *xic, uint64_t *out_generation_id);
+
 	/*!
 	 * Query the current cache layout.
 	 *
@@ -181,7 +233,7 @@ struct xrt_io_cache
 	 * Create a space for an input on a specific device.
 	 *
 	 * @param xic       Pointer to self.
-	 * @param id        Device to create the space on.
+	 * @param id        Device to create the space on (must be non-zero).
 	 * @param name      Input name to bind the space to.
 	 * @param out_space Created space.
 	 */
@@ -194,7 +246,7 @@ struct xrt_io_cache
 	 * Set an output value on a specific device.
 	 *
 	 * @param xic   Pointer to self.
-	 * @param id    Device to set the output on.
+	 * @param id    Device to set the output on (must be non-zero).
 	 * @param name  Output name.
 	 * @param value Value to write.
 	 */
@@ -207,7 +259,7 @@ struct xrt_io_cache
 	 * Query the (device-wide) output limits for a device.
 	 *
 	 * @param xic        Pointer to self.
-	 * @param id         Device to query.
+	 * @param id         Device to query (must be non-zero).
 	 * @param out_limits Resulting limits.
 	 */
 	xrt_result_t (*get_output_limits)(struct xrt_io_cache *xic,
@@ -221,6 +273,17 @@ struct xrt_io_cache
 	 */
 	void (*destroy)(struct xrt_io_cache *xic);
 };
+
+/*!
+ * @copydoc xrt_io_cache::get_generation_id
+ *
+ * @public @memberof xrt_io_cache
+ */
+XRT_NONNULL_ALL static inline xrt_result_t
+xrt_io_cache_get_generation_id(struct xrt_io_cache *xic, uint64_t *out_generation_id)
+{
+	return xic->get_generation_id(xic, out_generation_id);
+}
 
 /*!
  * @copydoc xrt_io_cache::get_info

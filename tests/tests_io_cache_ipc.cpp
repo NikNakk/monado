@@ -6,6 +6,7 @@
  */
 #include "catch_amalgamated.hpp"
 #include "b_io_cache.h"
+#include "xrt/xrt_tracking.h"
 #include "client/ipc_client.h"
 #include "client/ipc_client_io_cache.h"
 #include "ipc_client_generated.h"
@@ -81,8 +82,10 @@ struct TestDevice : xrt_device
 	    {XRT_OUTPUT_NAME_SIMPLE_VIBRATION, XRT_OUTPUT_NAME_PSSENSE_VIBRATION},
 	};
 	xrt_binding_profile fallback = {};
+	xrt_tracking_origin origin = {};
 	TestDevice() : xrt_device{}
 	{
+		tracking_origin = &origin;
 		id.val = 42;
 		name = XRT_DEVICE_PSSENSE;
 		inputs = input_storage;
@@ -445,7 +448,7 @@ TEST_CASE("OpenXR action priority and overrides work with an IPC-backed cache")
 			auto &context = session.action_context;
 			context.io_cache.xic = transport.cache;
 			REQUIRE(oxr_io_cache_recreate(&log, &context.io_cache) == XR_SUCCESS);
-			context.dynamic_roles_generation_id = 1;
+			context.bindings_valid = true;
 			REQUIRE(os_mutex_init(&context.sync_actions_mutex) == 0);
 			REQUIRE(u_hashmap_int_create(&context.act_sets_attachments_by_key) == 0);
 			REQUIRE(oxr_priority_group_cache_init(&context.priority_group_cache) == XR_SUCCESS);

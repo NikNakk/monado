@@ -390,7 +390,7 @@ oh_device_get_tracked_pose(struct xrt_device *xdev,
 
 	if (!check_head_pose(ohd, name) && !check_controller_pose(ohd, name) && !check_tracker_pose(ohd, name)) {
 		U_LOG_XDEV_UNSUPPORTED_INPUT(&ohd->base, ohd->log_level, name);
-		return XRT_ERROR_INPUT_UNSUPPORTED;
+		return XRT_ERROR_POSE_NOT_SUPPORTED;
 	}
 
 	ohmd_ctx_update(ohd->ctx);

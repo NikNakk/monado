@@ -79,8 +79,11 @@ struct Fixture
 		multi.last_timings.predicted_display_period_ns = 16000000;
 		multi.last_timings.diff_ns = 5000000;
 		client = u_macos_hosted_client_create(&ops, this, true);
-		system = ipc_client_system_create_with_local_compositor(&connection, &multi.base, client);
+		xrt_system_context *context = nullptr;
+		system = ipc_client_system_create(&connection, &context);
 		REQUIRE(system != nullptr);
+		ipc_client_system_set_system_compositor(system, &multi.base);
+		ipc_client_system_set_hosted_client(system, client);
 		REQUIRE(u_macos_hosted_client_attach(client, 1) == XRT_SUCCESS);
 	}
 	void

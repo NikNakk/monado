@@ -6,7 +6,7 @@
  * @ingroup aux_render
  */
 
-#include "glue/g_catch_guard.hpp"
+#include "util/u_catch_guard.hpp"
 #include "vk/vk_mini_helpers.h"
 
 #include "cache/render_compute_pipeline_cache.hpp"
@@ -179,7 +179,7 @@ extern "C" {
 		*out_cache = cache;                                                                                    \
 		return XRT_SUCCESS;                                                                                    \
 	}                                                                                                              \
-	G_CATCH_GUARDS                                                                                                 \
+	U_CATCH_GUARDS                                                                                                 \
                                                                                                                        \
 	xrt_result_t CACHE##_pipeline_cache_init(struct CACHE##_pipeline_cache *cache, VkShaderModule shader,          \
 	                                         VkPipelineLayout layout, VkPipelineCache pipeline_cache)              \
@@ -187,7 +187,7 @@ extern "C" {
 		cache->impl.init(shader, layout, pipeline_cache);                                                      \
 		return XRT_SUCCESS;                                                                                    \
 	}                                                                                                              \
-	G_CATCH_GUARDS                                                                                                 \
+	U_CATCH_GUARDS                                                                                                 \
                                                                                                                        \
 	xrt_result_t CACHE##_pipeline_cache_get(struct CACHE##_pipeline_cache *cache, struct vk_bundle *vk,            \
 	                                        const struct SPEC *key, VkPipeline *out_pipeline)                      \
@@ -197,7 +197,7 @@ extern "C" {
 		}                                                                                                      \
 		return render_pipeline_cache_vk_to_xrt(cache->impl.get(vk, *key, *out_pipeline));                      \
 	}                                                                                                              \
-	G_CATCH_GUARDS                                                                                                 \
+	U_CATCH_GUARDS                                                                                                 \
                                                                                                                        \
 	xrt_result_t CACHE##_pipeline_cache_prewarm(struct CACHE##_pipeline_cache *cache, struct vk_bundle *vk,        \
 	                                            const struct SPEC *keys, size_t key_count)                         \
@@ -208,7 +208,7 @@ extern "C" {
 		return render_pipeline_cache_vk_to_xrt(                                                                \
 		    cache->impl.prewarm(vk, std::span<const SPEC>(keys, key_count)));                                  \
 	}                                                                                                              \
-	G_CATCH_GUARDS                                                                                                 \
+	U_CATCH_GUARDS                                                                                                 \
                                                                                                                        \
 	void CACHE##_pipeline_cache_destroy(struct CACHE##_pipeline_cache **cache, struct vk_bundle *vk)               \
 	try {                                                                                                          \
@@ -219,7 +219,7 @@ extern "C" {
 		delete *cache;                                                                                         \
 		*cache = NULL;                                                                                         \
 	}                                                                                                              \
-	G_CATCH_GUARDS_VOID
+	U_CATCH_GUARDS_VOID
 
 RENDER_SHADER_SPECIALIZATION_ENTRIES(RENDER_PIPELINE_CACHE_DEFINE)
 

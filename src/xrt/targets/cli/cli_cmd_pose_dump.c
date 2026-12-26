@@ -142,8 +142,6 @@ cli_cmd_pose_dump(int argc, const char **argv)
 
 	if (hmd == NULL) {
 		fprintf(stderr, "No HMD found\n");
-		xrt_space_overseer_destroy(&xso);
-		xrt_system_devices_destroy(&xsysd);
 		xrt_system_destroy(&xsys);
 		xrt_instance_destroy(&xi);
 		return 1;
@@ -244,8 +242,6 @@ cli_cmd_pose_dump(int argc, const char **argv)
 	fflush(stdout);
 	fprintf(stderr, "Stopping pose dump\n");
 
-	xrt_space_overseer_destroy(&xso);
-	xrt_system_devices_destroy(&xsysd);
 	xrt_system_destroy(&xsys);
 	xrt_instance_destroy(&xi);
 

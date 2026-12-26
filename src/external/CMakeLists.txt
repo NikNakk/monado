@@ -165,6 +165,21 @@ if(XRT_HAVE_TRACY)
 		)
 	target_compile_definitions(xrt-external-tracy PRIVATE TRACY_ENABLE)
 	target_link_libraries(xrt-external-tracy PRIVATE ${CMAKE_DL_LIBS})
+	if(NOT MSVC)
+		# Upstream code, keep it unmodified
+		target_compile_options(
+			xrt-external-tracy
+			PRIVATE
+				-Wno-sign-compare
+				-Wno-missing-field-initializers
+				-Wno-unused-function
+				-Wno-unused-variable
+				-Wno-empty-body
+			)
+	endif()
+	if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+		target_compile_options(xrt-external-tracy PRIVATE -Wno-c11-extensions)
+	endif()
 endif()
 
 # Valve VDF parser

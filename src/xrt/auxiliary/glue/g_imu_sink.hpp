@@ -1,4 +1,5 @@
 // Copyright 2026, Beyley Cardellio
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -11,7 +12,9 @@
 
 #include "xrt/xrt_tracking.h"
 
-#include "g_catch_guard.hpp"
+#include "util/u_catch_guard.hpp"
+#include "util/u_pinned.hpp"
+
 #include "g_traits.hpp"
 
 #include <type_traits>
@@ -30,7 +33,7 @@ namespace xrt::util {
  * sinks are not part of a frame context graph, so the derived class manages
  * its own lifetime.
  */
-template <class T> class ImuSinkBase
+template <class T> class ImuSinkBase : public xrt::auxiliary::util::Pinned
 {
 public: // Methods
 	ImuSinkBase() noexcept
@@ -101,7 +104,7 @@ private: // Functions
 	try {
 		GET(sink).pushImu(*sample);
 	}
-	G_CATCH_GUARDS_VOID
+	U_CATCH_GUARDS_VOID
 
 #undef GET
 };

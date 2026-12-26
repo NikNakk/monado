@@ -23,12 +23,8 @@
 
 static void
 destroy_system(struct xrt_instance **xi,
-               struct xrt_system **xsys,
-               struct xrt_system_devices **xsysd,
-               struct xrt_space_overseer **xso)
+               struct xrt_system **xsys)
 {
-	xrt_space_overseer_destroy(xso);
-	xrt_system_devices_destroy(xsysd);
 	xrt_system_destroy(xsys);
 	xrt_instance_destroy(xi);
 }
@@ -98,19 +94,19 @@ cli_cmd_psvr2_pose(int argc, const char **argv)
 	xret = xrt_instance_create_system(xi, &xsys, &xsysd, &xso, NULL);
 	if (xret != XRT_SUCCESS) {
 		fprintf(stderr, "Failed to create system devices: %d\n", xret);
-		destroy_system(&xi, &xsys, &xsysd, &xso);
+		destroy_system(&xi, &xsys);
 		return EXIT_FAILURE;
 	}
 
 	struct xrt_device *head = xsysd != NULL ? xsysd->static_roles.head : NULL;
 	if (head == NULL) {
 		fprintf(stderr, "No head device was discovered.\n");
-		destroy_system(&xi, &xsys, &xsysd, &xso);
+		destroy_system(&xi, &xsys);
 		return EXIT_FAILURE;
 	}
 	if (head->name != XRT_DEVICE_PSVR2) {
 		fprintf(stderr, "Selected head device is not a PS VR2: %s\n", head->str);
-		destroy_system(&xi, &xsys, &xsysd, &xso);
+		destroy_system(&xi, &xsys);
 		return EXIT_FAILURE;
 	}
 
@@ -137,7 +133,7 @@ cli_cmd_psvr2_pose(int argc, const char **argv)
 		xret = xrt_device_get_tracked_pose(head, XRT_INPUT_GENERIC_HEAD_POSE, now_ns, &relation);
 		if (xret != XRT_SUCCESS) {
 			fprintf(stderr, "Head pose query failed: %d\n", xret);
-			destroy_system(&xi, &xsys, &xsysd, &xso);
+			destroy_system(&xi, &xsys);
 			return EXIT_FAILURE;
 		}
 
@@ -165,7 +161,7 @@ cli_cmd_psvr2_pose(int argc, const char **argv)
 		os_nanosleep(sample_interval_ns);
 	}
 
-	destroy_system(&xi, &xsys, &xsysd, &xso);
+	destroy_system(&xi, &xsys);
 
 	if (tracked_sample_count == 0) {
 		fprintf(stderr, "FAIL: no pose had valid and tracked position and orientation.\n");

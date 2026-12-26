@@ -223,7 +223,7 @@ hdk_device_get_tracked_pose(struct xrt_device *xdev,
 
 	if (name != XRT_INPUT_GENERIC_HEAD_POSE) {
 		U_LOG_XDEV_UNSUPPORTED_INPUT(&hd->base, hd->log_level, name);
-		return XRT_ERROR_INPUT_UNSUPPORTED;
+		return XRT_ERROR_POSE_NOT_SUPPORTED;
 	}
 
 	os_mutex_lock(&hd->lock);

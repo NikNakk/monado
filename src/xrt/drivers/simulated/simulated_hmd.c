@@ -1,4 +1,5 @@
 // Copyright 2020-2023, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -46,6 +47,7 @@ struct simulated_hmd
 
 	struct xrt_pose pose;
 	struct xrt_pose center;
+	struct u_var_pose_reset center_reset;
 
 	uint64_t created_ns;
 	float diameter_m;
@@ -125,7 +127,7 @@ simulated_hmd_get_tracked_pose(struct xrt_device *xdev,
 	}
 	if (name != XRT_INPUT_GENERIC_HEAD_POSE) {
 		U_LOG_XDEV_UNSUPPORTED_INPUT(&hmd->base, hmd->log_level, name);
-		return XRT_ERROR_INPUT_UNSUPPORTED;
+		return XRT_ERROR_POSE_NOT_SUPPORTED;
 	}
 
 	const double time_s = time_ns_to_s(at_timestamp_ns - hmd->created_ns);
@@ -333,7 +335,8 @@ simulated_hmd_create(enum simulated_movement movement, const struct xrt_pose *ce
 	// Setup variable tracker.
 	u_var_add_root(hmd, "Simulated HMD", true);
 	u_var_add_pose(hmd, &hmd->pose, "pose");
-	u_var_add_pose(hmd, &hmd->center, "center");
+	u_var_pose_reset_init(&hmd->center_reset, &hmd->center);
+	u_var_add_pose_reset(hmd, &hmd->center_reset, "center");
 	u_var_add_f32(hmd, &hmd->diameter_m, "diameter_m");
 	u_var_add_log_level(hmd, &hmd->log_level, "log_level");
 

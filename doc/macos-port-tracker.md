@@ -7,12 +7,24 @@ SPDX-License-Identifier: BSL-1.0
 
 # macOS Port Tracker
 
+**25 December 2026 — [upstream sync](macos-port.md#upstream-sync).**
+`integration/upstream-20261225` includes upstream `70160224c` and the
+17 December candidate. PS Sense tracking is unchanged. Keep the new service
+and its clients together. Headset evaluation is pending and the installed
+stack is unchanged.
+
 **20 December 2026** — Experimental stereo ASW remains opt-in.
 [Depth ASW coverage and yaw checks](macos-psvr2-timing-diagnostics.md#depth-asw-gaps-and-yaw--20-december-2026)
 cover reported moving-object gaps and late frames. The patch awaits headset validation.
 [Offscreen graphics checks and GPU timings](macos-psvr2-timing-diagnostics.md#asw-offscreen-checks--20-december-2026)
 cover KosmicKrisp and MoltenVK. Headset cadence and Wine depth delivery
 remain unverified.
+
+**17 December 2026 — [upstream integration candidate](macos-port.md).**
+`integration/upstream-20261217` includes upstream `f00d9558b`, macOS
+allocation collections and system-context teardown. The standalone compute
+fix is on `fix/compute-scanout-row` at `b2b222522`. Keep the new service
+and its clients together. The installed stack is unchanged.
 
 **3 December 2026: the foveation image-map work is merged** from
 `integration/foveation-image-maps`. It brings angular profiles through

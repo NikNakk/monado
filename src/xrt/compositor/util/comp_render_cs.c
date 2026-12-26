@@ -82,18 +82,18 @@ cmd_sample_projection_source_image(struct render_compute *render,
 	struct vk_bundle *vk = r->vk;
 	struct comp_swapchain *sc = (struct comp_swapchain *)comp_layer_get_swapchain(layer, swapchain_index);
 	// Debug copies require transfer-source usage and a known four-byte format.
-	if (!render_debug_sample_format_supported((VkFormat)sc->vkic.info.format) ||
-	    (sc->vkic.info.bits & XRT_SWAPCHAIN_USAGE_TRANSFER_SRC) == 0 || sc->vkic.info.sample_count != 1) {
+	if (!render_debug_sample_format_supported((VkFormat)sc->info.format) ||
+	    (sc->info.bits & XRT_SWAPCHAIN_USAGE_TRANSFER_SRC) == 0 || sc->info.sample_count != 1) {
 		return;
 	}
-	const uint32_t base_array_layer = array_index * sc->vkic.info.face_count;
-	const VkImage image = sc->vkic.images[image_index].handle;
+	const uint32_t base_array_layer = array_index * sc->info.face_count;
+	const VkImage image = sc->images[image_index].image;
 	const VkImageSubresourceRange subresource_range = {
-	    .aspectMask = vk_csci_get_barrier_aspect_mask(sc->vkic.info.format),
+	    .aspectMask = vk_csci_get_barrier_aspect_mask(sc->info.format),
 	    .baseMipLevel = 0,
 	    .levelCount = 1,
 	    .baseArrayLayer = base_array_layer,
-	    .layerCount = sc->vkic.info.face_count,
+	    .layerCount = sc->info.face_count,
 	};
 	const VkBufferMemoryBarrier buffer_barrier = {
 	    .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
@@ -105,8 +105,8 @@ cmd_sample_projection_source_image(struct render_compute *render,
 	    .offset = 0,
 	    .size = VK_WHOLE_SIZE,
 	};
-	const int32_t center_x = (int32_t)(sc->vkic.info.width / 2);
-	const int32_t center_y = (int32_t)(sc->vkic.info.height / 2);
+	const int32_t center_x = (int32_t)(sc->info.width / 2);
+	const int32_t center_y = (int32_t)(sc->info.height / 2);
 	const VkBufferImageCopy copies[2] = {
 	    {
 	        .bufferOffset = 0,
@@ -177,7 +177,7 @@ cmd_sample_projection_source_image(struct render_compute *render,
 	    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, //
 	    subresource_range);                       //
 
-	r->apple_source_debug.formats[swapchain_index] = (VkFormat)sc->vkic.info.format;
+	r->apple_source_debug.formats[swapchain_index] = (VkFormat)sc->info.format;
 	r->apple_source_debug.image_indices[swapchain_index] = image_index;
 	r->apple_source_debug.active_view_mask |= (1u << swapchain_index);
 	r->apple_source_debug.pending = true;
@@ -215,8 +215,8 @@ xrt_layer_to_cs_layer_type(const struct xrt_layer_data *data)
 /// Data setup for a cylinder layer
 static inline void
 do_cs_cylinder_layer(const struct comp_layer *layer,
-                     const struct xrt_matrix_4x4 *eye_view_mat,
-                     const struct xrt_matrix_4x4 *world_view_mat,
+                     const struct xrt_pose *eye_pose,
+                     const struct xrt_pose *world_pose,
                      uint32_t view_index,
                      uint32_t cur_layer,
                      uint32_t cur_image,
@@ -254,10 +254,11 @@ do_cs_cylinder_layer(const struct comp_layer *layer,
 	struct xrt_matrix_4x4 model_inv;
 	math_matrix_4x4_inverse(&model, &model_inv);
 
-	const struct xrt_matrix_4x4 *v = is_layer_view_space(layer_data) ? eye_view_mat : world_view_mat;
+	struct xrt_matrix_4x4 v;
+	get_layer_new_view_matrix(layer_data, eye_pose, world_pose, &v);
 
 	struct xrt_matrix_4x4 v_inv;
-	math_matrix_4x4_inverse(v, &v_inv);
+	math_matrix_4x4_inverse(&v, &v_inv);
 
 	math_matrix_4x4_multiply(&model_inv, &v_inv, &ubo_data->layers[cur_layer].mv_inverse);
 
@@ -280,8 +281,8 @@ do_cs_cylinder_layer(const struct comp_layer *layer,
 /// Data setup for an "equirect2" layer
 static inline void
 do_cs_equirect2_layer(const struct comp_layer *layer,
-                      const struct xrt_matrix_4x4 *eye_view_mat,
-                      const struct xrt_matrix_4x4 *world_view_mat,
+                      const struct xrt_pose *eye_pose,
+                      const struct xrt_pose *world_pose,
                       uint32_t view_index,
                       uint32_t cur_layer,
                       uint32_t cur_image,
@@ -316,10 +317,11 @@ do_cs_equirect2_layer(const struct comp_layer *layer,
 	struct xrt_matrix_4x4 model_inv;
 	math_matrix_4x4_inverse(&model, &model_inv);
 
-	const struct xrt_matrix_4x4 *v = is_layer_view_space(layer_data) ? eye_view_mat : world_view_mat;
+	struct xrt_matrix_4x4 v;
+	get_layer_new_view_matrix(layer_data, eye_pose, world_pose, &v);
 
 	struct xrt_matrix_4x4 v_inv;
-	math_matrix_4x4_inverse(v, &v_inv);
+	math_matrix_4x4_inverse(&v, &v_inv);
 
 	math_matrix_4x4_multiply(&model_inv, &v_inv, &ubo_data->layers[cur_layer].mv_inverse);
 
@@ -408,7 +410,8 @@ set_cs_projection_foveation(const struct xrt_layer_data *layer_data,
 /// Data setup for a projection layer
 static inline void
 do_cs_projection_layer(const struct comp_layer *layer,
-                       const struct xrt_pose *world_pose_scanout_begin,
+                       const struct xrt_pose *eye_pose,
+                       const struct xrt_pose *world_pose,
                        uint32_t view_index,
                        uint32_t cur_layer,
                        uint32_t cur_image,
@@ -462,7 +465,7 @@ do_cs_projection_layer(const struct comp_layer *layer,
 		                        &ubo_data->layers[cur_layer].projection_depth_post_transform);
 		render_calc_uv_to_tangent_lengths_rect(&vd->fov,
 		                                       &ubo_data->layers[cur_layer].projection_source_uv_to_tanangle);
-		calc_new_to_source_view_matrix(&vd->pose, world_pose_scanout_begin,
+		calc_new_to_source_view_matrix(&vd->pose, get_layer_new_pose(layer_data, eye_pose, world_pose),
 		                               &ubo_data->layers[cur_layer].projection_new_to_source_view);
 	}
 
@@ -487,10 +490,12 @@ do_cs_projection_layer(const struct comp_layer *layer,
 
 	// unused if timewarp is off
 	if (do_timewarp) {
+		const struct xrt_pose *new_pose = get_layer_new_pose(layer_data, eye_pose, world_pose);
+
 		render_calc_time_warp_matrix(                 //
 		    &vd->pose,                                //
 		    &vd->fov,                                 //
-		    world_pose_scanout_begin,                 //
+		    new_pose,                                 //
 		    &ubo_data->layers[cur_layer].transforms); //
 	} else {
 		render_calc_time_warp_projection(             //
@@ -504,8 +509,8 @@ do_cs_projection_layer(const struct comp_layer *layer,
 /// Data setup for a quad layer
 static inline void
 do_cs_quad_layer(const struct comp_layer *layer,
-                 const struct xrt_matrix_4x4 *eye_view_mat,
-                 const struct xrt_matrix_4x4 *world_view_mat,
+                 const struct xrt_pose *eye_pose,
+                 const struct xrt_pose *world_pose,
                  const struct xrt_normalized_rect *pre_transform,
                  const struct render_viewport_data *target_view,
                  bool use_quad_bounds,
@@ -538,12 +543,12 @@ do_cs_quad_layer(const struct comp_layer *layer,
 	    true,                // invert_flip
 	    &post_transform);    // out_norm_rect
 
-	// Is this layer viewspace or not.
-	const struct xrt_matrix_4x4 *view_mat = is_layer_view_space(layer_data) ? eye_view_mat : world_view_mat;
+	struct xrt_matrix_4x4 v;
+	get_layer_new_view_matrix(layer_data, eye_pose, world_pose, &v);
 
 	// Transform quad pose into view space.
 	struct xrt_vec3 quad_position = XRT_STRUCT_INIT;
-	math_matrix_4x4_transform_vec3(view_mat, &layer_data->quad.pose.position, &quad_position);
+	math_matrix_4x4_transform_vec3(&v, &layer_data->quad.pose.position, &quad_position);
 
 	// neutral quad layer faces +z, towards the user
 	struct xrt_vec3 normal = (struct xrt_vec3){.x = 0, .y = 0, .z = 1};
@@ -567,13 +572,13 @@ do_cs_quad_layer(const struct comp_layer *layer,
 	 */
 	struct xrt_vec3 normal_view_space = normal;
 	math_vec3_accum(&layer_data->quad.pose.position, &normal_view_space);
-	math_matrix_4x4_transform_vec3(view_mat, &normal_view_space, &normal_view_space);
+	math_matrix_4x4_transform_vec3(&v, &normal_view_space, &normal_view_space);
 	math_vec3_subtract(&quad_position, &normal_view_space);
 
 	struct xrt_vec3 scale = {1.f, 1.f, 1.f};
 	struct xrt_matrix_4x4 plane_transform_view_space, inverse_quad_transform;
 	math_matrix_4x4_model(&layer_data->quad.pose, &scale, &plane_transform_view_space);
-	math_matrix_4x4_multiply(view_mat, &plane_transform_view_space, &plane_transform_view_space);
+	math_matrix_4x4_multiply(&v, &plane_transform_view_space, &plane_transform_view_space);
 	math_matrix_4x4_inverse(&plane_transform_view_space, &inverse_quad_transform);
 
 	// Write all of the UBO data.
@@ -799,8 +804,8 @@ crc_distortion_fast_path(struct render_compute *render,
 	struct xrt_layer_depth_data depth_datas[XRT_MAX_VIEWS];
 	struct xrt_fov src_fovs[XRT_MAX_VIEWS];
 	struct xrt_pose src_poses[XRT_MAX_VIEWS];
-	struct xrt_pose world_poses_scanout_begin[XRT_MAX_VIEWS];
-	struct xrt_pose world_poses_scanout_end[XRT_MAX_VIEWS];
+	struct xrt_pose new_poses_scanout_begin[XRT_MAX_VIEWS];
+	struct xrt_pose new_poses_scanout_end[XRT_MAX_VIEWS];
 
 	for (uint32_t i = 0; i < d->target.view_count; i++) {
 		// Data to be filled in.
@@ -809,8 +814,8 @@ crc_distortion_fast_path(struct render_compute *render,
 		struct xrt_normalized_rect src_norm_rect;
 		struct xrt_fov src_fov;
 		struct xrt_pose src_pose;
-		struct xrt_pose world_pose_scanout_begin;
-		struct xrt_pose world_pose_scanout_end;
+		struct xrt_pose new_pose_scanout_begin;
+		struct xrt_pose new_pose_scanout_end;
 		uint32_t array_index = vds[i]->sub.array_index;
 		const struct comp_swapchain_image *image = get_layer_image(layer, i, vds[i]->sub.image_index);
 
@@ -824,8 +829,10 @@ crc_distortion_fast_path(struct render_compute *render,
 		viewport_data = d->views[i].target.viewport_data;
 		src_fov = vds[i]->fov;
 		src_pose = vds[i]->pose;
-		world_pose_scanout_begin = d->views[i].world_pose_scanout_begin;
-		world_pose_scanout_end = d->views[i].world_pose_scanout_end;
+		new_pose_scanout_begin =
+		    *get_layer_new_pose(data, &d->views[i].eye_pose, &d->views[i].world_pose_scanout_begin);
+		new_pose_scanout_end =
+		    *get_layer_new_pose(data, &d->views[i].eye_pose, &d->views[i].world_pose_scanout_end);
 
 		// No layer squasher has handled this for us already
 		if (data->flip_y) {
@@ -841,8 +848,8 @@ crc_distortion_fast_path(struct render_compute *render,
 		target_viewport_datas[i] = viewport_data;
 		src_fovs[i] = src_fov;
 		src_poses[i] = src_pose;
-		world_poses_scanout_begin[i] = world_pose_scanout_begin;
-		world_poses_scanout_end[i] = world_pose_scanout_end;
+		new_poses_scanout_begin[i] = new_pose_scanout_begin;
+		new_poses_scanout_end[i] = new_pose_scanout_end;
 
 		if (data->type == XRT_LAYER_PROJECTION_DEPTH) {
 			const struct xrt_layer_depth_data *dvd = NULL;
@@ -873,9 +880,9 @@ crc_distortion_fast_path(struct render_compute *render,
 		    d->target.cs.final_layout,         //
 		    target_viewport_datas);            //
 	} else if (data->type == XRT_LAYER_PROJECTION &&
-	           render_depth_mesh_asw_motion_for_policy(
-	               ((uint32_t)data->flags & XRT_LAYER_COMPOSITION_ASW_MASK) >> XRT_LAYER_COMPOSITION_ASW_SHIFT,
-	               false) &&
+	           render_depth_mesh_asw_motion_for_policy(((uint32_t)data->flags & XRT_LAYER_COMPOSITION_ASW_MASK) >>
+	                                                       XRT_LAYER_COMPOSITION_ASW_SHIFT,
+	                                                   false) &&
 	           d->target.view_count == 2) {
 		struct render_depth_mesh_input dmi = XRT_STRUCT_INIT;
 		dmi.source_display_ns = data->timestamp;
@@ -889,7 +896,7 @@ crc_distortion_fast_path(struct render_compute *render,
 			e->color_norm_rect = src_norm_rects[i];
 			e->src_pose = src_poses[i];
 			e->src_fov = src_fovs[i];
-			e->target_pose = world_poses_scanout_begin[i];
+			e->target_pose = new_poses_scanout_begin[i];
 			e->target_fov = src_fovs[i];
 			e->target_extent.width = target_viewport_datas[i].w;
 			e->target_extent.height = target_viewport_datas[i].h;
@@ -906,10 +913,10 @@ crc_distortion_fast_path(struct render_compute *render,
 			    warped_views,                   //
 			    full_rects,                     //
 			    NULL,                           //
-			    world_poses_scanout_begin,      //
+			    new_poses_scanout_begin,        //
 			    src_fovs,                       //
-			    world_poses_scanout_begin,      //
-			    world_poses_scanout_end,        //
+			    new_poses_scanout_begin,        //
+			    new_poses_scanout_end,          //
 			    d->target.cs.image,             //
 			    d->target.cs.storage_view,      //
 			    d->target.cs.final_layout,      //
@@ -923,8 +930,8 @@ crc_distortion_fast_path(struct render_compute *render,
 			    src_foveation,                  //
 			    src_poses,                      //
 			    src_fovs,                       //
-			    world_poses_scanout_begin,      //
-			    world_poses_scanout_end,        //
+			    new_poses_scanout_begin,        //
+			    new_poses_scanout_end,          //
 			    d->target.cs.image,             //
 			    d->target.cs.storage_view,      //
 			    d->target.cs.final_layout,      //
@@ -932,9 +939,9 @@ crc_distortion_fast_path(struct render_compute *render,
 		}
 	} else if (data->type == XRT_LAYER_PROJECTION_DEPTH && d->target.view_count == 2 &&
 	           (render_depth_mesh_enabled() ||
-	            render_depth_mesh_asw_motion_for_policy(
-	                ((uint32_t)data->flags & XRT_LAYER_COMPOSITION_ASW_MASK) >> XRT_LAYER_COMPOSITION_ASW_SHIFT,
-	                true))) {
+	            render_depth_mesh_asw_motion_for_policy(((uint32_t)data->flags & XRT_LAYER_COMPOSITION_ASW_MASK) >>
+	                                                        XRT_LAYER_COMPOSITION_ASW_SHIFT,
+	                                                    true))) {
 		struct render_depth_mesh_input dmi = XRT_STRUCT_INIT;
 		dmi.source_display_ns = data->timestamp;
 		dmi.target_display_ns = d->target_display_ns;
@@ -958,7 +965,7 @@ crc_distortion_fast_path(struct render_compute *render,
 			e->depth_extent.height = (uint32_t)depth_datas[i].sub.rect.extent.h;
 			e->src_pose = src_poses[i];
 			e->src_fov = src_fovs[i];
-			e->target_pose = world_poses_scanout_begin[i];
+			e->target_pose = new_poses_scanout_begin[i];
 			e->target_fov = src_fovs[i];
 			e->target_extent.width = target_viewport_datas[i].w;
 			e->target_extent.height = target_viewport_datas[i].h;
@@ -975,10 +982,10 @@ crc_distortion_fast_path(struct render_compute *render,
 			    warped_views,                   //
 			    full_rects,                     //
 			    NULL,                           //
-			    world_poses_scanout_begin,      //
+			    new_poses_scanout_begin,        //
 			    src_fovs,                       //
-			    world_poses_scanout_begin,      //
-			    world_poses_scanout_end,        //
+			    new_poses_scanout_begin,        //
+			    new_poses_scanout_end,          //
 			    d->target.cs.image,             //
 			    d->target.cs.storage_view,      //
 			    d->target.cs.final_layout,      //
@@ -995,8 +1002,8 @@ crc_distortion_fast_path(struct render_compute *render,
 			    depth_datas,                          //
 			    src_poses,                            //
 			    src_fovs,                             //
-			    world_poses_scanout_begin,            //
-			    world_poses_scanout_end,              //
+			    new_poses_scanout_begin,              //
+			    new_poses_scanout_end,                //
 			    d->target.cs.image,                   //
 			    d->target.cs.storage_view,            //
 			    d->target.cs.final_layout,            //
@@ -1014,8 +1021,8 @@ crc_distortion_fast_path(struct render_compute *render,
 		    depth_datas,                          //
 		    src_poses,                            //
 		    src_fovs,                             //
-		    world_poses_scanout_begin,            //
-		    world_poses_scanout_end,              //
+		    new_poses_scanout_begin,              //
+		    new_poses_scanout_end,                //
 		    d->target.cs.image,                   //
 		    d->target.cs.storage_view,            //
 		    d->target.cs.final_layout,            //
@@ -1029,8 +1036,8 @@ crc_distortion_fast_path(struct render_compute *render,
 		    src_foveation,                  //
 		    src_poses,                      //
 		    src_fovs,                       //
-		    world_poses_scanout_begin,      //
-		    world_poses_scanout_end,        //
+		    new_poses_scanout_begin,        //
+		    new_poses_scanout_end,          //
 		    d->target.cs.image,             //
 		    d->target.cs.storage_view,      //
 		    d->target.cs.final_layout,      //
@@ -1062,11 +1069,6 @@ comp_render_cs_layer(struct render_compute *render,
 	VkSampler clamp_to_edge = render->r->samplers.clamp_to_edge;
 	VkSampler nearest_clamp_to_edge = render->r->samplers.nearest_clamp_to_edge;
 	VkSampler clamp_to_border_black = render->r->samplers.clamp_to_border_black;
-
-	// Not the transform of the views, but the inverse: actual view matrices.
-	struct xrt_matrix_4x4 world_view_mat_scanout_begin, eye_view;
-	math_matrix_4x4_view_from_pose(world_pose_scanout_begin, &world_view_mat_scanout_begin);
-	math_matrix_4x4_view_from_pose(eye_pose, &eye_view);
 
 	struct render_buffer *ubo = &render->r->compute.layer.ubos[view_index];
 	struct render_compute_layer_ubo_data *ubo_data = ubo->mapped;
@@ -1125,34 +1127,34 @@ comp_render_cs_layer(struct render_compute *render,
 
 		switch (data->type) {
 		case XRT_LAYER_CYLINDER:
-			do_cs_cylinder_layer(              //
-			    layer,                         // layer
-			    &eye_view,                     // eye_view_mat
-			    &world_view_mat_scanout_begin, // world_view_mat
-			    view_index,                    // view_index
-			    cur_layer,                     // cur_layer
-			    cur_image,                     // cur_image
-			    clamp_to_edge,                 // clamp_to_edge
-			    clamp_to_border_black,         // clamp_to_border_black
-			    src_samplers,                  // src_samplers
-			    src_image_views,               // src_image_views
-			    ubo_data,                      // ubo_data
-			    &cur_image);                   // out_cur_image
+			do_cs_cylinder_layer(         //
+			    layer,                    // layer
+			    eye_pose,                 // eye_pose
+			    world_pose_scanout_begin, // world_pose
+			    view_index,               // view_index
+			    cur_layer,                // cur_layer
+			    cur_image,                // cur_image
+			    clamp_to_edge,            // clamp_to_edge
+			    clamp_to_border_black,    // clamp_to_border_black
+			    src_samplers,             // src_samplers
+			    src_image_views,          // src_image_views
+			    ubo_data,                 // ubo_data
+			    &cur_image);              // out_cur_image
 			break;
 		case XRT_LAYER_EQUIRECT2:
-			do_cs_equirect2_layer(             //
-			    layer,                         // layer
-			    &eye_view,                     // eye_view_mat
-			    &world_view_mat_scanout_begin, // world_view_mat
-			    view_index,                    // view_index
-			    cur_layer,                     // cur_layer
-			    cur_image,                     // cur_image
-			    clamp_to_edge,                 // clamp_to_edge
-			    clamp_to_border_black,         // clamp_to_border_black
-			    src_samplers,                  // src_samplers
-			    src_image_views,               // src_image_views
-			    ubo_data,                      // ubo_data
-			    &cur_image);                   // out_cur_image
+			do_cs_equirect2_layer(        //
+			    layer,                    // layer
+			    eye_pose,                 // eye_pose
+			    world_pose_scanout_begin, // world_pose
+			    view_index,               // view_index
+			    cur_layer,                // cur_layer
+			    cur_image,                // cur_image
+			    clamp_to_edge,            // clamp_to_edge
+			    clamp_to_border_black,    // clamp_to_border_black
+			    src_samplers,             // src_samplers
+			    src_image_views,          // src_image_views
+			    ubo_data,                 // ubo_data
+			    &cur_image);              // out_cur_image
 			break;
 		case XRT_LAYER_PROJECTION_DEPTH:
 		case XRT_LAYER_PROJECTION: {
@@ -1162,7 +1164,8 @@ comp_render_cs_layer(struct render_compute *render,
 			}
 			do_cs_projection_layer(       //
 			    layer,                    // layer
-			    world_pose_scanout_begin, // world_pose_scanout_begin
+			    eye_pose,                 // eye_pose
+			    world_pose_scanout_begin, // world_pose
 			    view_index,               // view_index
 			    cur_layer,                // cur_layer
 			    cur_image,                // cur_image
@@ -1178,8 +1181,8 @@ comp_render_cs_layer(struct render_compute *render,
 		case XRT_LAYER_QUAD: {
 			do_cs_quad_layer(                                 //
 			    layer,                                        // layer
-			    &eye_view,                                    // eye_view_mat
-			    &world_view_mat_scanout_begin,                // world_view_mat_scanout_begin
+			    eye_pose,                                     // eye_pose
+			    world_pose_scanout_begin,                     // world_pose
 			    pre_transform,                                // view UV to tangent transform
 			    target_view,                                  // pixel margin
 			    render->r->compute.layer.quad_bounds_enabled, // opt-in pipeline variant

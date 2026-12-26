@@ -893,7 +893,7 @@ psmv_device_get_tracked_pose(struct xrt_device *xdev,
 
 	if (name != XRT_INPUT_PSMV_AIM_POSE && name != XRT_INPUT_PSMV_GRIP_POSE) {
 		U_LOG_XDEV_UNSUPPORTED_INPUT(&psmv->base, psmv->log_level, name);
-		return XRT_ERROR_INPUT_UNSUPPORTED;
+		return XRT_ERROR_POSE_NOT_SUPPORTED;
 	}
 
 	/*

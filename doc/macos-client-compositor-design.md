@@ -6,6 +6,14 @@ SPDX-License-Identifier: BSL-1.0
 
 # macOS: client-side compositing for Game Mode
 
+**17 December 2026 — integration branch.** On
+`integration/upstream-20261217`, the IPC client creates the system context
+before the device list and passes it to the hosted compositor. The hosted
+client is attached to that same system before session creation. Context
+teardown releases the compositor before the space overseer and devices.
+The hosted client and local-session tests passed. Game Mode on the headset
+has not been retested with this branch.
+
 **Status (2026-09-30):** phase 1 measured; phase 2 implemented and
 hardware-validated under Game Mode with Unreal; phase 3 handoff implemented
 but not yet run on hardware; phase 4 not started. Opt-in with

@@ -123,7 +123,7 @@ License: Zlib
 Comment: License information global from repository.
 
 Files: src/external/tracy/*
-Copyright: 2017-2022, Bartosz Taudul
+Copyright: 2017-2026, Bartosz Taudul
 License: BSD-3-Clause
 Comment: SPDX-License-Identifier missing.
 

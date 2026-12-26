@@ -1,4 +1,5 @@
 // Copyright 2020-2023, Collabora, Ltd.
+// Copyright 2026, NVIDIA CORPORATION.
 // SPDX-License-Identifier: BSL-1.0
 /*!
  * @file
@@ -39,6 +40,7 @@ struct simulated_device
 	struct xrt_device base;
 
 	struct xrt_pose center;
+	struct u_var_pose_reset center_reset;
 
 	bool active;
 };
@@ -47,7 +49,7 @@ struct simulated_device
 	do {                                                                                                           \
 		if (sd->base.name != NAME) {                                                                           \
 			U_LOG_XDEV_UNSUPPORTED_INPUT(&sd->base, u_log_get_global_level(), name);                       \
-			return XRT_ERROR_INPUT_UNSUPPORTED;                                                            \
+			return XRT_ERROR_POSE_NOT_SUPPORTED;                                                           \
 		}                                                                                                      \
 	} while (false)
 
@@ -135,7 +137,7 @@ simulated_device_get_tracked_pose(struct xrt_device *xdev,
 	case XRT_INPUT_ML2_CONTROLLER_AIM_POSE: CHECK_THAT_NAME_IS_AND_ERROR(XRT_DEVICE_ML2_CONTROLLER); break;
 	default:
 		U_LOG_XDEV_UNSUPPORTED_INPUT(&sd->base, u_log_get_global_level(), name);
-		return XRT_ERROR_INPUT_UNSUPPORTED;
+		return XRT_ERROR_POSE_NOT_SUPPORTED;
 	}
 
 	if (!sd->active) {
@@ -374,7 +376,8 @@ simulated_create_controller(enum xrt_device_name name,
 	sd->active = true;
 
 	u_var_add_root(sd, sd->base.str, true);
-	u_var_add_pose(sd, &sd->center, "center");
+	u_var_pose_reset_init(&sd->center_reset, &sd->center);
+	u_var_add_pose_reset(sd, &sd->center_reset, "center");
 	u_var_add_bool(sd, &sd->active, "active");
 
 	return &sd->base;

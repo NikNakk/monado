@@ -9,7 +9,9 @@
 #pragma once
 
 #include "xrt/xrt_hand_tracker.h"
-#include "g_catch_guard.hpp"
+#include "util/u_catch_guard.hpp"
+#include "util/u_pinned.hpp"
+
 #include "g_traits.hpp"
 
 #include <type_traits>
@@ -23,7 +25,7 @@ namespace xrt::util {
  * limitations because of that. See @ref cpp-glue-wrappers for the guide and
  * conventions for these wrappers.
  */
-template <class T> class HandTrackerBase
+template <class T> class HandTrackerBase : public xrt::auxiliary::util::Pinned
 {
 public: // Methods
 	HandTrackerBase() noexcept
@@ -102,7 +104,7 @@ private: // Functions
 	try {
 		return GET(xht).locate(xso, base_space, base_offset, at_timestamp_ns, out_location);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static xrt_result_t
 	setOutputWrap(struct xrt_hand_tracker *xht,
@@ -111,14 +113,14 @@ private: // Functions
 	try {
 		return GET(xht).setOutput(name, value);
 	}
-	G_CATCH_GUARDS
+	U_CATCH_GUARDS
 
 	static void
 	destroyHandTrackerWrap(struct xrt_hand_tracker *xht) noexcept
 	try {
 		T::destroyHandTracker(xht);
 	}
-	G_CATCH_GUARDS_VOID
+	U_CATCH_GUARDS_VOID
 
 #undef GET
 };

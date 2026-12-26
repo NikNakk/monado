@@ -220,7 +220,7 @@ survive_device_get_tracked_pose(struct xrt_device *xdev,
 	struct survive_device *survive = (struct survive_device *)xdev;
 	if (!verify_device_name(survive, name)) {
 		U_LOG_XDEV_UNSUPPORTED_INPUT(&survive->base, survive->sys->log_level, name);
-		return XRT_ERROR_INPUT_UNSUPPORTED;
+		return XRT_ERROR_POSE_NOT_SUPPORTED;
 	}
 
 	if (!survive->survive_obj) {

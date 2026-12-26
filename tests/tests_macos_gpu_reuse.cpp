@@ -52,7 +52,6 @@ struct Device
 	{
 		auto *sc = new NativeSwapchain{};
 		sc->vk = &vk;
-		sc->vkic.image_count = 1;
 		sc->base.base.image_count = 1;
 		sc->base.base.reference.count = 1;
 		sc->base.base.wait_image = [](xrt_swapchain *, int64_t, uint32_t) { return XRT_SUCCESS; };
@@ -190,7 +189,6 @@ TEST_CASE("oversized storage is rejected before tracking ownership")
 	Device device;
 	NativeSwapchain sc{};
 	sc.vk = &device.vk;
-	sc.vkic.image_count = 1;
 	sc.base.base.image_count = 1;
 	sc.base.base.wait_image = [](xrt_swapchain *, int64_t, uint32_t) { return XRT_SUCCESS; };
 	sc.base.base.destroy = [](xrt_swapchain *) {};
@@ -214,7 +212,6 @@ TEST_CASE("repeated failed teardown is bounded and completion restores allocatio
 	CHECK(destroyed == before);
 	NativeSwapchain extra{};
 	extra.vk = &device.vk;
-	extra.vkic.image_count = 1;
 	extra.base.base.image_count = 1;
 	extra.base.base.wait_image = [](xrt_swapchain *, int64_t, uint32_t) { return XRT_SUCCESS; };
 	extra.base.base.destroy = [](xrt_swapchain *) {};
@@ -325,7 +322,6 @@ TEST_CASE("allocation limits scale with the device-local heap")
 	device.vk.vkGetImageMemoryRequirements = big;
 	NativeSwapchain sc{};
 	sc.vk = &device.vk;
-	sc.vkic.image_count = 1;
 	sc.base.base.image_count = 1;
 	sc.base.base.reference.count = 1;
 	sc.base.base.wait_image = [](xrt_swapchain *, int64_t, uint32_t) { return XRT_SUCCESS; };
