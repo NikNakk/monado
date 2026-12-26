@@ -533,10 +533,11 @@ macos_frontend_select_display(struct comp_macos_frontend *cwm)
 	enum comp_macos_headset headset = comp_macos_headset_from_xdev(c->xdev);
 	NSScreen *screen = find_headset_screen(c, headset, true);
 	if (screen == nil) {
-		COMP_ERROR(c, "Could not find a display for %s",
-		           headset == COMP_MACOS_HEADSET_PSVR    ? "the PSVR"
-		           : headset == COMP_MACOS_HEADSET_PSVR2 ? "the PS VR2"
-		                                                 : "a PS VR2 or PSVR");
+		// Launchers search the log for "Could not find a display named 'PS VR2'".
+		COMP_ERROR(c, "Could not find a display %s",
+		           headset == COMP_MACOS_HEADSET_PSVR    ? "for the PSVR"
+		           : headset == COMP_MACOS_HEADSET_PSVR2 ? "named 'PS VR2' or a 4000-pixel-wide fallback"
+		                                                 : "named 'PS VR2', a 4000-pixel-wide fallback or a PSVR");
 		return nil;
 	}
 	CGDirectDisplayID display_id = comp_macos_frontend_display_id(screen);
