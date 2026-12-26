@@ -20,15 +20,27 @@ layout(push_constant) uniform FlowPush
 }
 p;
 
+// Luma around the current position, the same for every candidate.
+float currPatch[9];
+
+void
+loadCurrPatch(vec2 currPos, vec2 invSize)
+{
+	for (int i = 0; i < 9; ++i) {
+		vec2 offset = vec2(i % 3 - 1, i / 3 - 1);
+		currPatch[i] = textureLod(currLuma, (currPos + offset + 0.5) * invSize, 0.0).r;
+	}
+}
+
 vec2
-patchCost(vec2 currPos, vec2 prevPos, vec2 invSize)
+patchCost(vec2 prevPos, vec2 invSize)
 {
 	float sad = 0.0;
 	float census = 0.0;
 	float valid = 0.0;
 	const float eps = 0.012;
 
-	float cCenter = textureLod(currLuma, (currPos + 0.5) * invSize, 0.0).r;
+	float cCenter = currPatch[4];
 	vec2 pvCenter = textureLod(prevValid, (prevPos + 0.5) * invSize, 0.0).rg;
 	if (pvCenter.y < 0.75) {
 		return vec2(1e6, 0.0);
@@ -36,7 +48,6 @@ patchCost(vec2 currPos, vec2 prevPos, vec2 invSize)
 
 	for (int dy = -1; dy <= 1; ++dy) {
 		for (int dx = -1; dx <= 1; ++dx) {
-			vec2 cUV = (currPos + vec2(dx, dy) + 0.5) * invSize;
 			vec2 pUV = (prevPos + vec2(dx, dy) + 0.5) * invSize;
 			if (any(lessThan(pUV, vec2(0.0))) || any(greaterThan(pUV, vec2(1.0)))) {
 				continue;
@@ -45,7 +56,7 @@ patchCost(vec2 currPos, vec2 prevPos, vec2 invSize)
 			if (pv.y < 0.75) {
 				continue;
 			}
-			float cl = textureLod(currLuma, cUV, 0.0).r;
+			float cl = currPatch[(dy + 1) * 3 + dx + 1];
 			sad += abs(cl - pv.x);
 			float sC = cl - cCenter;
 			float sP = pv.x - pvCenter.x;
@@ -75,15 +86,22 @@ main()
 		initVel = textureLod(coarseFlow, (currPos + 0.5) * invSize, 0.0).xy * 2.0;
 	}
 
-	vec2 zeroRes = patchCost(currPos, currPos, invSize);
+	loadCurrPatch(currPos, invSize);
+	vec2 zeroRes = patchCost(currPos, invSize);
 	float costZero = zeroRes.x;
+
+	// Costs are never negative, so no motion can beat standing still by the margin.
+	if (costZero <= p.zeroMargin) {
+		imageStore(outFlow, gid, vec4(0.0));
+		return;
+	}
 
 	vec2 bestVel = vec2(0.0);
 	float bestCost = costZero;
 	float bestValid = zeroRes.y;
 
 	if (p.hasCoarse != 0 && dot(initVel, initVel) > 1e-4) {
-		vec2 r = patchCost(currPos, currPos - initVel, invSize);
+		vec2 r = patchCost(currPos - initVel, invSize);
 		float c = r.x + 0.001 * length(initVel);
 		if (c < bestCost) {
 			bestCost = c;
@@ -100,7 +118,7 @@ main()
 			if (cand.x == 0.0 && cand.y == 0.0) {
 				continue;
 			}
-			vec2 r = patchCost(currPos, currPos - cand, invSize);
+			vec2 r = patchCost(currPos - cand, invSize);
 			float c = r.x + 0.001 * length(cand);
 			if (c < bestCost) {
 				bestCost = c;
@@ -111,11 +129,11 @@ main()
 	}
 
 	if (dot(bestVel, bestVel) > 1e-4 && bestCost < costZero - p.zeroMargin) {
-		float cL = patchCost(currPos, currPos - (bestVel + vec2(-1.0, 0.0)), invSize).x;
-		float cR = patchCost(currPos, currPos - (bestVel + vec2(1.0, 0.0)), invSize).x;
-		float cU = patchCost(currPos, currPos - (bestVel + vec2(0.0, -1.0)), invSize).x;
-		float cD = patchCost(currPos, currPos - (bestVel + vec2(0.0, 1.0)), invSize).x;
-		float c0 = patchCost(currPos, currPos - bestVel, invSize).x;
+		float cL = patchCost(currPos - (bestVel + vec2(-1.0, 0.0)), invSize).x;
+		float cR = patchCost(currPos - (bestVel + vec2(1.0, 0.0)), invSize).x;
+		float cU = patchCost(currPos - (bestVel + vec2(0.0, -1.0)), invSize).x;
+		float cD = patchCost(currPos - (bestVel + vec2(0.0, 1.0)), invSize).x;
+		float c0 = patchCost(currPos - bestVel, invSize).x;
 		float denomX = cL + cR - 2.0 * c0;
 		float denomY = cU + cD - 2.0 * c0;
 		bestVel += vec2(denomX > 1e-4 ? clamp(0.5 * (cL - cR) / denomX, -0.5, 0.5) : 0.0,

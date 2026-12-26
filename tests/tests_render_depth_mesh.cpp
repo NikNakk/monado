@@ -301,12 +301,20 @@ TEST_CASE("Depth mesh reprojection lazy activation and opposite-eye disocclusion
 	render_shaders_fini(&shaders, &vk);
 }
 
-enum class DepthScenario { Moving, Solid, Yaw, Benchmark };
+enum class DepthScenario
+{
+	Moving,
+	Solid,
+	Yaw,
+	Benchmark,
+	Detailed,
+};
 
 static void
 run_depth_asw(DepthScenario scenario)
 {
-	const bool benchmark = scenario == DepthScenario::Benchmark;
+	const bool detailed = scenario == DepthScenario::Detailed;
+	const bool benchmark = detailed || scenario == DepthScenario::Benchmark;
 	const bool yaw = scenario == DepthScenario::Yaw;
 	const bool solid = scenario == DepthScenario::Solid;
 	setenv("XRT_COMPOSITOR_DEPTH_MESH", "1", 1);
@@ -382,10 +390,69 @@ run_depth_asw(DepthScenario scenario)
 		}
 	};
 
+	// Textured room with objects moving at different speeds and depths, seen by a moving camera.
+	const float camera_step = 0.01f;
+	auto make_detailed_frame = [&](float frame, std::array<Image, 2> &c_imgs, std::array<Image, 2> &d_imgs) {
+		auto noise = [](float u, float v) {
+			auto hash = [](int x, int y) {
+				uint32_t h = uint32_t(x) * 374761393u + uint32_t(y) * 668265263u;
+				h = (h ^ (h >> 13)) * 1274126177u;
+				return float((h ^ (h >> 16)) & 255u) / 255.0f;
+			};
+			int x = int(floorf(u)), y = int(floorf(v));
+			float fx = u - floorf(u), fy = v - floorf(v);
+			float a = hash(x, y) * (1 - fx) + hash(x + 1, y) * fx;
+			float b = hash(x, y + 1) * (1 - fx) + hash(x + 1, y + 1) * fx;
+			return a * (1 - fy) + b * fy;
+		};
+		for (uint32_t i = 0; i < 2; ++i) {
+			std::vector<uint8_t> rgba(size_t(W) * H * 4);
+			std::vector<float> depth(size_t(W) * H);
+			const float cam_x = eye_x[i] + camera_step * frame;
+			for (uint32_t y = 0; y < H; ++y) {
+				float ty = 1.0f - 2.0f * (float(y) + 0.5f) / float(H);
+				for (uint32_t x = 0; x < W; ++x) {
+					float tx = -1.0f + 2.0f * (float(x) + 0.5f) / float(W);
+					float z = 5.0f;
+					if (ty < 0.0f && -1.5f / ty < z)
+						z = -1.5f / ty;
+					float u = cam_x + tx * z, v = z < 5.0f ? z : ty * z;
+					float hue = 0.2f;
+					for (int o = 0; o < 6; ++o) {
+						float oz = 1.0f + 0.4f * float(o);
+						float speed = (o & 1 ? -1.0f : 1.0f) * (0.01f + 0.01f * float(o));
+						float ox = -1.0f + 0.4f * float(o) + speed * frame;
+						float oy = -0.5f + 0.2f * float(o);
+						float wx = cam_x + tx * oz - ox, wy = ty * oz - oy;
+						if (oz < z && wx * wx + wy * wy < 0.05f) {
+							z = oz, u = wx + float(o), v = wy, hue = 0.4f + 0.1f * float(o);
+						}
+					}
+					float n =
+					    0.6f * noise(u * 12.0f, v * 12.0f) + 0.4f * noise(u * 60.0f, v * 60.0f);
+					size_t idx = size_t(y) * W + x;
+					rgba[idx * 4 + 0] = uint8_t(255.0f * n * hue);
+					rgba[idx * 4 + 1] = uint8_t(255.0f * n);
+					rgba[idx * 4 + 2] = uint8_t(255.0f * n * (1.0f - hue));
+					rgba[idx * 4 + 3] = 255;
+					depth[idx] = (far_z * (z - near_z)) / (z * (far_z - near_z));
+				}
+			}
+			f.create_image(c_imgs[i], {W, H}, VK_FORMAT_R8G8B8A8_UNORM, rgba.data(), rgba.size());
+			f.create_image(d_imgs[i], {W, H}, VK_FORMAT_R32_SFLOAT, depth.data(),
+			               depth.size() * sizeof(float));
+		}
+	};
+
 	std::array<Image, 2> f1_color{}, f1_depth{}, f2_color{}, f2_depth{};
 	// Frame 1: card at [-0.30, +0.10]; Frame 2: card moved right +0.08 to [-0.22, +0.18].
-	make_frame(-angle, yaw ? -0.22f : -0.30f, yaw ? +0.18f : +0.10f, f1_color, f1_depth);
-	make_frame(0.0f, -0.22f, +0.18f, f2_color, f2_depth);
+	if (detailed) {
+		make_detailed_frame(0, f1_color, f1_depth);
+		make_detailed_frame(1, f2_color, f2_depth);
+	} else {
+		make_frame(-angle, yaw ? -0.22f : -0.30f, yaw ? +0.18f : +0.10f, f1_color, f1_depth);
+		make_frame(0.0f, -0.22f, +0.18f, f2_color, f2_depth);
+	}
 
 	auto make_input = [&](const std::array<Image, 2> &c, const std::array<Image, 2> &d, float alpha) {
 		render_depth_mesh_input in{};
@@ -418,12 +485,17 @@ run_depth_asw(DepthScenario scenario)
 		std::array<std::vector<double>, 2> times;
 		for (int n = 1; n <= 90; ++n) {
 			auto in = n % 2 ? make_input(f1_color, f1_depth, 0) : make_input(f2_color, f2_depth, 0);
+			for (int i = 0; detailed && i < 2; ++i) {
+				in.eyes[i].src_pose.position.x += n % 2 ? 0.0f : camera_step;
+				in.eyes[i].target_pose.position.x += n % 2 ? 0.0f : 1.5f * camera_step;
+			}
 			in.source_display_ns = n * 22222222LL;
 			for (int repeat : {0, 1}) {
 				in.target_display_ns = in.source_display_ns + repeat * 11111111LL;
 				auto start = std::chrono::steady_clock::now();
 				auto cmd = f.begin();
-				REQUIRE(render_depth_mesh_run(&r, cmd, &in, out_views) == (repeat != 0));
+				const bool drawn = render_depth_mesh_run(&r, cmd, &in, out_views);
+				REQUIRE((detailed || drawn == (repeat != 0)));
 				f.finish(cmd);
 				auto elapsed = std::chrono::steady_clock::now() - start;
 				if (n > 60) times[repeat].push_back(std::chrono::duration<double, std::milli>(elapsed).count());
@@ -432,8 +504,9 @@ run_depth_asw(DepthScenario scenario)
 		for (int repeat : {0, 1}) {
 			auto &samples = times[repeat];
 			std::sort(samples.begin(), samples.end());
-			std::printf("Stereo depth %ux%u %s wall median %.3f ms, p95 %.3f ms\n", W, H,
-			            repeat ? "repeat" : "fresh", (samples[14] + samples[15]) / 2, samples[28]);
+			std::printf("Stereo depth%s %ux%u %s wall median %.3f ms, p95 %.3f ms\n",
+			            detailed ? " detailed" : "", W, H, repeat ? "repeat" : "fresh",
+			            (samples[14] + samples[15]) / 2, samples[28]);
 		}
 	} else {
 		{
@@ -558,6 +631,11 @@ TEST_CASE("Depth ASW keeps a stationary card fixed in world space during yaw", "
 TEST_CASE("Stereo depth ASW at PS VR2 resolution", "[.asw_depth_benchmark][gpu]")
 {
 	run_depth_asw(DepthScenario::Benchmark);
+}
+
+TEST_CASE("Stereo depth ASW in a detailed moving scene", "[.asw_depth_benchmark][gpu]")
+{
+	run_depth_asw(DepthScenario::Detailed);
 }
 
 static void

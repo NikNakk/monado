@@ -1748,7 +1748,7 @@ dm_run(struct render_resources *r,
 	}
 
 	int64_t dec_opt = has_depth ? debug_get_num_option_depth_mesh_decimation() : 1;
-	uint32_t decimation = (dec_opt <= 1) ? 1 : 2;
+	uint32_t decimation = dec_opt <= 1 ? 1 : dec_opt >= 4 ? 4 : (uint32_t)dec_opt;
 	bool use_opposite = has_depth && debug_get_bool_option_depth_mesh_opposite_eye();
 
 	if (!dm->logged_init) {
@@ -2193,7 +2193,7 @@ dm_run(struct render_resources *r,
 			    .out_size = {(int32_t)bw, (int32_t)bh},
 			    .level = (int32_t)(l + 1),
 			    .rel_tol = 0.002f,
-			    .check_motion = can_estimate_motion && l == 0,
+			    .check_motion = can_estimate_motion,
 			};
 			vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dm->merge_pl, 0, 1,
 			                            &em->merge_sets[l], 0, NULL);

@@ -46,6 +46,47 @@ planarBlockPerspective(float c00,
 	       abs(pRight - right) <= tol && abs(pBottom - bottom) <= tol && abs(pCentre - centre) <= tol;
 }
 
+// Displacement in mesh texels, as the warp applies it to a vertex at this node.
+vec2
+nodeMotion(ivec2 node, vec2 size)
+{
+	vec4 mv = textureLod(motionField, vec2(node) / size, 0.0);
+	return mv.xy * mv.z * size;
+}
+
+/*
+ * A displaced midpoint would separate from a longer straight edge, so only merge
+ * where the nodes in between move almost exactly as the corners predict. The
+ * tolerance stays below the overlap the warp adds around merged quads.
+ */
+bool
+evenMotion(ivec2 origin, int halfSpan)
+{
+	const float tol = 0.1;
+	vec2 size = vec2(textureSize(motionField, 0));
+	vec2 m00 = nodeMotion(origin, size);
+	vec2 m20 = nodeMotion(origin + ivec2(2, 0) * halfSpan, size);
+	vec2 m02 = nodeMotion(origin + ivec2(0, 2) * halfSpan, size);
+	vec2 m11 = nodeMotion(origin + halfSpan, size);
+	// Checks the diagonal too, so a block passes only if it moves as one plane.
+	vec2 m22 = nodeMotion(origin + 2 * halfSpan, size);
+	vec2 error = max(abs(m20 + m02 - m00 - m22), abs(0.5 * (m20 + m02) - m11));
+	if (any(greaterThan(error, vec2(tol)))) {
+		return false;
+	}
+	if (all(equal(m00, vec2(0.0))) && all(equal(m20, vec2(0.0))) && all(equal(m02, vec2(0.0))) &&
+	    all(equal(m22, vec2(0.0))) && all(equal(m11, vec2(0.0)))) {
+		return true;
+	}
+	vec2 m10 = nodeMotion(origin + ivec2(1, 0) * halfSpan, size);
+	vec2 m01 = nodeMotion(origin + ivec2(0, 1) * halfSpan, size);
+	vec2 m21 = nodeMotion(origin + ivec2(2, 1) * halfSpan, size);
+	vec2 m12 = nodeMotion(origin + ivec2(1, 2) * halfSpan, size);
+	error = max(max(abs(0.5 * (m00 + m20) - m10), abs(0.5 * (m00 + m02) - m01)),
+	            max(abs(0.5 * (m20 + m22) - m21), abs(0.5 * (m02 + m22) - m12)));
+	return all(lessThanEqual(error, vec2(tol)));
+}
+
 void
 main()
 {
@@ -62,20 +103,12 @@ main()
 	uint m = imageLoad(inSidesOrMerged, c).r & imageLoad(inSidesOrMerged, c + ivec2(1, 0)).r &
 	         imageLoad(inSidesOrMerged, c + ivec2(0, 1)).r & imageLoad(inSidesOrMerged, c + ivec2(1, 1)).r;
 	bool ok = (u.level == 1) ? (m == 15u) : (m != 0u);
-	if (ok && u.checkMotion != 0) {
-		// A displaced midpoint would separate from a longer straight edge.
-		// Four bilinear taps cover the 2x2 block and its one-texel halo.
-		// Confidence is nonnegative, so any moving vertex prevents merging.
-		vec2 stepUV = 1.0 / vec2(textureSize(motionField, 0));
-		vec2 lo = vec2(c) * stepUV;
-		vec2 hi = vec2(c + 2) * stepUV;
-		float confidence = textureLod(motionField, lo, 0.0).z + textureLod(motionField, hi, 0.0).z +
-		                   textureLod(motionField, vec2(lo.x, hi.y), 0.0).z +
-		                   textureLod(motionField, vec2(hi.x, lo.y), 0.0).z;
-		ok = confidence == 0.0;
-	}
 	if (ok) {
 		ok = planarBlockPerspective(c00.x, c10.y, c01.z, c11.w, c10.x, c11.z, c01.x, c11.y, c11.x);
+	}
+	if (ok && u.checkMotion != 0) {
+		int halfSpan = 1 << (u.level - 1);
+		ok = evenMotion(c * halfSpan, halfSpan);
 	}
 	imageStore(outMerged, gid, uvec4(ok ? 1u : 0u, 0u, 0u, 0u));
 	imageStore(outRecords, gid, vec4(c00.x, c10.y, c01.z, c11.w));

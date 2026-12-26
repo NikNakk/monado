@@ -17,6 +17,27 @@ layout(push_constant) uniform FilterPush
 }
 p;
 
+// Whether any flow the filter could read at gid is confident enough to count.
+bool
+anyMotion(ivec2 gid, vec2 invSize)
+{
+	vec2 flowSize = vec2(textureSize(rawFlow, 0));
+	vec2 lo = (vec2(max(gid - 4, ivec2(0))) + 0.5) * invSize * flowSize - 0.5;
+	vec2 hi = (vec2(min(gid + 4, p.size - 1)) + 0.5) * invSize * flowSize - 0.5;
+	ivec2 first = ivec2(floor(lo));
+	ivec2 last = ivec2(floor(hi)) + 1;
+	for (int y = first.y; y <= last.y; y += 2) {
+		for (int x = first.x; x <= last.x; x += 2) {
+			// Gathers the 2x2 texels starting at (x, y).
+			vec4 conf = textureGather(rawFlow, (vec2(x, y) + 1.0) / flowSize, 2);
+			if (any(greaterThan(conf, vec4(0.2)))) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 void
 main()
 {
@@ -25,8 +46,12 @@ main()
 		return;
 	}
 
-	float dCenter = imageLoad(currDepth, gid).r;
 	vec2 invSize = 1.0 / vec2(p.size);
+	if (!anyMotion(gid, invSize)) {
+		imageStore(filteredFlow, gid, vec4(0.0));
+		return;
+	}
+	float dCenter = imageLoad(currDepth, gid).r;
 
 	vec2 velSum = vec2(0.0);
 	float velWeight = 0.0;
