@@ -697,7 +697,8 @@ psvr2_hmd_destroy(struct xrt_device *xdev)
 		hmd->camera_enable = false;
 	}
 
-	psvr2_free_et_data(hmd);
+	// Sends USB control transfers, so stop it while the device is still running.
+	psvr2_stop_et_thread(hmd);
 
 	if (hmd->usb_thread.initialized) {
 		os_thread_helper_lock(&hmd->usb_thread);
@@ -705,6 +706,9 @@ psvr2_hmd_destroy(struct xrt_device *xdev)
 		os_thread_helper_unlock(&hmd->usb_thread);
 		os_thread_helper_destroy(&hmd->usb_thread);
 	}
+
+	// Gaze packets are written from the USB thread, so free their data only once it has stopped.
+	psvr2_free_et_data(hmd);
 
 	if (hmd->usb_transfers_drained) {
 		psvr2_usb_destroy(hmd);

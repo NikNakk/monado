@@ -409,19 +409,24 @@ psvr2_eye_tracking_control_thread(void *usrptr)
 }
 
 void
-psvr2_free_et_data(struct psvr2_hmd *hmd)
+psvr2_stop_et_thread(struct psvr2_hmd *hmd)
 {
-	u_var_remove_root(&hmd->et_data);
-
 	// The minimal HMD path does not initialize the eye-tracking thread.
 	if (hmd->et_data.eye_tracking_thread.initialized) {
 		os_thread_helper_destroy(&hmd->et_data.eye_tracking_thread);
 	}
+}
+
+void
+psvr2_free_et_data(struct psvr2_hmd *hmd)
+{
+	u_var_remove_root(&hmd->et_data);
 
 	m_relation_history_destroy(&hmd->et_data.gaze_relation_history);
 
 	if (hmd->et_data.data_mutex_created) {
 		os_mutex_destroy(&hmd->et_data.data_mutex);
+		hmd->et_data.data_mutex_created = false;
 	}
 
 	// @note - the gaze USB transfer should have already been cancelled and freed by now in the main free function,

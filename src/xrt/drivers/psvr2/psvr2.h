@@ -520,6 +520,11 @@ psvr2_usb_xfer_continue(struct libusb_transfer *xfer, const char *type);
 bool
 send_psvr2_control(struct psvr2_hmd *hmd, uint16_t report_id, uint8_t subcmd, uint8_t *pkt_data, uint32_t pkt_len);
 
+//! Stop the eye-tracking control thread, call while USB transfers still work.
+void
+psvr2_stop_et_thread(struct psvr2_hmd *hmd);
+
+//! Free the eye-tracking data, call only after the USB thread has stopped.
 void
 psvr2_free_et_data(struct psvr2_hmd *hmd);
 
