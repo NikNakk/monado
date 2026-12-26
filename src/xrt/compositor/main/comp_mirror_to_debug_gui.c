@@ -478,7 +478,8 @@ comp_mirror_do_blit(struct comp_mirror_to_debug_gui *m,
                     VkImageView from_view,
                     VkSampler from_sampler,
                     VkExtent2D from_extent,
-                    struct xrt_normalized_rect from_rect)
+                    struct xrt_normalized_rect from_rect,
+                    const char *capture_path)
 {
 	COMP_TRACE_MARKER();
 
@@ -704,9 +705,11 @@ comp_mirror_do_blit(struct comp_mirror_to_debug_gui *m,
 	struct xrt_frame *frame = &wrap->base_frame;
 	wrap = NULL;
 
-	char capture_path[1024];
-	if (u_session_mark_take_capture(capture_path, sizeof(capture_path))) {
+	char mark_path[1024];
+	if (capture_path != NULL) {
 		write_capture_ppm(frame, capture_path);
+	} else if (u_session_mark_take_capture(mark_path, sizeof(mark_path))) {
+		write_capture_ppm(frame, mark_path);
 	}
 
 	u_sink_debug_push_frame(&m->debug_sink, frame);

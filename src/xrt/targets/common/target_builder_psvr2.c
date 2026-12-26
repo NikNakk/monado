@@ -133,8 +133,8 @@ psvr2_replay_open(struct psvr2_builder *pb,
 
 	(void)psvr2_set_replay_head(head_xdev, remote_head);
 	U_LOG_W(
-	    "PSVR2_REPLAY_REMOTE_PORT=%u: PS VR2 display with replayed head and controller poses; Sense and gaze off",
-	    port);
+	    "PSVR2_REPLAY_REMOTE_PORT=%u: PS VR2 display with replayed head and controller poses; Sense off, gaze %s",
+	    port, remote_head->supported.eye_gaze ? "simulated" : "off");
 
 	*out_left = left;
 	*out_right = right;

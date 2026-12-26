@@ -31,10 +31,21 @@ extern "C" {
  *
  * @ingroup drv_remote
  */
+struct r_replay_frame
+{
+	struct r_remote_data devices;
+	struct xrt_pose aim[2];
+};
+
 struct r_hub
 {
 	// System devices wrapper.
 	struct xrt_system_devices base;
+
+	// Immutable frames and a shared read-only index, private to a replay run.
+	struct r_replay_frame *frames;
+	uint32_t frame_count;
+	const uint32_t *cursor;
 
 	//! System node for coordinated teardown.
 	struct xrt_system_node node;
@@ -74,6 +85,19 @@ struct r_hub
 		bool hmd, left, right;
 	} gui;
 };
+
+// A device query retains the same immutable frame throughout the call.
+static inline const struct r_replay_frame *
+r_replay_current(const struct r_hub *r)
+{
+#ifdef XRT_OS_OSX
+	if (r->cursor != NULL) {
+		uint32_t index = __atomic_load_n(r->cursor, __ATOMIC_ACQUIRE);
+		return &r->frames[index < r->frame_count ? index : r->frame_count - 1];
+	}
+#endif
+	return NULL;
+}
 
 /*!
  * HMD

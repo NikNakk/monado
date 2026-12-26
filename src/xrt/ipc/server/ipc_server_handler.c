@@ -27,6 +27,7 @@
 #include "util/u_visibility_mask.h"
 #include "util/u_trace_marker.h"
 #include "util/u_timing_trace.h"
+#include "util/u_session_mark.h"
 
 #include "math/m_api.h"
 #include "util/u_play_area.h"
@@ -1581,6 +1582,11 @@ ipc_handle_compositor_layer_sync(volatile struct ipc_client_state *ics,
 	IPC_CHK_AND_RET(ics->server, xret, "_update_layers");
 
 	xrt_result_t commit_result = xrt_comp_layer_commit(ics->xc, sync_handle);
+#ifdef XRT_OS_OSX
+	if (commit_result == XRT_SUCCESS && slot.layer_count && getenv("REMOTE_REPLAY_APP_DIR")) {
+		u_session_replay_commit();
+	}
+#endif
 	ipc_submit_trace_event("after_commit", slot.data.frame_id, 0, slot.data.display_time_ns, slot.layer_count,
 	                       commit_result);
 
@@ -1646,6 +1652,11 @@ ipc_handle_compositor_layer_sync_with_semaphore(volatile struct ipc_client_state
 	IPC_CHK_AND_RET(ics->server, xret, "_update_layers");
 
 	xrt_result_t commit_result = xrt_comp_layer_commit_with_semaphore(ics->xc, xcsem, semaphore_value);
+#ifdef XRT_OS_OSX
+	if (commit_result == XRT_SUCCESS && slot.layer_count && getenv("REMOTE_REPLAY_APP_DIR")) {
+		u_session_replay_commit();
+	}
+#endif
 	ipc_submit_trace_event("after_commit", slot.data.frame_id, semaphore_value, slot.data.display_time_ns,
 	                       slot.layer_count, commit_result);
 

@@ -31,6 +31,16 @@ u_session_mark_capture_pending(void);
 bool
 u_session_mark_take_capture(char *out_path, size_t out_size);
 
+// Single-client, offscreen application replay (private remote-driver service).
+void
+u_session_replay_attach(uint32_t *cursor, uint32_t count, const char *dir, uint32_t warmup);
+
+void
+u_session_replay_commit(void);
+
+void
+u_session_replay_captured(void);
+
 //! Called once per compositor frame; wakes u_session_mark_wait_frame.
 void
 u_session_mark_frame_tick(void);

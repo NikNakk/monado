@@ -36,9 +36,9 @@ r_hmd(struct xrt_device *xdev)
 }
 
 static inline void
-copy_head_center_to_relation(struct r_hmd *rh, struct xrt_space_relation *out_relation)
+copy_head_center_to_relation(const struct r_head_data *head, struct xrt_space_relation *out_relation)
 {
-	out_relation->pose = rh->r->latest.head.center;
+	out_relation->pose = head->center;
 	out_relation->relation_flags = (enum xrt_space_relation_flags)(
 	    XRT_SPACE_RELATION_ORIENTATION_VALID_BIT | XRT_SPACE_RELATION_POSITION_VALID_BIT |
 	    XRT_SPACE_RELATION_ORIENTATION_TRACKED_BIT | XRT_SPACE_RELATION_POSITION_TRACKED_BIT);
@@ -64,8 +64,24 @@ r_hmd_get_tracked_pose(struct xrt_device *xdev,
 {
 	struct r_hmd *rh = r_hmd(xdev);
 
+	const struct r_replay_frame *frame = r_replay_current(rh->r);
+	const struct r_head_data *head = frame ? &frame->devices.head : &rh->r->latest.head;
 	switch (name) {
-	case XRT_INPUT_GENERIC_HEAD_POSE: copy_head_center_to_relation(rh, out_relation); break;
+	case XRT_INPUT_GENERIC_HEAD_POSE: copy_head_center_to_relation(head, out_relation); break;
+	case XRT_INPUT_GENERIC_EYE_GAZE_POSE: {
+		if (!frame || !xdev->supported.eye_gaze) {
+			return XRT_ERROR_POSE_NOT_SUPPORTED;
+		}
+		// Index the sweep by the immutable head sample, never by wall time or pose queries.
+		uint32_t index = (uint32_t)(frame - rh->r->frames);
+		float phase = (float)(index % 120) * (2.0f * (float)M_PI / 120.0f);
+		struct xrt_vec3 angles = {0.14f * sinf(2.0f * phase), 0.28f * sinf(phase), 0.0f};
+		struct xrt_quat local;
+		math_quat_from_euler_angles(&angles, &local);
+		copy_head_center_to_relation(head, out_relation);
+		math_quat_rotate(&head->center.orientation, &local, &out_relation->pose.orientation);
+		break;
+	}
 	default:
 		U_LOG_XDEV_UNSUPPORTED_INPUT(&rh->base, u_log_get_global_level(), name);
 		return XRT_ERROR_POSE_NOT_SUPPORTED;
@@ -86,7 +102,9 @@ r_hmd_get_view_poses(struct xrt_device *xdev,
 {
 	struct r_hmd *rh = r_hmd(xdev);
 
-	if (!rh->r->latest.head.per_view_data_valid) {
+	const struct r_replay_frame *frame = r_replay_current(rh->r);
+	const struct r_head_data *head = frame ? &frame->devices.head : &rh->r->latest.head;
+	if (!head->per_view_data_valid) {
 		return u_device_get_view_poses( //
 		    xdev,                       //
 		    default_eye_relation,       //
@@ -98,13 +116,13 @@ r_hmd_get_view_poses(struct xrt_device *xdev,
 		    out_poses);                 //
 	}
 
-	assert(view_count <= ARRAY_SIZE(rh->r->latest.head.views));
+	assert(view_count <= ARRAY_SIZE(head->views));
 
-	copy_head_center_to_relation(rh, out_head_relation);
+	copy_head_center_to_relation(head, out_head_relation);
 
 	for (uint32_t i = 0; i < view_count; i++) {
-		out_poses[i] = rh->r->latest.head.views[i].pose;
-		out_fovs[i] = rh->r->latest.head.views[i].fov;
+		out_poses[i] = head->views[i].pose;
+		out_fovs[i] = head->views[i].fov;
 	}
 
 	return XRT_SUCCESS;
@@ -118,7 +136,12 @@ r_hmd_create(struct r_hub *r)
 {
 	// Allocate.
 	const enum u_device_alloc_flags flags = U_DEVICE_ALLOC_HMD;
-	const uint32_t input_count = 1;
+	bool sweep = false;
+#ifdef XRT_OS_OSX
+	const char *mode = getenv("REMOTE_REPLAY_GAZE");
+	sweep = getenv("REMOTE_REPLAY_FRAMES") && mode && strcmp(mode, "sweep") == 0;
+#endif
+	const uint32_t input_count = sweep ? 2 : 1;
 	const uint32_t output_count = 0;
 	struct r_hmd *rh = U_DEVICE_ALLOCATE( //
 	    struct r_hmd, flags, input_count, output_count);
@@ -134,6 +157,11 @@ r_hmd_create(struct r_hub *r)
 	rh->base.device_type = XRT_DEVICE_TYPE_HMD;
 	rh->base.inputs[0].name = XRT_INPUT_GENERIC_HEAD_POSE;
 	rh->base.inputs[0].active = true;
+	if (sweep) {
+		rh->base.inputs[1].name = XRT_INPUT_GENERIC_EYE_GAZE_POSE;
+		rh->base.inputs[1].active = true;
+		rh->base.supported.eye_gaze = true;
+	}
 	rh->base.hmd->view_count = r->view_count;
 	rh->r = r;
 

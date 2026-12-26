@@ -19,6 +19,14 @@ cover reported moving-object gaps and late frames. The patch awaits headset vali
 cover KosmicKrisp and MoltenVK. Headset cadence and Wine depth delivery
 remain unverified.
 
+**26 December 2026 — frame-stepped session replay.** Merged from the
+17 December replay branch. The remote driver can read
+frame-indexed PS VR2 sessions from the Threshold XR regression helper.
+The private service also drives Open Brush and saves three stereo pairs.
+A scene readiness signal supports Talos VR and Half-Life 2 VR under Wine.
+See [session replay](macos-env-toggles.md#frame-stepped-session-replay).
+It is off unless `REMOTE_REPLAY_FRAMES` is set.
+
 **17 December 2026 — upstream integration candidate.** The local branch
 `integration/upstream-20261217` merges upstream `f00d9558b` onto
 `eeacc34e7` with the [compute scanout correction](macos-psvr2-timing-diagnostics.md#compute-scanout-row--17-december-2026).

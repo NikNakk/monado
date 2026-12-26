@@ -55,7 +55,9 @@ r_device_update_inputs(struct xrt_device *xdev)
 	struct r_hub *r = rd->r;
 
 	uint64_t now = os_monotonic_get_ns();
-	struct r_remote_controller_data *latest = rd->is_left ? &r->latest.left : &r->latest.right;
+	const struct r_replay_frame *frame = r_replay_current(r);
+	const struct r_remote_data *data = frame ? &frame->devices : &r->latest;
+	const struct r_remote_controller_data *latest = rd->is_left ? &data->left : &data->right;
 
 	// TODO: refactor those loops into one
 	if (!latest->active) {
@@ -110,7 +112,9 @@ r_device_get_tracked_pose(struct xrt_device *xdev,
 		return XRT_ERROR_POSE_NOT_SUPPORTED;
 	}
 
-	struct r_remote_controller_data *latest = rd->is_left ? &r->latest.left : &r->latest.right;
+	const struct r_replay_frame *frame = r_replay_current(r);
+	const struct r_remote_data *data = frame ? &frame->devices : &r->latest;
+	const struct r_remote_controller_data *latest = rd->is_left ? &data->left : &data->right;
 
 	/*
 	 * It's easier to reason about angular velocity if it's controlled in
@@ -120,7 +124,7 @@ r_device_get_tracked_pose(struct xrt_device *xdev,
 	math_quat_rotate_derivative(&latest->pose.orientation, &latest->angular_velocity,
 	                            &out_relation->angular_velocity);
 
-	out_relation->pose = latest->pose;
+	out_relation->pose = frame && name == XRT_INPUT_INDEX_AIM_POSE ? frame->aim[rd->is_left ? 0 : 1] : latest->pose;
 	out_relation->linear_velocity = latest->linear_velocity;
 
 	if (latest->active) {
@@ -150,7 +154,9 @@ r_device_get_hand_tracking(struct xrt_device *xdev,
 		return XRT_ERROR_INPUT_UNSUPPORTED;
 	}
 
-	struct r_remote_controller_data *latest = rd->is_left ? &r->latest.left : &r->latest.right;
+	const struct r_replay_frame *frame = r_replay_current(r);
+	const struct r_remote_data *data = frame ? &frame->devices : &r->latest;
+	const struct r_remote_controller_data *latest = rd->is_left ? &data->left : &data->right;
 
 	struct u_hand_tracking_curl_values values = {
 	    .little = latest->hand_curl[0],

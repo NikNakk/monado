@@ -133,7 +133,8 @@ comp_mirror_do_blit(struct comp_mirror_to_debug_gui *m,
                     VkImageView from_view,
                     VkSampler from_sampler,
                     VkExtent2D from_extent,
-                    struct xrt_normalized_rect from_rect);
+                    struct xrt_normalized_rect from_rect,
+                    const char *capture_path);
 
 /*!
  * Finalise the struct, frees and resources.
