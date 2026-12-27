@@ -39,6 +39,7 @@ set(SHADERS
     depth_mesh_fill_up.frag
     depth_mesh_motion_luma.frag
     depth_mesh_motion_pyramid.comp
+    depth_mesh_motion_camera.comp
     depth_mesh_motion_flow.comp
     depth_mesh_motion_filter.comp
     depth_mesh_asw_color.frag

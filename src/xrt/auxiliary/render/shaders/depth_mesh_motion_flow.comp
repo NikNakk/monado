@@ -9,6 +9,14 @@ layout(set = 0, binding = 1) uniform sampler2D prevValid;
 layout(set = 0, binding = 2) uniform sampler2D coarseFlow;
 layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D outFlow;
 
+struct CameraMotion
+{
+	vec4 shift; // xyz: current to previous position, w: 0 none, 1 whole view moved, 2 unclear
+	vec4 turn;
+};
+layout(set = 0, binding = 4, std430) readonly buffer Camera { CameraMotion camera; };
+layout(set = 0, binding = 5, r32f) uniform readonly image2D currDepth;
+
 layout(push_constant) uniform FlowPush
 {
 	ivec2 size;
@@ -17,6 +25,8 @@ layout(push_constant) uniform FlowPush
 	int hasCoarse;
 	int isFinal;
 	float zeroMargin;
+	vec4 fov;      // L, R, D, U (tangents)
+	int useCamera; // Whether camera holds an estimate.
 }
 p;
 
@@ -70,6 +80,77 @@ patchCost(vec2 prevPos, vec2 invSize)
 	return vec2((sad / valid) + 0.2 * (census / (2.0 * valid)), valid / 9.0);
 }
 
+float
+depthAt(ivec2 texel)
+{
+	vec2 uv = (vec2(texel) + 0.5) / vec2(p.size);
+	return imageLoad(currDepth, ivec2(uv * vec2(imageSize(currDepth)))).r;
+}
+
+// Rotates v about the direction of turn, by its length in radians.
+vec3
+turned(vec3 turn, vec3 v)
+{
+	float a2 = dot(turn, turn);
+	float a = sqrt(a2);
+	float s = a > 1e-3 ? sin(a) / a : 1.0 - a2 / 6.0;
+	float c = a > 1e-3 ? (1.0 - cos(a)) / a2 : 0.5;
+	return v + s * cross(turn, v) + c * cross(turn, cross(turn, v));
+}
+
+/*
+ * When the whole view moved, all that is left to find is what stayed with the player, such as
+ * menus and hands. Negative means the picture fits better without the movement.
+ */
+float
+stillEvidence(vec2 currPos, float id, vec2 invSize)
+{
+	if (id < 0.0) {
+		return 0.0;
+	}
+	vec2 span = vec2(p.fov.y - p.fov.x, p.fov.z - p.fov.w);
+	vec3 ray = vec3(p.fov.xw + (currPos + 0.5) * invSize * span, -1.0);
+	vec3 q = turned(camera.turn.xyz, ray) + camera.shift.xyz * id;
+	vec2 moved = (q.xy / max(-q.z, 0.05) - p.fov.xw) / span * vec2(p.size) - 0.5;
+	float still = patchCost(currPos, invSize).x;
+	float world = patchCost(moved, invSize).x;
+	if (still > 1e5) {
+		return 0.0;
+	}
+	// An object moving on its own fits neither. Only a good match counts as still.
+	float e = clamp(world - still, -0.1, 0.1);
+	return still < 0.05 ? -e : max(-e, 0.0);
+}
+
+void
+classify(ivec2 gid, vec2 invSize)
+{
+	float id = depthAt(gid);
+	loadCurrPatch(vec2(gid), invSize);
+	float score = stillEvidence(vec2(gid), id, invSize);
+	if (p.hasCoarse != 0) {
+		// Plain areas say nothing by themselves. Ask further out, on the same surface.
+		vec2 centre = (vec2(gid) + 0.5) * invSize;
+		vec2 step = 1.0 / vec2(p.coarseSize);
+		score *= 2.0;
+		for (int ring = 0; ring < 5; ++ring) {
+			float radius = float(1 << ring);
+			for (int k = 0; k < 8; ++k) {
+				float a = (float(k) + 0.5 * float(ring & 1)) * 0.78539816;
+				vec2 at = centre + radius * vec2(cos(a), sin(a)) * step;
+				if (any(lessThan(at, vec2(0.0))) || any(greaterThan(at, vec2(1.0)))) {
+					continue;
+				}
+				vec2 other = texelFetch(coarseFlow, ivec2(at * vec2(p.coarseSize)), 0).xz;
+				if (abs(other.y - id) <= 0.1 * max(id, other.y)) {
+					score += other.x / float(1 + ring);
+				}
+			}
+		}
+	}
+	imageStore(outFlow, gid, vec4(score, 0.0, id, 0.0));
+}
+
 void
 main()
 {
@@ -80,6 +161,15 @@ main()
 
 	vec2 invSize = 1.0 / vec2(p.size);
 	vec2 currPos = vec2(gid);
+
+	if (p.useCamera != 0 && camera.shift.w > 0.5) {
+		if (camera.shift.w > 1.5) {
+			imageStore(outFlow, gid, vec4(0.0));
+		} else {
+			classify(gid, invSize);
+		}
+		return;
+	}
 
 	vec2 initVel = vec2(0.0);
 	if (p.hasCoarse != 0) {

@@ -14,19 +14,37 @@ layout(set = 0, binding = 3, std430) readonly buffer DrawList
 drawList;
 layout(set = 0, binding = 4) uniform sampler2D motionField;
 
+struct CameraMotion
+{
+	vec4 shift; // xyz: current to previous position, w: 0 none, 1 whole view moved, 2 unclear
+	vec4 turn;
+};
+layout(set = 0, binding = 5, std430) readonly buffer Camera { CameraMotion camera; };
+
 layout(push_constant) uniform WarpPush
 {
 	mat4 sourceToTarget;
 	vec4 sourceFov;  // L, R, D, U (tangents)
 	vec4 targetFov;  // L, R, D, U (tangents)
 	vec4 colorRect;  // xy: offset, zw: scale (supports sub-rect and flip_y)
-	vec4 grid;       // x: meshW, y: meshH, z: nearZ, w: extrapolateScale (>0 primary ASW, <0 opposite-eye skip dynamic)
+	vec4 grid;       // x: meshW, y: meshH, z: nearZ, w: extrapolateScale (>0 primary ASW, <0 the same for the opposite eye, which skips moving objects)
 }
 u;
 
 layout(location = 0) out vec2 outSourceUV;
 layout(location = 1) flat out vec4 outUvBounds;
 layout(location = 2) flat out uint outSides;
+
+// Rotates v about the direction of turn, by its length in radians.
+vec3
+turned(vec3 turn, vec3 v)
+{
+	float a2 = dot(turn, turn);
+	float a = sqrt(a2);
+	float s = a > 1e-3 ? sin(a) / a : 1.0 - a2 / 6.0;
+	float c = a > 1e-3 ? (1.0 - cos(a)) / a2 : 0.5;
+	return v + s * cross(turn, v) + c * cross(turn, cross(turn, v));
+}
 
 void
 main()
@@ -81,6 +99,11 @@ main()
 		}
 	}
 	vec3 ray = vec3(mix(u.sourceFov.x, u.sourceFov.y, rayUV.x), mix(u.sourceFov.w, u.sourceFov.z, rayUV.y), -1.0);
+	if (u.grid.w != 0.0 && camera.shift.w == 1.0 && texelFetch(motionField, ivec2(i, j), 0).w >= 0.0) {
+		// Carry the movement of the whole view on. The estimate leads back to the previous frame.
+		float ahead = -abs(u.grid.w);
+		ray = turned(ahead * camera.turn.xyz, ray + ahead * camera.shift.xyz * id);
+	}
 	vec4 point = u.sourceToTarget * vec4(ray, id);
 	float z = -point.z;
 	vec4 f = u.targetFov;

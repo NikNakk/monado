@@ -1,0 +1,326 @@
+// Copyright 2026, Nick Kennedy
+// SPDX-License-Identifier: BSL-1.0
+#version 450
+
+/*
+ * Finds the one movement of the whole view that best explains the difference between
+ * the previous frame, already corrected for head movement, and the current one. That is
+ * how a game scrolls, turns or walks the player through its world.
+ *
+ * Depth says how far each pixel shifts for a given movement, which leaves six unknowns
+ * for the entire picture. They are fitted with robust Gauss-Newton steps from coarse to
+ * fine. Everything runs in one workgroup, to avoid a barrier between dispatches per step.
+ */
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) uniform sampler2D coarseCurr;
+layout(set = 0, binding = 1) uniform sampler2D coarsePrev; // luma, valid
+layout(set = 0, binding = 2) uniform sampler2D fineCurr;
+layout(set = 0, binding = 3) uniform sampler2D finePrev;
+layout(set = 0, binding = 4, r32f) uniform readonly image2D invDepth;
+
+struct CameraMotion
+{
+	vec4 shift; // xyz: current to previous position, w: mode
+	vec4 turn;  // xyz: current to previous rotation, in radians about its direction, w: unused
+};
+layout(set = 0, binding = 5, std430) buffer Camera0 { CameraMotion camera0; };
+layout(set = 0, binding = 6, std430) buffer Camera1 { CameraMotion camera1; };
+
+layout(push_constant) uniform CameraPush
+{
+	vec4 fov;       // L, R, D, U (tangents)
+	vec4 eyeTurn;   // Quaternion from the first to the second eye.
+	vec4 eyeShift;  // xyz: position of the first eye seen from the second, w: whether camera0 holds the last motion
+}
+p;
+
+const float MODE_LOCAL = 0.0;  // The view itself did not move: search for moving objects.
+const float MODE_CAMERA = 1.0; // Move the world as one.
+const float MODE_HOLD = 2.0;   // Much changed but not as one movement, or too little to tell: do not guess.
+
+const int GROUP = 128;
+const int TERMS = 34;   // 21 for the matrix, 6 for the vector, then see below.
+const int ERROR = 27;   // Limited error of all samples, and their number.
+const int COUNT = 28;
+const int CLOSE_ERROR = 29; // The same for samples which fit reasonably, for the scale.
+const int CLOSE_COUNT = 30;
+const int INLIERS = 31;
+const int LOG_DEPTH = 32;
+const int MOVED = 33; // Distance moved, as a part of the picture.
+const int STAGES = 4;
+const int SAMPLES[STAGES] = int[](6, 6, 10, 20); // Per invocation.
+const int STEPS[STAGES] = int[](6, 5, 3, 3);
+
+shared float s_acc[GROUP * TERMS];
+shared float s_sum[TERMS];
+shared vec3 s_shift;
+shared vec3 s_turn;
+shared float s_scale;
+shared float s_near;
+
+float acc[TERMS];
+
+vec2
+fetchPrev(int stage, vec2 uv)
+{
+	if (stage == 3) {
+		return textureLod(finePrev, uv, 0.0).rg;
+	}
+	if (stage == 2) {
+		return textureLod(coarsePrev, uv, 0.0).rg;
+	}
+	vec2 d = (stage == 0 ? 1.0 : 0.5) / vec2(textureSize(coarsePrev, 0));
+	vec2 a = textureLod(coarsePrev, uv - d, 0.0).rg;
+	vec2 b = textureLod(coarsePrev, uv + d, 0.0).rg;
+	vec2 c = textureLod(coarsePrev, uv + vec2(d.x, -d.y), 0.0).rg;
+	vec2 e = textureLod(coarsePrev, uv + vec2(-d.x, d.y), 0.0).rg;
+	return vec2(0.25 * (a.x + b.x + c.x + e.x), min(min(a.y, b.y), min(c.y, e.y)));
+}
+
+float
+fetchCurr(int stage, vec2 uv)
+{
+	if (stage == 3) {
+		return textureLod(fineCurr, uv, 0.0).r;
+	}
+	if (stage == 2) {
+		return textureLod(coarseCurr, uv, 0.0).r;
+	}
+	vec2 d = (stage == 0 ? 1.0 : 0.5) / vec2(textureSize(coarseCurr, 0));
+	return 0.25 * (textureLod(coarseCurr, uv - d, 0.0).r + textureLod(coarseCurr, uv + d, 0.0).r +
+	               textureLod(coarseCurr, uv + vec2(d.x, -d.y), 0.0).r +
+	               textureLod(coarseCurr, uv + vec2(-d.x, d.y), 0.0).r);
+}
+
+// Even but irregular coverage, so that a regular pattern in the picture cannot line up with it.
+vec2
+sampleUV(int index)
+{
+	return fract(0.5 + float(index) * vec2(0.7548777, 0.5698403));
+}
+
+// Rotates v about the direction of turn, by its length in radians.
+vec3
+turned(vec3 turn, vec3 v)
+{
+	float a2 = dot(turn, turn);
+	float a = sqrt(a2);
+	float s = a > 1e-3 ? sin(a) / a : 1.0 - a2 / 6.0;
+	float c = a > 1e-3 ? (1.0 - cos(a)) / a2 : 0.5;
+	return v + s * cross(turn, v) + c * cross(turn, cross(turn, v));
+}
+
+// Adds this invocation's samples for the given movement, with derivatives if they are wanted.
+void
+accumulate(int stage, vec3 shift, vec3 turn, float scale, bool derivatives)
+{
+	for (int i = 0; i < TERMS; ++i) {
+		acc[i] = 0.0;
+	}
+	vec2 h = (stage == 3 ? 1.0 / vec2(textureSize(fineCurr, 0))
+	                     : float(stage == 0 ? 4 : (stage == 1 ? 2 : 1)) / vec2(textureSize(coarseCurr, 0)));
+	ivec2 meshSize = imageSize(invDepth);
+	vec2 span = vec2(p.fov.y - p.fov.x, p.fov.z - p.fov.w);
+
+	for (int k = 0; k < SAMPLES[stage]; ++k) {
+		vec2 uv = sampleUV(k * GROUP + int(gl_LocalInvocationIndex));
+		float id = imageLoad(invDepth, ivec2(uv * vec2(meshSize))).r;
+		if (id < 0.0) {
+			continue;
+		}
+		vec3 ray = vec3(p.fov.xw + uv * span, -1.0);
+		vec3 q = turned(turn, ray) + shift * id;
+		float w = -q.z;
+		if (w < 0.05) {
+			continue;
+		}
+		vec2 puv = (q.xy / w - p.fov.xw) / span;
+		if (any(lessThan(puv, 2.0 * h)) || any(greaterThan(puv, 1.0 - 2.0 * h))) {
+			continue;
+		}
+		vec2 centre = fetchPrev(stage, puv);
+		if (centre.y < 0.9) {
+			continue;
+		}
+		float e = centre.x - fetchCurr(stage, uv);
+		if (derivatives) {
+			vec2 l = fetchPrev(stage, puv - vec2(h.x, 0.0));
+			vec2 r = fetchPrev(stage, puv + vec2(h.x, 0.0));
+			vec2 t = fetchPrev(stage, puv - vec2(0.0, h.y));
+			vec2 b = fetchPrev(stage, puv + vec2(0.0, h.y));
+			if (min(min(l.y, r.y), min(t.y, b.y)) < 0.9) {
+				continue;
+			}
+			vec2 g = vec2(r.x - l.x, b.x - t.x) / (2.0 * h * span);
+			vec3 j = vec3(g, dot(g, q.xy) / w) / w;
+			vec3 js = j * id;
+			vec3 jt = cross(ray, j);
+			float J[6] = float[](js.x, js.y, js.z, jt.x, jt.y, jt.z);
+			float x = e / (2.0 * scale);
+			float weight = 1.0 / ((1.0 + x * x) * (1.0 + x * x));
+			// A menu or hand near the eyes would shift the most by far, and so outweigh
+			// the world behind it. Limit its say to that of the usual distance.
+			weight /= 1.0 + (id * id) / (s_near * s_near);
+			int n = 0;
+			for (int a = 0; a < 6; ++a) {
+				for (int c = a; c < 6; ++c) {
+					acc[n++] += weight * J[a] * J[c];
+				}
+				acc[21 + a] += weight * J[a] * e;
+			}
+		}
+		acc[ERROR] += min(abs(e), 3.0 * scale);
+		acc[COUNT] += 1.0;
+		acc[MOVED] += length(puv - uv);
+		acc[LOG_DEPTH] += log(max(id, 1e-3));
+		if (abs(e) < 2.5 * scale) {
+			acc[CLOSE_ERROR] += abs(e);
+			acc[CLOSE_COUNT] += 1.0;
+		}
+		acc[INLIERS] += abs(e) < scale ? 1.0 : 0.0;
+	}
+	for (int i = 0; i < TERMS; ++i) {
+		s_acc[int(gl_LocalInvocationIndex) * TERMS + i] = acc[i];
+	}
+	memoryBarrierShared();
+	barrier();
+	for (int i = int(gl_LocalInvocationIndex); i < TERMS; i += GROUP) {
+		float sum = 0.0;
+		for (int k = 0; k < GROUP; ++k) {
+			sum += s_acc[k * TERMS + i];
+		}
+		s_sum[i] = sum;
+	}
+	memoryBarrierShared();
+	barrier();
+}
+
+// Solves the summed equations and moves the estimate, on one invocation.
+void
+takeStep()
+{
+	float m[6][7];
+	float unit[6];
+	int n = 0;
+	for (int a = 0; a < 6; ++a) {
+		for (int c = a; c < 6; ++c) {
+			m[a][c] = s_sum[n];
+			m[c][a] = s_sum[n++];
+		}
+		m[a][6] = -s_sum[21 + a];
+	}
+	// Turns and shifts differ in size, so solve in units of their own influence.
+	for (int a = 0; a < 6; ++a) {
+		unit[a] = m[a][a] > 1e-12 ? inversesqrt(m[a][a]) : 0.0;
+	}
+	for (int a = 0; a < 6; ++a) {
+		for (int c = 0; c < 6; ++c) {
+			m[a][c] *= unit[a] * unit[c];
+		}
+		m[a][6] *= unit[a];
+		m[a][a] += 1e-4 + (unit[a] == 0.0 ? 1.0 : 0.0);
+	}
+	for (int a = 0; a < 6; ++a) {
+		float inv = 1.0 / max(m[a][a], 1e-6);
+		for (int row = a + 1; row < 6; ++row) {
+			float f = m[row][a] * inv;
+			for (int c = a; c < 7; ++c) {
+				m[row][c] -= f * m[a][c];
+			}
+		}
+	}
+	float x[6];
+	for (int a = 5; a >= 0; --a) {
+		float v = m[a][6];
+		for (int c = a + 1; c < 6; ++c) {
+			v -= m[a][c] * x[c];
+		}
+		x[a] = v / max(m[a][a], 1e-6);
+	}
+	s_shift += vec3(x[0] * unit[0], x[1] * unit[1], x[2] * unit[2]);
+	s_turn += vec3(x[3] * unit[3], x[4] * unit[4], x[5] * unit[5]);
+}
+
+vec3
+rotate(vec4 q, vec3 v)
+{
+	return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
+}
+
+void
+main()
+{
+	const bool first = gl_LocalInvocationIndex == 0u;
+
+	accumulate(STAGES - 1, vec3(0.0), vec3(0.0), 0.03, false);
+	float stillError = s_sum[ERROR] / max(s_sum[COUNT], 1.0);
+	float stillInliers = s_sum[INLIERS] / max(s_sum[COUNT], 1.0);
+	if (stillError < 0.002) {
+		if (first) {
+			// Nothing moved, or only something small.
+			camera0.shift = vec4(0.0, 0.0, 0.0, MODE_LOCAL);
+			camera1.shift = vec4(0.0, 0.0, 0.0, MODE_LOCAL);
+		}
+		return;
+	}
+
+	// Start from rest or from the last movement, whichever fits better.
+	const bool hasLast = p.eyeShift.w > 0.0 && camera0.shift.w != MODE_LOCAL;
+	const vec3 lastShift = hasLast ? camera0.shift.xyz : vec3(0.0);
+	const vec3 lastTurn = hasLast ? camera0.turn.xyz : vec3(0.0);
+	accumulate(0, vec3(0.0), vec3(0.0), 0.1, false);
+	float restError = s_sum[ERROR] / max(s_sum[COUNT], 1.0);
+	accumulate(0, lastShift, lastTurn, 0.1, false);
+	float lastError = s_sum[ERROR] / max(s_sum[COUNT], 1.0);
+	if (first) {
+		bool useLast = lastError < restError;
+		s_near = exp(s_sum[LOG_DEPTH] / max(s_sum[COUNT], 1.0));
+		s_shift = useLast ? lastShift : vec3(0.0);
+		s_turn = useLast ? lastTurn : vec3(0.0);
+		s_scale = clamp(1.3 * min(restError, lastError), 0.004, 0.1);
+	}
+	memoryBarrierShared();
+	barrier();
+
+	for (int stage = 0; stage < STAGES; ++stage) {
+		for (int i = 0; i < STEPS[stage]; ++i) {
+			accumulate(stage, s_shift, s_turn, s_scale, true);
+			if (first) {
+				takeStep();
+				// Leaves out what fits badly, so that menus and moving objects do not widen it.
+				s_scale = clamp(1.4 * s_sum[CLOSE_ERROR] / max(s_sum[CLOSE_COUNT], 1.0), 0.004, 0.1);
+			}
+			memoryBarrierShared();
+			barrier();
+		}
+	}
+
+	accumulate(STAGES - 1, s_shift, s_turn, 0.03, false);
+	float movedError = s_sum[ERROR] / max(s_sum[COUNT], 1.0);
+	float movedInliers = s_sum[INLIERS] / max(s_sum[COUNT], 1.0);
+	float moved = s_sum[MOVED] / max(s_sum[COUNT], 1.0);
+	float covered = s_sum[COUNT] / float(GROUP * SAMPLES[STAGES - 1]);
+
+	if (!first) {
+		return;
+	}
+	bool sane = !any(isnan(s_shift)) && !any(isnan(s_turn)) && dot(s_turn, s_turn) < 0.1;
+	float mode = MODE_LOCAL;
+	if (sane && covered > 0.3 && movedInliers > 0.5 && moved > 0.0001 && movedError < 0.95 * stillError) {
+		mode = MODE_CAMERA;
+	} else if (stillInliers < 0.6 || moved > 0.0001) {
+		mode = MODE_HOLD;
+	}
+	if (mode != MODE_CAMERA) {
+		// Not applied, but a movement lost for a moment is a good start for the next frame.
+		s_shift = mode == MODE_HOLD ? lastShift : vec3(0.0);
+		s_turn = mode == MODE_HOLD ? lastTurn : vec3(0.0);
+	}
+	camera0.shift = vec4(s_shift, mode);
+	camera0.turn = vec4(s_turn, 0.0);
+	// The same movement as seen from the other eye.
+	vec3 turn1 = rotate(p.eyeTurn, s_turn);
+	camera1.shift = vec4(rotate(p.eyeTurn, s_shift) + p.eyeShift.xyz - turned(turn1, p.eyeShift.xyz), mode);
+	camera1.turn = vec4(turn1, 0.0);
+}

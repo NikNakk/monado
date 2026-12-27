@@ -54,6 +54,17 @@ nodeMotion(ivec2 node, vec2 size)
 	return mv.xy * mv.z * size;
 }
 
+// A block moves with the world or stays with the player, never both.
+bool
+sameSide(ivec2 origin, int halfSpan)
+{
+	bool a = texelFetch(motionField, origin, 0).w < 0.0;
+	bool b = texelFetch(motionField, origin + ivec2(halfSpan, 0), 0).w < 0.0;
+	bool c = texelFetch(motionField, origin + ivec2(0, halfSpan), 0).w < 0.0;
+	bool d = texelFetch(motionField, origin + halfSpan, 0).w < 0.0;
+	return a == b && a == c && a == d;
+}
+
 /*
  * A displaced midpoint would separate from a longer straight edge, so only merge
  * where the nodes in between move almost exactly as the corners predict. The
@@ -108,7 +119,7 @@ main()
 	}
 	if (ok && u.checkMotion != 0) {
 		int halfSpan = 1 << (u.level - 1);
-		ok = evenMotion(c * halfSpan, halfSpan);
+		ok = sameSide(c * halfSpan, halfSpan) && evenMotion(c * halfSpan, halfSpan);
 	}
 	imageStore(outMerged, gid, uvec4(ok ? 1u : 0u, 0u, 0u, 0u));
 	imageStore(outRecords, gid, vec4(c00.x, c10.y, c01.z, c11.w));

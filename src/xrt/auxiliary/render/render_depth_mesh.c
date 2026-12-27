@@ -23,6 +23,7 @@
 #define DEPTH_MESH_MERGE_LEVELS 5
 #define DEPTH_MESH_FILL_LEVELS 6
 #define DEPTH_MESH_MOTION_LEVELS 4
+#define DEPTH_MESH_CAMERA_BYTES (8 * sizeof(float))
 // Stop predicting object motion during stalls, while retaining ordinary head reprojection.
 #define ASW_HISTORY_LIMIT_NS 100000000
 
@@ -142,6 +143,12 @@ struct render_depth_mesh
 	VkDescriptorSetLayout motion_pyr_dsl;
 	VkPipelineLayout motion_pyr_pl;
 	VkPipeline motion_pyr_pipe;
+	VkDescriptorSetLayout motion_camera_dsl;
+	VkPipelineLayout motion_camera_pl;
+	VkPipeline motion_camera_pipe;
+	VkDescriptorSet motion_camera_set;
+	struct render_buffer motion_camera[2]; // Movement of the whole view, as seen from each eye.
+	bool motion_camera_valid;              // Whether those hold an estimate since the last reset.
 	VkDescriptorSetLayout motion_flow_dsl;
 	VkPipelineLayout motion_flow_pl;
 	VkPipeline motion_flow_pipe;
@@ -238,6 +245,15 @@ struct dm_motion_flow_push
 	int32_t has_coarse;
 	int32_t is_final;
 	float zero_margin;
+	float fov[4];
+	int32_t use_camera;
+};
+
+struct dm_motion_camera_push
+{
+	float fov[4];
+	float eye_turn[4];
+	float eye_shift[4];
 };
 
 struct dm_motion_filt_push
@@ -246,6 +262,7 @@ struct dm_motion_filt_push
 	float depth_rel_tol;
 	float dyn_thresh_lo;
 	float dyn_thresh_hi;
+	int32_t use_camera;
 };
 
 static void
@@ -379,6 +396,11 @@ dm_destroy(struct vk_bundle *vk, struct render_depth_mesh *dm)
 	D(Pipeline, dm->motion_pyr_pipe);
 	D(PipelineLayout, dm->motion_pyr_pl);
 	D(DescriptorSetLayout, dm->motion_pyr_dsl);
+	D(Pipeline, dm->motion_camera_pipe);
+	D(PipelineLayout, dm->motion_camera_pl);
+	D(DescriptorSetLayout, dm->motion_camera_dsl);
+	render_buffer_fini(vk, &dm->motion_camera[0]);
+	render_buffer_fini(vk, &dm->motion_camera[1]);
 	D(Pipeline, dm->motion_flow_pipe);
 	D(PipelineLayout, dm->motion_flow_pl);
 	D(DescriptorSetLayout, dm->motion_flow_dsl);
@@ -582,7 +604,7 @@ dm_init_pipelines(struct render_resources *r, struct render_depth_mesh *dm)
 		return VK_ERROR_FEATURE_NOT_PRESENT;
 	}
 
-	// Descriptor pool: base 26 sets + 14 motion sets = 40 sets.
+	// Descriptor pool: base 26 sets + 15 motion sets = 41 sets.
 	VkDescriptorPoolSize pool_sizes[3] = {
 	    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 128},
 	    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 224},
@@ -678,15 +700,22 @@ dm_init_pipelines(struct render_resources *r, struct render_depth_mesh *dm)
 	                              &dm->emit_pipe);
 	VK_CHK_AND_RET(ret, "create_compute_pipeline(emit)");
 
+	for (uint32_t i = 0; i < 2; ++i) {
+		ret = render_buffer_init(vk, &dm->motion_camera[i], VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+		                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DEPTH_MESH_CAMERA_BYTES);
+		VK_CHK_AND_RET(ret, "render_buffer_init(motion_camera)");
+	}
+
 	// 4. Warp render pass & pipelines
-	VkDescriptorSetLayoutBinding warp_b[5] = {
+	VkDescriptorSetLayoutBinding warp_b[6] = {
 	    {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
 	    {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL},
 	    {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL},
 	    {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL},
 	    {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL},
+	    {5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL},
 	};
-	dsl_ci.bindingCount = 5;
+	dsl_ci.bindingCount = 6;
 	dsl_ci.pBindings = warp_b;
 	ret = vk->vkCreateDescriptorSetLayout(vk->device, &dsl_ci, NULL, &dm->warp_dsl);
 	VK_CHK_AND_RET(ret, "vkCreateDescriptorSetLayout(warp)");
@@ -923,13 +952,36 @@ dm_init_pipelines(struct render_resources *r, struct render_depth_mesh *dm)
 	                              dm->motion_pyr_pl, &dm->motion_pyr_pipe);
 	VK_CHK_AND_RET(ret, "create_compute_pipeline(motion_pyr)");
 
-	VkDescriptorSetLayoutBinding mflow_b[4] = {
+	VkDescriptorSetLayoutBinding mcam_b[7];
+	for (uint32_t b = 0; b < 7; ++b) {
+		mcam_b[b] = (VkDescriptorSetLayoutBinding){b,
+		                                           b < 4    ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+		                                           : b == 4 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+		                                                    : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+		                                           1, VK_SHADER_STAGE_COMPUTE_BIT, NULL};
+	}
+	dsl_ci.bindingCount = 7;
+	dsl_ci.pBindings = mcam_b;
+	ret = vk->vkCreateDescriptorSetLayout(vk->device, &dsl_ci, NULL, &dm->motion_camera_dsl);
+	VK_CHK_AND_RET(ret, "vkCreateDescriptorSetLayout(motion_camera)");
+	VkPushConstantRange mcam_pc = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(struct dm_motion_camera_push)};
+	pl_ci.pSetLayouts = &dm->motion_camera_dsl;
+	pl_ci.pPushConstantRanges = &mcam_pc;
+	ret = vk->vkCreatePipelineLayout(vk->device, &pl_ci, NULL, &dm->motion_camera_pl);
+	VK_CHK_AND_RET(ret, "vkCreatePipelineLayout(motion_camera)");
+	ret = create_compute_pipeline(vk, r->pipeline_cache, r->shaders->depth_mesh_motion_camera_comp,
+	                              dm->motion_camera_pl, &dm->motion_camera_pipe);
+	VK_CHK_AND_RET(ret, "create_compute_pipeline(motion_camera)");
+
+	VkDescriptorSetLayoutBinding mflow_b[6] = {
 	    {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
 	    {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
 	    {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
 	    {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	    {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	    {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
 	};
-	dsl_ci.bindingCount = 4;
+	dsl_ci.bindingCount = 6;
 	dsl_ci.pBindings = mflow_b;
 	ret = vk->vkCreateDescriptorSetLayout(vk->device, &dsl_ci, NULL, &dm->motion_flow_dsl);
 	VK_CHK_AND_RET(ret, "vkCreateDescriptorSetLayout(motion_flow)");
@@ -942,12 +994,13 @@ dm_init_pipelines(struct render_resources *r, struct render_depth_mesh *dm)
 	                              dm->motion_flow_pl, &dm->motion_flow_pipe);
 	VK_CHK_AND_RET(ret, "create_compute_pipeline(motion_flow)");
 
-	VkDescriptorSetLayoutBinding mfilt_b[3] = {
+	VkDescriptorSetLayoutBinding mfilt_b[4] = {
 	    {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
 	    {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
 	    {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+	    {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
 	};
-	dsl_ci.bindingCount = 3;
+	dsl_ci.bindingCount = 4;
 	dsl_ci.pBindings = mfilt_b;
 	ret = vk->vkCreateDescriptorSetLayout(vk->device, &dsl_ci, NULL, &dm->motion_filt_dsl);
 	VK_CHK_AND_RET(ret, "vkCreateDescriptorSetLayout(motion_filt)");
@@ -1038,6 +1091,9 @@ dm_init_pipelines(struct render_resources *r, struct render_depth_mesh *dm)
 		ret = vk->vkAllocateDescriptorSets(vk->device, &ai, &dm->fill_down_next_sets[l]);
 		VK_CHK_AND_RET(ret, "vkAllocateDescriptorSets(fill_down_next)");
 	}
+	ai.pSetLayouts = &dm->motion_camera_dsl;
+	ret = vk->vkAllocateDescriptorSets(vk->device, &ai, &dm->motion_camera_set);
+	VK_CHK_AND_RET(ret, "vkAllocateDescriptorSets(motion_camera)");
 	ai.pSetLayouts = &dm->fill_up_dsl;
 	ret = vk->vkAllocateDescriptorSets(vk->device, &ai, &dm->fill_up_set);
 	VK_CHK_AND_RET(ret, "vkAllocateDescriptorSets(fill_up)");
@@ -1363,9 +1419,11 @@ dm_ensure_eye_mesh(struct vk_bundle *vk,
 	}
 
 	VkDescriptorImageInfo pl_info = {dm->linear_sampler, em->prev_luma.view, VK_IMAGE_LAYOUT_GENERAL};
+	VkDescriptorBufferInfo cam_bi[2] = {{dm->motion_camera[0].buffer, 0, DEPTH_MESH_CAMERA_BYTES},
+	                                    {dm->motion_camera[1].buffer, 0, DEPTH_MESH_CAMERA_BYTES}};
 	VkDescriptorSet targets[3] = {dm->warp_sets[eye][0], dm->warp_sets[1 - eye][1], em->motion_reproj_set};
 	for (uint32_t t = 0; t < 3; ++t) {
-		VkWriteDescriptorSet ww[4] = {
+		VkWriteDescriptorSet ww[5] = {
 		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, targets[t], 1, 0, 1,
 		     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &cor_info, NULL, NULL},
 		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, targets[t], 2, 0, 1,
@@ -1374,8 +1432,10 @@ dm_ensure_eye_mesh(struct vk_bundle *vk,
 		     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &list_bi, NULL},
 		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, targets[t], 4, 0, 1,
 		     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &mf_info, NULL, NULL},
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, targets[t], 5, 0, 1,
+		     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &cam_bi[eye], NULL},
 		};
-		vk->vkUpdateDescriptorSets(vk->device, 4, ww, 0, NULL);
+		vk->vkUpdateDescriptorSets(vk->device, 5, ww, 0, NULL);
 	}
 	VkWriteDescriptorSet mr_b0 = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->motion_reproj_set, 0, 0, 1,
 	                              VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &pl_info, NULL, NULL};
@@ -1421,7 +1481,7 @@ dm_ensure_eye_mesh(struct vk_bundle *vk,
 		VkDescriptorImageInfo pv = {dm->linear_sampler, em->prev_valid[pyr_l].view, VK_IMAGE_LAYOUT_GENERAL};
 		VkDescriptorImageInfo cf = {dm->linear_sampler, em->flow_lvl[1 - f].view, VK_IMAGE_LAYOUT_GENERAL};
 		VkDescriptorImageInfo of = {VK_NULL_HANDLE, em->flow_lvl[f].view, VK_IMAGE_LAYOUT_GENERAL};
-		VkWriteDescriptorSet fw[4] = {
+		VkWriteDescriptorSet fw[6] = {
 		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->motion_flow_sets[f], 0, 0, 1,
 		     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cl, NULL, NULL},
 		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->motion_flow_sets[f], 1, 0, 1,
@@ -1430,23 +1490,56 @@ dm_ensure_eye_mesh(struct vk_bundle *vk,
 		     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cf, NULL, NULL},
 		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->motion_flow_sets[f], 3, 0, 1,
 		     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &of, NULL, NULL},
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->motion_flow_sets[f], 4, 0, 1,
+		     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &cam_bi[eye], NULL},
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->motion_flow_sets[f], 5, 0, 1,
+		     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &inv_info, NULL, NULL},
 		};
-		vk->vkUpdateDescriptorSets(vk->device, 4, fw, 0, NULL);
+		vk->vkUpdateDescriptorSets(vk->device, 6, fw, 0, NULL);
+	}
+
+	// The movement of the whole view is found in the first eye, and applied to both.
+	if (eye == 0) {
+		uint32_t top = em->motion_levels - 1;
+		VkDescriptorImageInfo images[5] = {
+		    {dm->linear_sampler, em->curr_luma[top].view, VK_IMAGE_LAYOUT_GENERAL},
+		    {dm->linear_sampler, em->prev_valid[top].view, VK_IMAGE_LAYOUT_GENERAL},
+		    {dm->linear_sampler, em->curr_luma[top - 1].view, VK_IMAGE_LAYOUT_GENERAL},
+		    {dm->linear_sampler, em->prev_valid[top - 1].view, VK_IMAGE_LAYOUT_GENERAL},
+		    inv_info,
+		};
+		VkWriteDescriptorSet cw[7];
+		for (uint32_t b = 0; b < 7; ++b) {
+			cw[b] = (VkWriteDescriptorSet){
+			    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+			    .dstSet = dm->motion_camera_set,
+			    .dstBinding = b,
+			    .descriptorCount = 1,
+			    .descriptorType = b < 4    ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+			                      : b == 4 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+			                               : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+			    .pImageInfo = b < 5 ? &images[b] : NULL,
+			    .pBufferInfo = b < 5 ? NULL : &cam_bi[b - 5],
+			};
+		}
+		vk->vkUpdateDescriptorSets(vk->device, 7, cw, 0, NULL);
 	}
 
 	// Motion filter set: flow_lvl[0] + inv_depth -> motion_field.
 	{
 		VkDescriptorImageInfo rf = {dm->linear_sampler, em->flow_lvl[0].view, VK_IMAGE_LAYOUT_GENERAL};
 		VkDescriptorImageInfo mf_out = {VK_NULL_HANDLE, em->motion_field.view, VK_IMAGE_LAYOUT_GENERAL};
-		VkWriteDescriptorSet flw[3] = {
+		VkWriteDescriptorSet flw[4] = {
 		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->motion_filt_set, 0, 0, 1,
 		     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &rf, NULL, NULL},
 		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->motion_filt_set, 1, 0, 1,
 		     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &inv_info, NULL, NULL},
 		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->motion_filt_set, 2, 0, 1,
 		     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &mf_out, NULL, NULL},
+		    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, em->motion_filt_set, 3, 0, 1,
+		     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &cam_bi[eye], NULL},
 		};
-		vk->vkUpdateDescriptorSets(vk->device, 3, flw, 0, NULL);
+		vk->vkUpdateDescriptorSets(vk->device, 4, flw, 0, NULL);
 	}
 
 	// Color-only ASW 1.0 descriptor sets.
@@ -1728,6 +1821,7 @@ dm_run(struct render_resources *r,
 		if (discontinuity || !run_asw_motion) {
 			em->has_prev_luma = false;
 			em->has_motion = false;
+			dm->motion_camera_valid = false;
 			em->curr_submit_ns = 0;
 			em->app_dt_ns = 0;
 		}
@@ -2120,6 +2214,33 @@ dm_run(struct render_resources *r,
 					                VK_ACCESS_SHADER_READ_BIT);
 				}
 
+				if (eye == 0) {
+					const struct xrt_pose *other = &in->eyes[1].src_pose;
+					struct xrt_pose world_to_other, eye_to_other;
+					math_pose_invert(other, &world_to_other);
+					math_pose_transform(&world_to_other, &e->src_pose, &eye_to_other);
+					struct dm_motion_camera_push cp = {
+					    .eye_turn = {eye_to_other.orientation.x, eye_to_other.orientation.y,
+					                 eye_to_other.orientation.z, eye_to_other.orientation.w},
+					    .eye_shift = {eye_to_other.position.x, eye_to_other.position.y,
+					                  eye_to_other.position.z,
+					                  dm->motion_camera_valid ? 1.0f : 0.0f},
+					};
+					fill_fov_tangents(&e->src_fov, cp.fov);
+					vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+					                      dm->motion_camera_pipe);
+					vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+					                            dm->motion_camera_pl, 0, 1, &dm->motion_camera_set,
+					                            0, NULL);
+					vk->vkCmdPushConstants(cmd, dm->motion_camera_pl, VK_SHADER_STAGE_COMPUTE_BIT,
+					                       0, sizeof(cp), &cp);
+					vk->vkCmdDispatch(cmd, 1, 1, 1);
+					dm->motion_camera_valid = true;
+					cmd_mem_barrier(vk, cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+					                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+					                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+				}
+
 				vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dm->motion_flow_pipe);
 				const int32_t radii[2] = {1, 3};
 				const float margins[2] = {0.012f, 0.015f};
@@ -2134,7 +2255,9 @@ dm_run(struct render_resources *r,
 					    .has_coarse = (f == 0) ? 1 : 0,
 					    .is_final = (f == 0) ? 1 : 0,
 					    .zero_margin = margins[f],
+					    .use_camera = dm->motion_camera_valid,
 					};
+					fill_fov_tangents(&e->src_fov, fp.fov);
 					vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
 					                            dm->motion_flow_pl, 0, 1, &em->motion_flow_sets[f], 0,
 					                            NULL);
@@ -2152,6 +2275,7 @@ dm_run(struct render_resources *r,
 				    .depth_rel_tol = 0.08f,
 				    .dyn_thresh_lo = 0.002f,
 				    .dyn_thresh_hi = 0.008f,
+				    .use_camera = dm->motion_camera_valid,
 				};
 				vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, dm->motion_filt_pl, 0,
 				                            1, &em->motion_filt_set, 0, NULL);
@@ -2379,7 +2503,7 @@ dm_run(struct render_resources *r,
 			owp.grid[0] = (float)dm->eyes[opp].mesh_w;
 			owp.grid[1] = (float)dm->eyes[opp].mesh_h;
 			owp.grid[2] = 0.05f;
-			owp.grid[3] = (alpha > 0.0f) ? -1.0f : 0.0f;
+			owp.grid[3] = -alpha;
 
 			vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dm->opposite_pipe);
 			vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, dm->warp_pl, 0, 1,

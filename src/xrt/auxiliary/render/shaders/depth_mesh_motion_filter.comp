@@ -8,12 +8,20 @@ layout(set = 0, binding = 0) uniform sampler2D rawFlow;   // 1/2 mesh res UV vel
 layout(set = 0, binding = 1, r32f) uniform readonly image2D currDepth; // mesh res inverse depth
 layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D filteredFlow;
 
+struct CameraMotion
+{
+	vec4 shift; // xyz: current to previous position, w: 0 none, 1 whole view moved, 2 unclear
+	vec4 turn;
+};
+layout(set = 0, binding = 3, std430) readonly buffer Camera { CameraMotion camera; };
+
 layout(push_constant) uniform FilterPush
 {
 	ivec2 size;
 	float depthRelTol;
 	float dynThreshLo;
 	float dynThreshHi;
+	int useCamera;
 }
 p;
 
@@ -38,6 +46,25 @@ anyMotion(ivec2 gid, vec2 invSize)
 	return false;
 }
 
+// Whether the surface at gid stayed with the player while the view moved.
+bool
+isStill(ivec2 gid, vec2 invSize)
+{
+	float id = imageLoad(currDepth, gid).r;
+	ivec2 flowSize = textureSize(rawFlow, 0);
+	ivec2 centre = ivec2((vec2(gid) + 0.5) * invSize * vec2(flowSize));
+	float score = 0.0;
+	for (int dy = -1; dy <= 1; ++dy) {
+		for (int dx = -1; dx <= 1; ++dx) {
+			vec2 f = texelFetch(rawFlow, clamp(centre + ivec2(dx, dy), ivec2(0), flowSize - 1), 0).xz;
+			if (abs(f.y - id) <= p.depthRelTol * max(id, f.y)) {
+				score += f.x;
+			}
+		}
+	}
+	return score < -0.1;
+}
+
 void
 main()
 {
@@ -47,6 +74,12 @@ main()
 	}
 
 	vec2 invSize = 1.0 / vec2(p.size);
+	if (p.useCamera != 0 && camera.shift.w > 0.5) {
+		// A negative mask tells the warp to leave this surface where it is.
+		bool still = camera.shift.w > 1.5 || isStill(gid, invSize);
+		imageStore(filteredFlow, gid, vec4(0.0, 0.0, 0.0, still ? -1.0 : 0.0));
+		return;
+	}
 	if (!anyMotion(gid, invSize)) {
 		imageStore(filteredFlow, gid, vec4(0.0));
 		return;

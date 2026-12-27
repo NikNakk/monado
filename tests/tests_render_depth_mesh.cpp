@@ -308,6 +308,7 @@ enum class DepthScenario
 	Yaw,
 	Benchmark,
 	Detailed,
+	Scroll,
 };
 
 static void
@@ -317,6 +318,7 @@ run_depth_asw(DepthScenario scenario)
 	const bool benchmark = detailed || scenario == DepthScenario::Benchmark;
 	const bool yaw = scenario == DepthScenario::Yaw;
 	const bool solid = scenario == DepthScenario::Solid;
+	const bool scroll = scenario == DepthScenario::Scroll;
 	setenv("XRT_COMPOSITOR_DEPTH_MESH", "1", 1);
 	setenv("XRT_COMPOSITOR_DEPTH_MESH_DECIMATION", benchmark ? "2" : "1", 1);
 	setenv("XRT_COMPOSITOR_DEPTH_MESH_MIN_TRANSLATION_MM", "2.0", 1);
@@ -345,7 +347,7 @@ run_depth_asw(DepthScenario scenario)
 	REQUIRE(vk_create_sampler_with_filter(&vk, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_FILTER_NEAREST,
 	                                      &nearest_sampler) == VK_SUCCESS);
 
-	const uint32_t W = benchmark ? 2800 : 128, H = benchmark ? 2856 : 128;
+	const uint32_t W = benchmark ? 2800 : (scroll ? 256 : 128), H = benchmark ? 2856 : (scroll ? 256 : 128);
 	const float near_z = 0.1f, far_z = 100.0f;
 	const float eye_x[2] = {-0.032f, +0.032f};
 	const float fov_angle = 0.78539816339f;
@@ -444,11 +446,50 @@ run_depth_asw(DepthScenario scenario)
 		}
 	};
 
+	// Posts in front of a wall, all scrolling past, behind a menu which stays with the player.
+	auto scroll_texel = [&](float frame, float cam_x, float tx, float ty, float &z) {
+		const float world_x = cam_x + 0.3f * frame;
+		auto pattern = [](float u, float v) {
+			return 0.45f + 0.2f * sinf(u * 9.0f + 2.0f * sinf(v * 4.0f)) + 0.2f * sinf(v * 7.0f + u * 3.1f);
+		};
+		z = 0.7f;
+		if (fabsf(cam_x + tx * z + 0.3f) < 0.15f && fabsf(ty * z - 0.2f) < 0.15f) {
+			return fmodf(ty * z * 20.0f + 20.0f, 1.0f) < 0.5f ? 0.95f : 0.1f;
+		}
+		z = 2.0f;
+		const float post = (world_x + tx * z) / 0.8f;
+		if (fabsf(post - roundf(post)) < 0.2f) {
+			return pattern(post * 2.0f, ty * z);
+		}
+		z = 5.0f;
+		return pattern(world_x + tx * z, ty * z + 1.0f);
+	};
+	auto make_scroll_frame = [&](float frame, std::array<Image, 2> &c_imgs, std::array<Image, 2> &d_imgs) {
+		for (uint32_t i = 0; i < 2; ++i) {
+			std::vector<uint8_t> rgba(size_t(W) * H * 4, 255);
+			std::vector<float> depth(size_t(W) * H);
+			for (uint32_t idx = 0; idx < W * H; ++idx) {
+				float tx = -1.0f + 2.0f * (float(idx % W) + 0.5f) / float(W);
+				float ty = 1.0f - 2.0f * (float(idx / W) + 0.5f) / float(H);
+				float z;
+				float c = scroll_texel(frame, eye_x[i], tx, ty, z);
+				rgba[idx * 4 + 0] = rgba[idx * 4 + 1] = rgba[idx * 4 + 2] = uint8_t(255.0f * c);
+				depth[idx] = (far_z * (z - near_z)) / (z * (far_z - near_z));
+			}
+			f.create_image(c_imgs[i], {W, H}, VK_FORMAT_R8G8B8A8_UNORM, rgba.data(), rgba.size());
+			f.create_image(d_imgs[i], {W, H}, VK_FORMAT_R32_SFLOAT, depth.data(),
+			               depth.size() * sizeof(float));
+		}
+	};
+
 	std::array<Image, 2> f1_color{}, f1_depth{}, f2_color{}, f2_depth{};
 	// Frame 1: card at [-0.30, +0.10]; Frame 2: card moved right +0.08 to [-0.22, +0.18].
 	if (detailed) {
 		make_detailed_frame(0, f1_color, f1_depth);
 		make_detailed_frame(1, f2_color, f2_depth);
+	} else if (scroll) {
+		make_scroll_frame(0, f1_color, f1_depth);
+		make_scroll_frame(1, f2_color, f2_depth);
 	} else {
 		make_frame(-angle, yaw ? -0.22f : -0.30f, yaw ? +0.18f : +0.10f, f1_color, f1_depth);
 		make_frame(0.0f, -0.22f, +0.18f, f2_color, f2_depth);
@@ -525,7 +566,7 @@ run_depth_asw(DepthScenario scenario)
 			f.finish(cmd);
 		}
 		{
-			auto in3 = make_input(f2_color, f2_depth, solid ? 0.5f : 1.0f);
+			auto in3 = make_input(f2_color, f2_depth, solid || scroll ? 0.5f : 1.0f);
 			for (auto &eye : in3.eyes) {
 				eye.target_pose.orientation = {0, sinf(angle / 2), 0, cosf(angle / 2)};
 			}
@@ -564,41 +605,67 @@ run_depth_asw(DepthScenario scenario)
 		REQUIRE(vk.vkMapMemory(vk.device, rb.memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS);
 		const auto *bytes = static_cast<const uint8_t *>(mapped);
 
-		// The right edge moves from x=77.6 to 80.1 at half scale or 82.7 at full scale.
-		const int edge = solid ? 78 : 80;
-		float rgb[3];
-		unpack_pixel(bytes, out_fmt, size_t(64) * W + edge, rgb);
-		INFO("Extrapolated leading edge (x=" << edge << ", y=64) rgb=(" << rgb[0] << "," << rgb[1] << "," << rgb[2] << ")");
-		CHECK(rgb[0] > 0.6f);
-		CHECK(rgb[2] < 0.3f);
-
-		// Check coverage across the face, including the region swept by the leading edge.
-		int holes = 0;
-		for (int y = 46; y < 82; ++y) {
-			for (int x = 61; x <= edge; ++x) {
-				unpack_pixel(bytes, out_fmt, size_t(y) * W + x, rgb);
-				holes += rgb[0] < 0.5f;
+		if (scroll) {
+			// Compare the first eye with the true picture, half a frame further on.
+			double error[2] = {}, repeat_error = 0.0; // [world, menu]
+			int count[2] = {};
+			for (int y = 16; y < int(H) - 16; ++y) {
+				for (int x = 16; x < int(W) - 16; ++x) {
+					float tx = -1.0f + 2.0f * (float(x) + 0.5f) / float(W);
+					float ty = 1.0f - 2.0f * (float(y) + 0.5f) / float(H);
+					float z, z_repeat, rgb[3];
+					float truth = scroll_texel(1.5f, eye_x[0], tx, ty, z);
+					float repeated = scroll_texel(1.0f, eye_x[0], tx, ty, z_repeat);
+					unpack_pixel(bytes, out_fmt, size_t(y) * W + x, rgb);
+					const int menu = z < 1.0f;
+					error[menu] += fabsf(rgb[1] - truth);
+					count[menu]++;
+					repeat_error += menu ? 0.0f : fabsf(repeated - truth);
+				}
 			}
-		}
-		CAPTURE(yaw);
-		CHECK(holes == 0);
+			CAPTURE(error[0] / count[0], error[1] / count[1], repeat_error / count[0]);
+			CHECK(error[0] < 0.2 * repeat_error);
+			CHECK(error[1] / count[1] < 0.004);
+			vk.vkUnmapMemory(vk.device, rb.memory);
+			render_buffer_fini(&vk, &rb);
+		} else {
+			// The right edge moves from x=77.6 to 80.1 at half scale or 82.7 at full scale.
+			const int edge = solid ? 78 : 80;
+			float rgb[3];
+			unpack_pixel(bytes, out_fmt, size_t(64) * W + edge, rgb);
+			INFO("Extrapolated leading edge (x=" << edge << ", y=64) rgb=(" << rgb[0] << "," << rgb[1]
+			                                     << "," << rgb[2] << ")");
+			CHECK(rgb[0] > 0.6f);
+			CHECK(rgb[2] < 0.3f);
 
-		if (yaw) {
-			// A fixed card's right edge moves from x=77.6 to x=84.4 under +0.1 rad yaw.
-			for (int x : {83, 85}) {
-				unpack_pixel(bytes, out_fmt, size_t(64) * W + x, rgb);
-				CHECK((rgb[0] > rgb[2]) == (x == 83));
+			// Check coverage across the face, including the region swept by the leading edge.
+			int holes = 0;
+			for (int y = 46; y < 82; ++y) {
+				for (int x = 61; x <= edge; ++x) {
+					unpack_pixel(bytes, out_fmt, size_t(y) * W + x, rgb);
+					holes += rgb[0] < 0.5f;
+				}
 			}
+			CAPTURE(yaw);
+			CHECK(holes == 0);
+
+			if (yaw) {
+				// A fixed card's right edge moves from x=77.6 to x=84.4 under +0.1 rad yaw.
+				for (int x : {83, 85}) {
+					unpack_pixel(bytes, out_fmt, size_t(64) * W + x, rgb);
+					CHECK((rgb[0] > rgb[2]) == (x == 83));
+				}
+			}
+
+			// Static background far from the card must remain pure BLUE.
+			unpack_pixel(bytes, out_fmt, size_t(64) * W + 16, rgb);
+			INFO("Static background (x=16, y=64) rgb=(" << rgb[0] << "," << rgb[1] << "," << rgb[2] << ")");
+			CHECK(rgb[2] > 0.7f);
+			CHECK(rgb[0] < 0.3f);
+
+			vk.vkUnmapMemory(vk.device, rb.memory);
+			render_buffer_fini(&vk, &rb);
 		}
-
-		// Static background far from the card must remain pure BLUE.
-		unpack_pixel(bytes, out_fmt, size_t(64) * W + 16, rgb);
-		INFO("Static background (x=16, y=64) rgb=(" << rgb[0] << "," << rgb[1] << "," << rgb[2] << ")");
-		CHECK(rgb[2] > 0.7f);
-		CHECK(rgb[0] < 0.3f);
-
-		vk.vkUnmapMemory(vk.device, rb.memory);
-		render_buffer_fini(&vk, &rb);
 	}
 	render_depth_mesh_fini(&r);
 	for (uint32_t i = 0; i < 2; ++i) {
@@ -631,6 +698,12 @@ TEST_CASE("Depth ASW keeps a stationary card fixed in world space during yaw", "
 TEST_CASE("Stereo depth ASW at PS VR2 resolution", "[.asw_depth_benchmark][gpu]")
 {
 	run_depth_asw(DepthScenario::Benchmark);
+}
+
+TEST_CASE("Depth mesh ASW moves a scrolling world as one and leaves a menu still",
+          "[render_depth_mesh][asw_motion][gpu]")
+{
+	run_depth_asw(DepthScenario::Scroll);
 }
 
 TEST_CASE("Stereo depth ASW in a detailed moving scene", "[.asw_depth_benchmark][gpu]")

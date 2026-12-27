@@ -63,6 +63,7 @@ struct render_shaders
 	VkShaderModule depth_mesh_fill_up_frag;
 	VkShaderModule depth_mesh_motion_luma_frag;
 	VkShaderModule depth_mesh_motion_pyramid_comp;
+	VkShaderModule depth_mesh_motion_camera_comp;
 	VkShaderModule depth_mesh_motion_flow_comp;
 	VkShaderModule depth_mesh_motion_filter_comp;
 	VkShaderModule depth_mesh_asw_color_frag;
