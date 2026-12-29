@@ -29,6 +29,9 @@
 #include "util/u_trace_marker.h"
 
 #include "util/comp_vulkan.h"
+#ifdef XRT_OS_OSX
+#include "util/comp_metal_semaphore_probe.h"
+#endif
 
 #include "multi/comp_multi_interface.h"
 #include "xrt/xrt_compositor.h"
@@ -252,6 +255,12 @@ compositor_init_vulkan(struct null_compositor *c)
 	if (xret != XRT_SUCCESS) {
 		return false;
 	}
+
+#ifdef XRT_OS_OSX
+	// Imported Metal arrays bypass base_create_swapchain and its lazy probe.
+	// Register the timeline provider before the first Stage 4 request.
+	comp_metal_semaphore_probe(vk);
+#endif
 
 	return true;
 }

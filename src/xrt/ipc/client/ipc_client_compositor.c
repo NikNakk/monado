@@ -1044,6 +1044,13 @@ ipc_compositor_get_reference_bounds_rect(struct xrt_compositor *xc,
 	xrt_result_t xret;
 
 	xret = ipc_call_compositor_get_reference_bounds_rect(icc->ipc_c, reference_space_type, bounds);
+#ifdef XRT_OS_OSX
+	// OpenXR treats both a missing bounds callback and unavailable bounds as
+	// XR_SPACE_BOUNDS_UNAVAILABLE. Preserve the result without logging an error.
+	if (xret == XRT_ERROR_NOT_IMPLEMENTED || xret == XRT_SPACE_BOUNDS_UNAVAILABLE) {
+		return xret;
+	}
+#endif
 	IPC_CHK_ALWAYS_RET(icc->ipc_c, xret, "ipc_call_compositor_get_reference_bounds_rect");
 }
 

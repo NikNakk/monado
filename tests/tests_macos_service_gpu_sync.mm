@@ -8,6 +8,7 @@
 #include "openxr/openxr_platform.h"
 #include "openxr/openxr_loader_negotiation.h"
 #include <dlfcn.h>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +17,8 @@
 #include <thread>
 #include <vector>
 #include <unistd.h>
+
+static std::atomic<unsigned> producer_signals{0};
 
 // Suppress only the producer completion signal, never enqueue a future GPU wait.
 // All other operations, including real texture writes, use the native queue.
@@ -30,9 +33,10 @@
 }
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value
 {
-	if (!self.suppress)
+	if (!self.suppress) {
 		[self.buffer encodeSignalEvent:event value:value];
-	else
+		++producer_signals;
+	} else
 		fprintf(stdout, "{\"event\":\"suppressed_signal\",\"value\":%llu}\n", (unsigned long long)value);
 }
 - (void)dealloc
@@ -86,7 +90,8 @@ main(int argc, char **argv)
 			const bool healthy_overlay = argc > 1 && std::string(argv[1]) == "overlay";
 			const bool array_three = argc > 1 && std::string(argv[1]) == "array-three";
 			const bool array_four = argc > 1 && std::string(argv[1]) == "array-four";
-			const bool array_test = array_three || array_four;
+			const bool null_stage4 = argc > 1 && std::string(argv[1]) == "null-stage4";
+			const bool array_test = array_three || array_four || null_stage4;
 			const bool projection_only = argc > 1 && std::string(argv[1]) == "projection-only";
 			const bool projection_quads = argc > 1 && std::string(argv[1]) == "projection-quads-four";
 			const bool quads_four = projection_quads || (argc > 1 && std::string(argv[1]) == "quads-four");
@@ -139,6 +144,7 @@ main(int argc, char **argv)
 			LOAD(xrGetSystem);
 			LOAD(xrGetMetalGraphicsRequirementsKHR);
 			LOAD(xrCreateSession);
+			LOAD(xrGetReferenceSpaceBoundsRect);
 			LOAD(xrPollEvent);
 			LOAD(xrBeginSession);
 			LOAD(xrEndSession);
@@ -184,6 +190,15 @@ main(int argc, char **argv)
 			sessionInfo.systemId = system;
 			XrSession session;
 			checked(xrCreateSession(instance, &sessionInfo, &session), "xrCreateSession");
+			if (null_stage4) {
+				for (auto type : {XR_REFERENCE_SPACE_TYPE_VIEW, XR_REFERENCE_SPACE_TYPE_LOCAL,
+				                  XR_REFERENCE_SPACE_TYPE_STAGE}) {
+					XrExtent2Df bounds{1, 1};
+					if (xrGetReferenceSpaceBoundsRect(session, type, &bounds) != XR_SPACE_BOUNDS_UNAVAILABLE ||
+					    bounds.width != 0 || bounds.height != 0)
+						throw std::runtime_error("Expected unavailable bounds with zero extent");
+				}
+			}
 			XrReferenceSpaceCreateInfo spaceInfo{};
 			spaceInfo.type = XR_TYPE_REFERENCE_SPACE_CREATE_INFO;
 			// A head-locked quad keeps pixel samples valid while a worn or
@@ -243,7 +258,7 @@ main(int argc, char **argv)
 			}
 			uint32_t count;
 			checked(xrEnumerateSwapchainImages(swapchain, 0, &count, nullptr), "images count");
-			if (array_test && count != (array_three ? 3u : 4u))
+			if ((array_three || array_four) && count != (array_three ? 3u : 4u))
 				throw std::runtime_error("Unexpected production swapchain image count");
 			fprintf(stdout, "{\"event\":\"swapchain\",\"images\":%u,\"array_size\":%u,\"width\":%u}\n",
 			        count, swapInfo.arraySize, swapInfo.width);
@@ -327,7 +342,10 @@ main(int argc, char **argv)
 					        (unsigned long long)fault);
 					fflush(stdout);
 				}
+				const unsigned previous_signals = producer_signals.load();
 				checked(xrReleaseSwapchainImage(swapchain, &release), "release");
+				if (null_stage4 && producer_signals.load() == previous_signals)
+					throw std::runtime_error("Metal release did not encode a Stage 4 signal");
 				XrCompositionLayerQuad quad{};
 				quad.type = XR_TYPE_COMPOSITION_LAYER_QUAD;
 				quad.space = space;

@@ -316,3 +316,36 @@ in the modified samples (0.276% versus 0.234%; maximum 33 ms versus 25 ms).
 Background load varied, so causation and strict tail non-regression remain
 unresolved. See [the matched comparison](macos-gpu-sync-headset-comparison.md)
 for exact variants, physical timestamp joins, full distributions and scope.
+
+## Null compositor Metal Stage 4 regression — 29 December 2026
+
+Tested on arm64 with MoltenVK, working tree based on `5e3201335`.
+Start a fresh service with a Metal array as the first swapchain. A simple
+BGRA IOSurface first goes through `base_create_swapchain` and can hide the
+bug by registering the shared-event provider. The array import bypasses
+that callback. The macOS null compositor now probes the Vulkan timeline
+provider during initialization, as the main compositor already does.
+
+```sh
+cmake --build build/arm64 --target monado-service openxr_monado tests_macos_service_gpu_sync
+VK_DRIVER_FILES=/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json \
+python3 scripts/macos/run-gpu-sync-service.py --output "$(mktemp -d)" \
+  --service-env XRT_COMPOSITOR_NULL=1 --service-env XRT_COMPOSITOR_NULL_FPS=90 \
+  --service-env XRT_MACOS_PRESENTER=wsi --service-env XRT_COMPOSITOR_COMPUTE=0 \
+  --client build/arm64/tests/tests_macos_service_gpu_sync null-stage4 120
+```
+
+The launcher uses a simulated HMD and an isolated Mach service. Its summary
+labels offscreen runs `debug_image` even with the null override. Check for
+`Null compositor starting` in `service.log`. The test requires unavailable
+VIEW, LOCAL and STAGE bounds with zero extent and an encoded Metal signal
+on each release. Check for `Metal IPC Stage 4 semaphore active` on the server
+and `Metal app-release Stage 4 ready` in `client.txt`.
+
+Before the fix the test reported three bounds errors, semaphore result -3
+and a missing release signal. After the fix both the command above and a
+separate `SIMULATED_DESKTOP=1` run passed with 120 each of `semaphore_pushed`,
+`semaphore_wait_start` and `semaphore_ready` in the client GPU trace, without
+bounds errors or blocking fallback. The main compositor's offscreen
+`array-four` control also completed 120 waits. These runs do not establish
+Unity cadence or physical PS VR2 presentation.
