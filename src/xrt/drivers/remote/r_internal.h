@@ -125,6 +125,9 @@ struct r_device
 	struct u_hand_tracking hand_tracking;
 
 	bool is_left;
+
+	//! Present as a PlayStation Sense controller instead of a Valve Index one.
+	bool is_sense;
 };
 
 

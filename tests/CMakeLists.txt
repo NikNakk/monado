@@ -552,6 +552,19 @@ if(APPLE)
 		set_target_properties(
 			tests_macos_remote_driver_pose_probe PROPERTIES FOLDER monado_tests
 			)
+
+		add_executable(tests_remote_controllers tests_remote_controllers.cpp)
+		target_link_libraries(
+			tests_remote_controllers PRIVATE xrt-external-catch2 drv_remote drv_includes base
+							 xrt-interfaces aux_util
+			)
+		set_target_properties(tests_remote_controllers PROPERTIES FOLDER monado_tests)
+		foreach(mode index sense)
+			add_test(NAME tests_remote_controllers_${mode} COMMAND tests_remote_controllers)
+			set_tests_properties(
+				tests_remote_controllers_${mode} PROPERTIES ENVIRONMENT "REMOTE_CONTROLLERS=${mode}"
+				)
+		endforeach()
 	endif()
 endif()
 

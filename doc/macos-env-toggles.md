@@ -1642,7 +1642,10 @@ opens no TCP listener and ignores user remote settings during replay.
 Without the frames variable the standard remote driver is unchanged.
 
 The recorded root is used as stage and grip and aim are independent.
-Buttons use the Index profile. This path does not emulate the optical
+Set `REMOTE_CONTROLLERS=sense` to present the controllers as PlayStation
+Sense ones, with the real driver's binding profiles, so applications get the
+same Touch bindings as on a PS VR2. Share, options and hand tracking are
+absent. The default, `index`, presents Valve Index controllers. This path does not emulate the optical
 tracker, recentering or gaze, and makes no headset performance claim.
 
 ### Application-driven stereo capture

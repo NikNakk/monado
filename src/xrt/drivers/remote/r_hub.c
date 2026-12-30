@@ -585,8 +585,10 @@ r_create_devices(struct xrt_system_context *xsctx,
 	r->base.static_xdevs[r->base.static_xdev_count++] = right;
 
 	r->base.static_roles.head = head;
-	r->base.static_roles.hand_tracking.conforming.left = left;
-	r->base.static_roles.hand_tracking.conforming.right = right;
+	if (left->supported.hand_tracking && right->supported.hand_tracking) {
+		r->base.static_roles.hand_tracking.conforming.left = left;
+		r->base.static_roles.hand_tracking.conforming.right = right;
+	}
 
 	u_system_devices_supported_from_static_roles(&r->base, &r->base.supported);
 

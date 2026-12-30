@@ -108,8 +108,11 @@ psvr2_replay_open(struct psvr2_builder *pb,
 	}
 
 	struct xrt_device *remote_head = remote->static_roles.head;
-	struct xrt_device *left = remote->static_roles.hand_tracking.conforming.left;
-	struct xrt_device *right = remote->static_roles.hand_tracking.conforming.right;
+	// Simulated Sense controllers have no hand-tracking role, so go by the controller roles.
+	struct xrt_system_roles roles = XRT_SYSTEM_ROLES_INIT;
+	xrt_result_t xret = xrt_system_devices_get_roles(remote, &roles);
+	struct xrt_device *left = xret == XRT_SUCCESS && roles.left >= 0 ? remote->static_xdevs[roles.left] : NULL;
+	struct xrt_device *right = xret == XRT_SUCCESS && roles.right >= 0 ? remote->static_xdevs[roles.right] : NULL;
 	if (remote_head == NULL || left == NULL || right == NULL ||
 	    xsysd->static_xdev_count + 2 > ARRAY_SIZE(xsysd->static_xdevs) ||
 	    !psvr2_set_teardown_hook(head_xdev, psvr2_replay_teardown, ctx)) {

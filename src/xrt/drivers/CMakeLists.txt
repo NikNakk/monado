@@ -212,6 +212,7 @@ endif()
 if(XRT_BUILD_DRIVER_PSSENSE)
 	add_library(
 		drv_pssense STATIC
+		pssense/pssense_bindings.h
 		pssense/pssense_driver.c
 		pssense/pssense_clock.c
 		pssense/pssense_clock.h
@@ -292,7 +293,7 @@ if(XRT_BUILD_DRIVER_REMOTE)
 		remote/r_interface.h
 		remote/r_internal.h
 		)
-	target_link_libraries(drv_remote PRIVATE xrt-interfaces aux_util aux_vive base)
+	target_link_libraries(drv_remote PRIVATE xrt-interfaces drv_includes aux_util aux_vive base)
 	if(WIN32)
 		target_link_libraries(drv_remote PRIVATE ws2_32)
 	endif()
