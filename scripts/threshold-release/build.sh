@@ -241,6 +241,10 @@ monado)
       -DCMAKE_OBJCXX_FLAGS_RELEASE="-O3 -DNDEBUG -flto=thin"
       -DCMAKE_SHARED_LINKER_FLAGS_RELEASE="-flto=thin")
   else
+    # TXR frame replay and simulated Sense use the remote driver. Keep the
+    # offscreen main compositor and isolated null compositor in the service.
+    opts+=(-DXRT_BUILD_DRIVER_REMOTE=ON -DXRT_BUILD_DRIVER_SIMULATED=ON
+      -DXRT_MODULE_COMPOSITOR_MAIN=ON -DXRT_MODULE_COMPOSITOR_NULL=ON)
     opts+=(-DXRT_BUILD_DRIVER_PSVR2=ON -DXRT_BUILD_DRIVER_PSSENSE=ON -DXRT_MODULE_CONSTELLATION_TRACKING=ON
       -DXRT_HAVE_OPENCV=ON -DOpenCV_DIR="$work/opencv-prefix/lib/cmake/opencv4"
       -DCMAKE_C_FLAGS_RELEASE="-O3 -DNDEBUG -mcpu=apple-m1 -flto=thin"
@@ -253,6 +257,12 @@ monado)
   cmake -S . -B "$work/build" -G Ninja "${opts[@]}" | tee "$work/configure.log"
   grep -q 'Angular foveation profiles: threshold-foveation' "$work/configure.log"
   if [[ "$PLATFORM" == macos-arm64 ]]; then
+    for feature in DRIVER_REMOTE DRIVER_SIMULATED MODULE_COMPOSITOR_MAIN MODULE_COMPOSITOR_NULL; do
+      grep -Eq "${feature}:[[:space:]]+ON[[:space:]]*$" "$work/configure.log" || {
+        echo "Missing replay dependency: $feature" >&2
+        exit 1
+      }
+    done
     grep -q 'DRIVER_PSSENSE:.*ON' "$work/configure.log"
     grep -q 'MODULE_CONSTELLATION_TRACKING:.*ON' "$work/configure.log"
     grep -q 'OPENCV:.*ON' "$work/configure.log"
@@ -267,6 +277,7 @@ monado)
     cmake --install "$work/build"
     test -x "$PREFIX/bin/monado-service"
     test -x "$PREFIX/bin/monado-service-xpc-control"
+    python3 scripts/threshold-release/check-replay.py "$PREFIX/bin/monado-service"
     test -x "$PREFIX/bin/monado-sense-calibrate"
   fi
   test -f "$PREFIX/lib/libopenxr_monado.dylib"
