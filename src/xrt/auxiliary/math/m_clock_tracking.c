@@ -90,7 +90,9 @@ m_clock_windowed_skew_tracker_reset(struct m_clock_windowed_skew_tracker *t)
 {
 	// Clear time tracking
 	t->have_last_observation = false;
+	t->have_skew_estimate = false;
 	t->current_window_samples = 0;
+	t->current_window_pos = 0;
 }
 
 void
