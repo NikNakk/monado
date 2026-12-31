@@ -272,7 +272,19 @@ if(XRT_BUILD_DRIVER_REALSENSE)
 		realsense/rs_driver.h
 		realsense/rs_interface.h
 		)
-	target_link_libraries(drv_realsense PRIVATE xrt-interfaces realsense2::realsense2 aux_util)
+	target_link_libraries(
+		drv_realsense
+		PRIVATE
+			xrt-interfaces
+			realsense2::realsense2
+			aux_util
+			aux_math
+			aux_glue
+			base
+		)
+	if(XRT_HAVE_REALSENSE_MODERN)
+		target_sources(drv_realsense PRIVATE realsense/rs_ds.cpp realsense/rs_ds.hpp)
+	endif()
 	list(APPEND ENABLED_HEADSET_DRIVERS rs)
 endif()
 

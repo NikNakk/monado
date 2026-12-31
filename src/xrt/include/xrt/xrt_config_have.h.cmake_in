@@ -30,6 +30,7 @@
 #cmakedefine XRT_HAVE_OPENGLES
 #cmakedefine XRT_HAVE_OPENVR
 #cmakedefine XRT_HAVE_PERCETTO
+#cmakedefine XRT_HAVE_REALSENSE_MODERN
 #cmakedefine XRT_HAVE_SDL2
 #cmakedefine XRT_HAVE_SYSTEMD
 #cmakedefine XRT_HAVE_TRACY
