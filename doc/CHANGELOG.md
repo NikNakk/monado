@@ -8,6 +8,16 @@ SPDX-FileCopyrightText: 2020-2025 Collabora, Ltd. and the Monado contributors
 
 ## Monado 26.0.0 (2026-12-31)
 
+This is a year-end stable Monado release for 2026. It contains a variety of
+features, fixes, and improvements over the previous release, and is a
+recommended upgrade for all users and downstream projects. Important fixes _may_
+be backported from "main" to a 26.0.x stable branch, depending on severity.
+
+Over 50 commit authors or co-authors in the Monado community contributed over
+1300 commits merged since Monado 25.1 -- thank you! Thanks also to those whose
+efforts in community spaces do not show up in the commit log: your contributions
+are an important part of the open ecosystem of XR.
+
 - Major changes
   - a/util: Allow devices to be reassigned as different roles through environment
     variables. Currently, devices are assigned to roles based on the order that
