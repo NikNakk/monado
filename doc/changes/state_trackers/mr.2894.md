@@ -1,1 +1,1 @@
-st/oxr: Separate parent handles to distinct type
+st/oxr: Separate parent handles into a distinct type.

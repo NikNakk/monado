@@ -1,1 +1,1 @@
-a/doc: Update `CONTRIBUTING.md` policy
+doc: Update `CONTRIBUTING.md` policy.

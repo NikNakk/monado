@@ -1,1 +1,1 @@
-t/slam: Use linear velocity from VIT system
+t/slam: Use linear velocity from VIT system.

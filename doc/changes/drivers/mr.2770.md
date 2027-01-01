@@ -1,1 +1,1 @@
-d/steamvr_lh: add LH_STICK_DEADZONE option
+d/steamvr_lh: Add `LH_STICK_DEADZONE` option.

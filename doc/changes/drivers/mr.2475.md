@@ -1,1 +1,1 @@
-d/uvc: Add userspace UVC driver
+d/uvc: Add userspace UVC driver.

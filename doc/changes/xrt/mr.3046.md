@@ -1,1 +1,1 @@
-xrt,a/util: Regularly call update_present_offset with xdev compositor info results.
+xrt, a/util: Call `update_present_offset` regularly with `xdev` compositor info results.

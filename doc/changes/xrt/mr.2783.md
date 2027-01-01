@@ -1,1 +1,1 @@
-xrt: Add serial devices to xrt_prober interface
+xrt: Add serial devices to `xrt_prober` interface.

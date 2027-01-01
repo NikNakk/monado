@@ -1,1 +1,1 @@
-doc: Fix some `CONTRIBUTING.md` language
+doc: Fix some `CONTRIBUTING.md` language.

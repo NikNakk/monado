@@ -1,1 +1,1 @@
-xrt: Revamp xrt_frameserver interface to aid in preventing misusage.
+xrt: Revamp `xrt_frameserver` interface to aid in preventing misuse.
