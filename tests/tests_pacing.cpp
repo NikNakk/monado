@@ -1088,8 +1088,11 @@ public:
 
 	AswApp()
 	{
+		// Automatic ASW runs with the adaptive margin, which is only on by default on macOS.
+		setenv("U_PACING_APP_ADAPTIVE_MARGIN", "1", 1);
 		REQUIRE(XRT_SUCCESS == u_pa_factory_create(&upaf));
 		u_paf_create(upaf, &upa);
+		unsetenv("U_PACING_APP_ADAPTIVE_MARGIN");
 		REQUIRE(upa != nullptr);
 		u_pa_set_use_min_frame_period(upa, true);
 		u_pa_set_asw_mode(upa, 1);
