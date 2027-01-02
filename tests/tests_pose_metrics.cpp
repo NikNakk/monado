@@ -67,6 +67,61 @@ TEST_CASE("Pose metrics assign blobs to unique LEDs")
 	CHECK(matches.degenerate_solution);
 }
 
+TEST_CASE("Pose prior check ignores the sign of the quaternion")
+{
+	struct camera_model camera = {};
+	camera.width = camera.height = 200;
+	camera.calib.fx = camera.calib.fy = 100.0f;
+	camera.calib.cx = camera.calib.cy = 100.0f;
+	camera.calib.model = T_DISTORTION_OPENCV_RADTAN_8;
+	struct t_constellation_tracker_led led = {
+	    .position = {0.0f, 0.0f, 1.0f},
+	    .normal = {0.0f, 0.0f, -1.0f},
+	    .radius_m = 0.01f,
+	    .visibility_angle = (float)M_PI_2,
+	    .id = 0,
+	};
+	struct t_constellation_tracker_led_model model = {};
+	model.leds = &led;
+	model.led_count = 1;
+	struct t_blob blob = {};
+	blob.blob_id = 1;
+	blob.matched_device_id = XRT_CONSTELLATION_INVALID_DEVICE_ID;
+	blob.matched_device_led_id = XRT_CONSTELLATION_INVALID_LED_ID;
+	blob.center = {100.0f, 100.0f};
+	blob.size = {2.0f, 2.0f};
+
+	const float degree = (float)(M_PI / 180.0);
+	const struct xrt_vec3 pos_thresh = {0.1f, 0.1f, 0.1f};
+	const struct xrt_vec3 rot_thresh = {10.0f * degree, 10.0f * degree, 10.0f * degree};
+	const struct xrt_pose prior = XRT_POSE_IDENTITY;
+
+	auto evaluate = [&](float angle_rad, float sign) {
+		struct xrt_pose pose = XRT_POSE_IDENTITY;
+		pose.orientation.y = sign * std::sin(angle_rad / 2.0f);
+		pose.orientation.w = sign * std::cos(angle_rad / 2.0f);
+		struct pose_metrics score = {};
+		pose_metrics_evaluate_pose_with_prior(&score, &pose, false, &prior, &pos_thresh, &rot_thresh, &blob, 1,
+		                                      &model, 0, &camera, NULL);
+		return score;
+	};
+
+	for (float sign : {1.0f, -1.0f}) {
+		CAPTURE(sign);
+
+		// One degree away from the prior, whichever of the two equal quaternions describes it.
+		const struct pose_metrics near_prior = evaluate(degree, sign);
+		CHECK(POSE_HAS_FLAGS(&near_prior, POSE_MATCH_ORIENT));
+		CHECK(std::abs(near_prior.orient_error.x) < 0.01f * degree);
+		CHECK(std::abs(std::abs(near_prior.orient_error.y) - degree) < 0.01f * degree);
+		CHECK(std::abs(near_prior.orient_error.z) < 0.01f * degree);
+
+		// A real difference beyond the threshold is still rejected.
+		const struct pose_metrics far_from_prior = evaluate(30.0f * degree, sign);
+		CHECK_FALSE(POSE_HAS_FLAGS(&far_from_prior, POSE_MATCH_ORIENT));
+	}
+}
+
 TEST_CASE("Constellation preserves the Rift-style legacy sample callback")
 {
 	struct LegacyDevice : t_constellation_tracker_device
