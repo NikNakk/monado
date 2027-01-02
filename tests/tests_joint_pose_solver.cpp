@@ -194,6 +194,10 @@ cameras_for(const Rig &rig, const std::vector<std::vector<t_blob>> &blobs)
 	return cams;
 }
 
+//! The cameras point into @p blobs, so a temporary would leave them dangling.
+std::vector<JointSolveCamera>
+cameras_for(const Rig &rig, std::vector<std::vector<t_blob>> &&blobs) = delete;
+
 double
 angle_deg(const Eigen::Quaterniond &a, const Eigen::Quaterniond &b)
 {
@@ -856,7 +860,8 @@ TEST_CASE("Prior re-acquisition stays within its search radius")
 	int accepted = 0, trials = 0;
 	for (int i = 0; i < 40; i++) {
 		xrt_pose truth = random_pose(rng, 0.0);
-		auto cams = cameras_for(rig, render(rig, ring, truth, 0.2, 3, rng));
+		auto blobs = render(rig, ring, truth, 0.2, 3, rng);
+		auto cams = cameras_for(rig, blobs);
 		trials++;
 		OrientedBootstrapResult result;
 		// A prior half a metre away: the ring is well seen, but not where the device was.
