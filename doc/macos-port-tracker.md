@@ -7,6 +7,11 @@ SPDX-License-Identifier: BSL-1.0
 
 # macOS Port Tracker
 
+**2 January 2027 — [upstream v26.0.0](macos-port.md#upstream-sync).**
+`integration/upstream-v26.0.0` merges the release onto `3e89760d3`. Joint PS
+Sense tracking is unchanged in 111 recordings. Headset evaluation is pending
+and the installed stack is unchanged.
+
 **25 December 2026 — [upstream sync](macos-port.md#upstream-sync).**
 `integration/upstream-20261225` includes upstream `70160224c` and the
 17 December candidate. PS Sense tracking is unchanged. Keep the new service

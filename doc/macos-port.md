@@ -6,6 +6,12 @@ SPDX-License-Identifier: BSL-1.0
 
 # macOS / PS VR2 Port Status
 
+**2 January 2027 — upstream v26.0.0.** `integration/upstream-v26.0.0` merges
+the upstream release onto the 30 December release commit `3e89760d3`. Offline
+Sense replays and Threshold XR game replays match that release. See the
+[upstream sync record](#upstream-sync). A headset run is pending and no
+deployed runtime was changed.
+
 **25 December 2026 — upstream sync.** `integration/upstream-20261225` merges
 upstream `70160224c`, including the 17 December candidate below. Its service
 and clients must be built together. See the [upstream sync record](#upstream-sync)
@@ -1005,6 +1011,43 @@ The tracker in [macos-port-tracker.md](macos-port-tracker.md) is the shorter
 branch-oriented companion to this document.
 
 ## Upstream sync
+
+The 2 January 2027 sync, on `integration/upstream-v26.0.0`, merges the
+v26.0.0 release (`bd5168b59`) onto `3e89760d3`. It covers the 23 commits after
+`70160224c`: the rewritten EuRoC player and recorder, a generic RealSense
+frameserver, the windowed clock skew tracker reset fix and the release notes.
+Nothing under `ipc`, `compositor`, `state_trackers/oxr`, `targets/service` or
+the PS VR2, PS Sense and remote drivers changes.
+
+Decisions in this merge:
+
+- The fork's constellation tracker is kept whole. `8d0415397`, EuRoC recording
+  from the tracker, needs the deferred sensor fusion classes and is deferred
+  with them.
+- The new recorder and player store LED lensing, so its data type comes across
+  from `a5bd91f98`. The tracker does not apply it.
+- `88dd39fc2`, the quaternion short path in the pose-prior check, is now
+  applied as its own commit with a test. Only the single-camera path calls
+  that check. The joint path, which `PSVR2_SENSE_6DOF=1` turns on, does not.
+
+Sense recordings, against `3e89760d3` with `constellation_replay`:
+
+- Joint path: all 111 recordings give byte-identical output, 607,822 poses.
+- Single-camera path, with the tool changed locally to allow it: 16 recordings
+  were tried. Most are unchanged or nearly so. `20261005-174149-ld-record-check`
+  goes from 4766 to 6431 poses, but the median distance from the joint solution
+  grows from 2.0 mm and 0.66 degrees to 9.6 mm and 4.34 degrees.
+  `20261004-000909-distance` gains 198 poses, with a mixed effect on accuracy.
+  The short path is correct, but the looser LED count allowed for a pose that
+  matches its prior needs review before anyone relies on this path.
+
+Results: the full-feature arm64 build passes all 112 tests, and a Debug build
+with assertions also passes 112. Neither build has compiler warnings from the
+merged files. Threshold XR replays of the two release-style builds give the same
+OpenXR input hashes on Metal and Vulkan. Open Brush, Half-Life 2 VR and Google
+Earth VR score at least 0.9991 SSIM in every view. The native Alyx input probe
+and the x86-64 client in the D3D11 probe pass. Linux, Windows and Android
+builds, frame timing and a headset run remain pending.
 
 The 25 December 2026 sync, on `integration/upstream-20261225`, merges GitLab
 `main` through `70160224c` onto `macos-upstream-clean` at `5e3201335`. It
