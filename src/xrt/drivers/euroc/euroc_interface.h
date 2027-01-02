@@ -9,8 +9,15 @@
 
 #pragma once
 
-#include "util/u_logging.h"
 #include "xrt/xrt_frameserver.h"
+#include "xrt/xrt_tracking.h"
+
+#include "util/u_logging.h"
+#include "util/u_time.h"
+
+#include "tracking/t_tracking.h"
+#include "tracking/t_constellation.h"
+
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,19 +41,44 @@ extern "C" {
  */
 struct euroc_player_playback_config
 {
-	int cam_count;            //!< Number of cameras to stream from the dataset
+	uint32_t cam_count;       //!< Number of cameras to stream from the dataset
+	uint32_t imu_count;       //!< Number of IMUs to stream from the dataset
 	bool color;               //!< If RGB available but this is false, images will be loaded in grayscale
 	bool gt;                  //!< Whether to send groundtruth data (if available) to the SLAM tracker
 	bool skip_perc;           //!< Whether @ref skip_first represents percentage or seconds
 	float skip_first;         //!< How much of the first dataset samples to skip, @see skip_perc
+	float play_for;           //!< Seconds to play after the skip, 0 plays to the end
 	float scale;              //!< Scale of each frame; e.g., 0.5 (half), 1.0 (avoids resize)
 	bool max_speed;           //!< If true, push samples as fast as possible, other wise @see speed
 	double speed;             //!< Intended reproduction speed if @ref max_speed is false
 	bool send_all_imus_first; //!< If enabled all imu samples will be sent before img samples
 	bool paused;              //!< Whether to pause the playback
-	bool use_source_ts;       //!< If true, use the original timestamps from the dataset
 	bool play_from_start;     //!< If set, the euroc player does not wait for user input to start
 	bool print_progress;      //!< Whether to print progress to stdout (useful for CLI runs)
+	//! Delay camera frame delivery by this many ns, without changing their timestamps
+	time_duration_ns cam_delay_ns;
+	//! Delay IMU sample delivery by this many ns, without changing their timestamps
+	time_duration_ns imu_delay_ns;
+};
+
+struct euroc_player_dataset_camera
+{
+	bool calib_valid;
+	struct t_camera_calibration calib;
+	struct xrt_pose pose;
+};
+
+struct euroc_player_dataset_imu
+{
+	bool has_led_model;
+	struct t_constellation_tracker_led led_storage[XRT_CONSTELLATION_MAX_LEDS_PER_DEVICE];
+	//! The `leds` field is always null so this struct can be freely copied, use
+	//! @ref euroc_player_dataset_imu_get_led_model to get a usable model.
+	struct t_constellation_tracker_led_model led_model;
+
+	//! Whether the dataset recorded the IMU calibration in the IMU sensor.json.
+	bool has_imu_calibration;
+	struct xrt_imu_noise_calibration imu_calibration;
 };
 
 /*!
@@ -57,11 +89,20 @@ struct euroc_player_playback_config
 struct euroc_player_dataset_info
 {
 	char path[256];
-	int cam_count;
+
+	uint32_t cam_count;
+	struct euroc_player_dataset_camera cams[XRT_TRACKING_MAX_FRAME_SOURCES];
+
+	uint32_t imu_count;
+	struct euroc_player_dataset_imu imus[XRT_TRACKING_MAX_IMUS];
+
 	bool is_colored;
-	bool has_gt; //!< Whether this dataset has groundtruth data available
+	//! Whether this dataset has groundtruth data available
+	bool has_gt;
 	const char *gt_device_name;
+	//! The width for the camera frames
 	uint32_t width;
+	//! The height for the camera frames
 	uint32_t height;
 };
 
@@ -92,6 +133,27 @@ euroc_player_fill_default_config_for(struct euroc_player_config *config, const c
  */
 struct xrt_fs *
 euroc_player_create(struct xrt_frame_context *xfctx, const char *path, struct euroc_player_config *config);
+
+/*!
+ * Gets the dataset info for a EuRoC player.
+ */
+void
+euroc_player_get_dataset_info(struct xrt_fs *xfs, const struct euroc_player_dataset_info **out_dataset_info);
+
+/*!
+ * Gets the LED model of a dataset IMU, with `leds` pointing into @p imu.
+ *
+ * @param imu                The IMU to get the model of, must outlive any use of the returned model's LEDs.
+ * @param[out] out_led_model The LED model, only written to on success. The LEDs must not be modified,
+ *                           and `compute_led_visibility` is null as datasets don't record it.
+ *
+ * @return Whether the IMU has a LED model.
+ *
+ * @ingroup drv_euroc
+ */
+bool
+euroc_player_dataset_imu_get_led_model(const struct euroc_player_dataset_imu *imu,
+                                       struct t_constellation_tracker_led_model *out_led_model);
 
 /*!
  * Create a auto prober for the fake euroc device.

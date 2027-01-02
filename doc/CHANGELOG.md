@@ -6,6 +6,203 @@ SPDX-License-Identifier: CC0-1.0
 SPDX-FileCopyrightText: 2020-2025 Collabora, Ltd. and the Monado contributors
 -->
 
+## Monado 26.0.0 (2026-12-31)
+
+This is a year-end stable Monado release for 2026. It contains a variety of
+features, fixes, and improvements over the previous release, and is a
+recommended upgrade for all users and downstream projects. Important fixes _may_
+be backported from "main" to a 26.0.x stable branch, depending on severity.
+
+Over 50 commit authors or co-authors in the Monado community contributed over
+1300 commits merged since Monado 25.1 -- thank you! Thanks also to those whose
+efforts in community spaces do not show up in the commit log: your contributions
+are an important part of the open ecosystem of XR.
+
+- Major changes
+  - a/util: Allow devices to be reassigned as different roles through environment
+    variables. Currently, devices are assigned to roles based on the order that
+    they appear, which causes randomness in which device gets assigned as what.
+    This also allows for multiple of the same device to be plugged in at the same
+    time, and lets the user pick which one gets used. This can be useful when
+    testing multiple HMDs, or when using controllers for FBT and wanting to avoid
+    the randomness of which one gets assigned first.
+    ([!2705](https://gitlab.freedesktop.org/monado/monado/merge_requests/2705))
+- XRT Interface
+  - xrt: Add a `request_exit` function to `xrt_session`.
+    ([!2665](https://gitlab.freedesktop.org/monado/monado/merge_requests/2665))
+  - xrt: Add `face_tracking_calibration_state` to `xrt_device_supported` to mark
+    whether `get_face_calibration_state_android` is implemented by the driver.
+    ([!2684](https://gitlab.freedesktop.org/monado/monado/merge_requests/2684))
+  - xrt: Add `XRT_NONNULL_ALL` and `XRT_NONNULL_FIRST` macros that are used to tell
+    the compiler that the pointer arguments are not allowed to be `NULL`.
+    ([!2692](https://gitlab.freedesktop.org/monado/monado/merge_requests/2692))
+  - xrt: Add serial devices to `xrt_prober` interface.
+    ([!2783](https://gitlab.freedesktop.org/monado/monado/merge_requests/2783))
+  - xrt: Add ContactGlove2+Magnetra2 to `xrt_device_name`, `xrt_input_name`, and
+    `xrt_output_name`.
+    ([!2785](https://gitlab.freedesktop.org/monado/monado/merge_requests/2785))
+  - xrt: Change `xrt_system_compositor_info::view_configs` to a dynamic
+    `xrt_system_compositor::get_view_config` function.
+    ([!2815](https://gitlab.freedesktop.org/monado/monado/merge_requests/2815))
+  - xrt: Add an `xrt_hand_tracker` object; this moves the logic of selecting `xdev`
+    for `XrHandTracker` objects to the service side of the IPC layer. This also
+    lets external runtimes select different behavior for the hand tracker without
+    changing the OpenXR code.
+    ([!2864](https://gitlab.freedesktop.org/monado/monado/merge_requests/2864))
+  - xrt: Add `XRT_SWAPCHAIN_CREATE_SAMPLE_AS_SRGB` to sample mutable format UNORM
+    storage swapchain as sRGB.
+    ([!2869](https://gitlab.freedesktop.org/monado/monado/merge_requests/2869))
+  - xrt: Add per-application instance/system level policy objects.
+    ([!2879](https://gitlab.freedesktop.org/monado/monado/merge_requests/2879))
+  - xrt: Revamp `xrt_frameserver` interface to aid in preventing misuse.
+    ([!3037](https://gitlab.freedesktop.org/monado/monado/merge_requests/3037))
+  - xrt: Remove `xrt_binding_profile` from `xrt_device`.
+    ([!3058](https://gitlab.freedesktop.org/monado/monado/merge_requests/3058))
+  - xrt: Remove `XRT_IPC_MSG_SOCK_FILENAME` and `XRT_IPC_SERVICE_PID_FILENAME` from
+    `xrt_config_build.h`, the default targets get them from
+    `target_ipc_defaults.h`.
+    ([!3078](https://gitlab.freedesktop.org/monado/monado/merge_requests/3078))
+  - xrt, a/util: Call `update_present_offset` regularly with `xdev` compositor info
+    results.
+    ([!3046](https://gitlab.freedesktop.org/monado/monado/merge_requests/3046))
+- libmonado Interface
+  - No significant changes
+- State Trackers
+  - st/oxr: Enable parallel views for Beat Saber < 1.40.9, add
+    `OXR_NO_TEXTURE_SOURCE_ALPHA` environment variable to work around rendering
+    bugs in newer Unity OpenXR plugin versions, and fix the parallel views quirk
+    for headsets that do not have canted views.
+    ([!2685](https://gitlab.freedesktop.org/monado/monado/merge_requests/2685),
+    [!2696](https://gitlab.freedesktop.org/monado/monado/merge_requests/2696))
+  - st/oxr: Update OpenXR headers to 1.1.58.
+    ([!2814](https://gitlab.freedesktop.org/monado/monado/merge_requests/2814))
+  - st/oxr: Implement `XR_EXT_view_configuration_views_change`.
+    ([!2882](https://gitlab.freedesktop.org/monado/monado/merge_requests/2882))
+  - st/oxr: Separate parent handles into a distinct type.
+    ([!2894](https://gitlab.freedesktop.org/monado/monado/merge_requests/2894))
+  - st/oxr: Fix `VUID-VkDeviceCreateInfo-pNext-02830` when the app enables timeline
+    semaphores via `VkPhysicalDeviceVulkan12Features`.
+    ([!3022](https://gitlab.freedesktop.org/monado/monado/merge_requests/3022),
+    [#253](https://gitlab.freedesktop.org/monado/monado/issues/253),
+    [#500](https://gitlab.freedesktop.org/monado/monado/issues/500))
+  - st/oxr: Link `aux_util_debug_gui` directly when `XRT_FEATURE_CLIENT_DEBUG_GUI`
+    is enabled.
+    ([!3079](https://gitlab.freedesktop.org/monado/monado/merge_requests/3079))
+  - st/steamvr_drv: Update OpenVR headers to 2.15.6.
+    ([!2840](https://gitlab.freedesktop.org/monado/monado/merge_requests/2840))
+- Drivers
+  - d/android: Feed real accelerometer into `m_imu_3dof` fusion.
+    ([!2863](https://gitlab.freedesktop.org/monado/monado/merge_requests/2863))
+  - d/euroc, st/prober: Size the SLAM tracker by the cameras `EUROC_CAM_COUNT`
+    actually plays back instead of the dataset's full camera count, so playback no
+    longer stalls waiting for a frame from a camera it never streams.
+    ([!3021](https://gitlab.freedesktop.org/monado/monado/merge_requests/3021))
+  - d/pimax_p2, d/steamvr_lh: Add support for Pimax P2 headsets.
+    ([!2309](https://gitlab.freedesktop.org/monado/monado/merge_requests/2309))
+  - d/psvr2: Add 6dof PS VR2 driver.
+    ([!2607](https://gitlab.freedesktop.org/monado/monado/merge_requests/2607),
+    [!2668](https://gitlab.freedesktop.org/monado/monado/merge_requests/2668),
+    [!2738](https://gitlab.freedesktop.org/monado/monado/merge_requests/2738))
+  - d/steamvr_lh: Add `LH_STICK_DEADZONE` option.
+    ([!2770](https://gitlab.freedesktop.org/monado/monado/merge_requests/2770))
+  - d/steamvr_lh, d/survive: Add proper Vive Pro 2 distortion, FOV, and ICD
+    override implementation.
+    ([!2581](https://gitlab.freedesktop.org/monado/monado/merge_requests/2581))
+  - d/uvc: Add userspace UVC driver.
+    ([!2475](https://gitlab.freedesktop.org/monado/monado/merge_requests/2475))
+  - d/wmr, d/hdk: Accept the string length that
+    `xrt_prober_get_string_descriptor()` returns on success, so host-Bluetooth WMR
+    controllers and the HDK are probed again.
+    ([!3036](https://gitlab.freedesktop.org/monado/monado/merge_requests/3036))
+  - drivers: Drop driver-side `xrt_binding_profile` tables.
+    ([!3058](https://gitlab.freedesktop.org/monado/monado/merge_requests/3058))
+- IPC
+  - ipc: Fix IPC server shutdown hangs and repeated joins by stopping all client
+    loops before joining, preventing late startup from reviving stopped clients,
+    and cancelling and disconnecting blocking Windows named-pipe reads.
+    ([!3029](https://gitlab.freedesktop.org/monado/monado/merge_requests/3029))
+  - ipc: Stop serializing `xrt_binding_profile` over the device get info call.
+    ([!3058](https://gitlab.freedesktop.org/monado/monado/merge_requests/3058))
+  - ipc: Allow the target to specify the socket name, pidfile name, and Windows
+    service executable, so several services can run side by side.
+    `ipc_instance_create()` and `ipc_client_connection_init()` take a `struct
+    ipc_client_connection_info`, and the new `socket_filename` and `pid_filename`
+    fields of `ipc_server_main_info` must be set except on Android.
+    ([!3078](https://gitlab.freedesktop.org/monado/monado/merge_requests/3078))
+  - ipc: Send handles as 64-bit values on Windows, so 32-bit clients can connect to
+    a 64-bit service.
+    ([!3114](https://gitlab.freedesktop.org/monado/monado/merge_requests/3114))
+- Compositor
+  - c/main: Implement `KHR_composition_layer_color_scale_bias` and enable by
+    default.
+    ([!2709](https://gitlab.freedesktop.org/monado/monado/merge_requests/2709))
+  - c/main: Add `XRT_COMPOSITOR_PRESENT_MODE` option.
+    ([!2883](https://gitlab.freedesktop.org/monado/monado/merge_requests/2883))
+  - c/main: Add option to disable the usage of display timing.
+    ([!2932](https://gitlab.freedesktop.org/monado/monado/merge_requests/2932))
+  - c/main: Pass the chosen direct mode's frame interval to the device.
+    ([!3130](https://gitlab.freedesktop.org/monado/monado/merge_requests/3130))
+- Tracking
+  - t/slam: Use linear velocity from VIT system.
+    ([!2686](https://gitlab.freedesktop.org/monado/monado/merge_requests/2686))
+  - t/tracking: Add generic time sync interface.
+    ([!2838](https://gitlab.freedesktop.org/monado/monado/merge_requests/2838))
+- Helper Libraries
+  - a/bindings: Add `/interaction_profiles/mndx/pssense_controller_mndx`
+    interaction profile to `MNDX_psvr2_interaction`.
+    ([!2681](https://gitlab.freedesktop.org/monado/monado/merge_requests/2681))
+  - a/math: Improve the FOV calculation for `OXR_PARALLEL_VIEWS`.
+    ([!2758](https://gitlab.freedesktop.org/monado/monado/merge_requests/2758))
+  - a/math: Replace `quat_exp`/`ln` with SO(3) variants.
+    ([!3001](https://gitlab.freedesktop.org/monado/monado/merge_requests/3001))
+  - a/os: Add serial abstraction with Linux implementation.
+    ([!2781](https://gitlab.freedesktop.org/monado/monado/merge_requests/2781))
+  - a/os: Rework thread naming API to be safer.
+    ([!3031](https://gitlab.freedesktop.org/monado/monado/merge_requests/3031))
+  - a/os: Remove `OS_NS_PER_USEC` in favour of `u_time.h`.
+    ([!3039](https://gitlab.freedesktop.org/monado/monado/merge_requests/3039))
+  - a/render: Use the target row for the compute compositor's scanout compensation,
+    as the graphics path does.
+    ([!3130](https://gitlab.freedesktop.org/monado/monado/merge_requests/3130))
+  - a/util: Make pacer configurable via debug options.
+    ([!2932](https://gitlab.freedesktop.org/monado/monado/merge_requests/2932))
+  - a/util: Pass the pidfile name to `u_process_create_if_not_running`.
+    ([!3078](https://gitlab.freedesktop.org/monado/monado/merge_requests/3078))
+  - u/pacing: Add option to return from `wait_frame` immediately if the app frame
+    time is greater than the display refresh period.
+    ([!2806](https://gitlab.freedesktop.org/monado/monado/merge_requests/2806))
+  - u/pacing: Compute the fake compositor pacer's next present time in O(1) instead
+    of O(uptime), which was progressively starving the compositor over long Android
+    sessions.
+    ([!2943](https://gitlab.freedesktop.org/monado/monado/merge_requests/2943))
+  - xrt, a/tracking: Split SLAM hand masks into a generic array of separate masks.
+    ([!2497](https://gitlab.freedesktop.org/monado/monado/merge_requests/2497))
+- Documentation
+  - doc: Update `CONTRIBUTING.md` policy.
+    ([!2889](https://gitlab.freedesktop.org/monado/monado/merge_requests/2889),
+    [!3065](https://gitlab.freedesktop.org/monado/monado/merge_requests/3065))
+  - doc: Document how to build derived runtimes, and that the target picks the IPC
+    socket name.
+    ([!3080](https://gitlab.freedesktop.org/monado/monado/merge_requests/3080))
+- Misc. Features
+  - cmake: Add `monado_add_openxr_runtime()` for building installable OpenXR
+    runtime libraries, also from projects that embed Monado, and build the default
+    `libopenxr_monado` with it. Its support files, including the manifest template
+    and generator, now live in `cmake/openxr_runtime/`.
+    ([!3079](https://gitlab.freedesktop.org/monado/monado/merge_requests/3079),
+    [!3080](https://gitlab.freedesktop.org/monado/monado/merge_requests/3080))
+  - examples: Add a `derived_runtime` example.
+    ([!3079](https://gitlab.freedesktop.org/monado/monado/merge_requests/3079),
+    [!3080](https://gitlab.freedesktop.org/monado/monado/merge_requests/3080))
+- Misc. Fixes
+  - a/render, c/util, d/multi_wrapper, ipc, st/oxr: Fix wrong function names in
+    several log messages.
+    ([!3023](https://gitlab.freedesktop.org/monado/monado/merge_requests/3023))
+  - build: Add `$ORIGIN` to the runtime path of the SteamVR driver plugin
+    (`steamvr_drv`) so its bundled dependencies resolve inside the pressure-vessel
+    container.
+    ([!2971](https://gitlab.freedesktop.org/monado/monado/merge_requests/2971))
+
 ## Monado 25.1.0 (2025-12-09)
 
 This is the second stable Monado release of 2025. It contains a variety of

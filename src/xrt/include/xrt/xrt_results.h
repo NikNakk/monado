@@ -334,4 +334,9 @@ typedef enum xrt_result
 	 * The requested pose input is not supported by the device.
 	 */
 	XRT_ERROR_POSE_NOT_SUPPORTED = -55,
+
+	/*!
+	 * A mode has to be configured on the sensor before this can be done.
+	 */
+	XRT_ERROR_NO_MODE_CONFIGURED = -56,
 } xrt_result_t;
