@@ -203,7 +203,9 @@ get_installed_calibration(char *out_path, size_t out_path_size)
 {
 	Dl_info info = {0};
 	char image[PATH_MAX] = {0};
-	if (dladdr((const void *)&psvr2_sense_tracking_find_calibration, &info) == 0 || info.dli_fname == NULL ||
+	// ISO C has no direct conversion from a function pointer to an object pointer.
+	const void *self = (const void *)(uintptr_t)&psvr2_sense_tracking_find_calibration;
+	if (dladdr(self, &info) == 0 || info.dli_fname == NULL ||
 	    realpath(info.dli_fname, image) == NULL) {
 		return false;
 	}

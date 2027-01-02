@@ -24,6 +24,7 @@ TEST_CASE("Pose metrics assign blobs to unique LEDs")
 	        .radius_m = 0.10f,
 	        .visibility_angle = (float)M_PI_2,
 	        .id = 0,
+	        .lensing = {},
 	    },
 	    {
 	        .position = {0.04f, 0.0f, 1.0f},
@@ -31,6 +32,7 @@ TEST_CASE("Pose metrics assign blobs to unique LEDs")
 	        .radius_m = 0.10f,
 	        .visibility_angle = (float)M_PI_2,
 	        .id = 1,
+	        .lensing = {},
 	    },
 	};
 	struct t_constellation_tracker_led_model model = {};
@@ -80,6 +82,7 @@ TEST_CASE("Pose prior check ignores the sign of the quaternion")
 	    .radius_m = 0.01f,
 	    .visibility_angle = (float)M_PI_2,
 	    .id = 0,
+	    .lensing = {},
 	};
 	struct t_constellation_tracker_led_model model = {};
 	model.leds = &led;

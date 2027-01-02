@@ -269,9 +269,14 @@ oxr_xrCreateFoveationProfileFB(XrSession session,
 				return oxr_error(&log, XR_ERROR_FEATURE_UNSUPPORTED,
 				                 "Angular gaze requires META_foveation_eye_tracked");
 		}
-		struct u_foveation_angular_config config = {a->peripheralRate, a->coreAngleDegrees,
-		                                            a->transitionAngleDegrees, a->gazeStepDegrees,
-		                                            a->eyeTracked != XR_FALSE};
+		struct u_foveation_angular_config config = {
+		    .outer = a->peripheralRate,
+		    .core = a->coreAngleDegrees,
+		    .edge = a->transitionAngleDegrees,
+		    .step = a->gazeStepDegrees,
+		    .eye_tracked = a->eyeTracked != XR_FALSE,
+		    .shape = U_FOVEATION_ANGULAR_SMOOTHSTEP,
+		};
 		if (a->next) {
 			const XrFoveationMetalAngularShapeCreateInfoMNDX *shape = a->next;
 			if (shape->type != XR_TYPE_FOVEATION_METAL_ANGULAR_SHAPE_CREATE_INFO_MNDX || shape->next)

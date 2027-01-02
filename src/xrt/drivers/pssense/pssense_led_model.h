@@ -39,6 +39,12 @@ static struct xrt_vec3 T_led_imu_right = {
     .z = -0.0060039f,
 };
 
+// The LEDs have no lensing, so the tables leave it out. GCC warns about that in C++.
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#endif
+
 /*
  * Intercepted at address 0xdde10 in the driver, within a vector in the first
  * parameter object.
@@ -286,3 +292,7 @@ static struct t_constellation_tracker_led pssense_right_leds[] = {
         .id = 16,
     },
 };
+
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
