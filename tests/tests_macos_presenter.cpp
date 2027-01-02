@@ -1,5 +1,6 @@
 // Copyright 2026, Nick Kennedy
 // SPDX-License-Identifier: BSL-1.0
+#include "xrt/xrt_config_have.h"
 #include "../src/xrt/compositor/main/comp_macos_presenter.h"
 #include "../src/xrt/drivers/psvr2/psvr2_function_button.h"
 #include "util/u_frame.h"
@@ -233,6 +234,10 @@ TEST_CASE("Live stereo room scanner produces world-space triangles on a backgrou
 		cal.cameras[i].head_from_camera.position = {i == 0 ? -0.07f : 0.07f, 0.0f, 0.0f};
 	}
 	u_room_scan_live *live = u_room_scan_live_create(&cal, 256, 254, false);
+#ifndef XRT_HAVE_OPENCV
+	CHECK(live == nullptr);
+	SKIP("The room scanner needs OpenCV");
+#endif
 	REQUIRE(live != nullptr);
 	CHECK_FALSE(u_room_scan_live_is_enabled(live));
 	u_room_scan_live_set_active(live);
