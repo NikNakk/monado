@@ -42,10 +42,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Homebrew's ceres-solver links tbb without depending on it.
       - name: Install dependencies
         run: >-
           brew install ceres-solver cmake eigen glslang jpeg-turbo libusb molten-vk ninja
-          pkgconf sdl2-compat vulkan-headers vulkan-loader
+          pkgconf sdl2-compat tbb vulkan-headers vulkan-loader
 
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_FIND_FRAMEWORK=LAST ${{ matrix.options }}

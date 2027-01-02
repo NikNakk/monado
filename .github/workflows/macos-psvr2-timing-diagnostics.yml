@@ -37,7 +37,8 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install dependencies
         # PS Sense needs Ceres for upstream's constellation tracker.
-        run: brew install ceres-solver cmake eigen glslang libusb ninja molten-vk pkgconf vulkan-headers vulkan-loader
+        # Homebrew's ceres-solver links tbb without depending on it.
+        run: brew install ceres-solver cmake eigen glslang libusb ninja molten-vk pkgconf tbb vulkan-headers vulkan-loader
       - name: Configure generic-controller standards build
         run: >-
           cmake -S . -B build-generic-controller -G Ninja
